@@ -50,6 +50,7 @@
 #include "distributed/background_jobs.h"
 #include "distributed/background_worker_utils.h"
 #include "distributed/citus_safe_lib.h"
+#include "distributed/cluster_version.h"
 #include "distributed/coordinator_protocol.h"
 #include "distributed/distributed_deadlock_detection.h"
 #include "distributed/maintenanced.h"
@@ -723,6 +724,33 @@ CitusMaintenanceDaemonMain(Datum main_arg)
 
 			/* make sure we don't wait too long */
 			timeout = Min(timeout, DeferShardDeleteInterval);
+		}
+
+		/*
+		 * Announce this node's loaded Citus version to its peers (and learn
+		 * theirs) so citus_minimum_cluster_version() can be answered locally on
+		 * every node. This is event-driven: it runs at startup and whenever
+		 * pg_dist_node changes, and retries while any peer is unreachable. In
+		 * steady state the flag is clear and we do no work here.
+		 */
+		if (ClusterVersionRefreshNeeded())
+		{
+			InvalidateMetadataSystemCache();
+			StartTransactionCommand();
+			PushActiveSnapshot(GetTransactionSnapshot());
+
+			if (!LockCitusExtension())
+			{
+				ereport(DEBUG1, (errmsg("could not lock the citus extension, "
+										"skipping cluster version announce")));
+			}
+			else if (CheckCitusVersion(DEBUG1) && CitusHasBeenLoaded())
+			{
+				AnnounceLocalCitusVersion();
+			}
+
+			PopActiveSnapshot();
+			CommitTransactionCommand();
 		}
 
 		if (StatStatementsPurgeInterval > 0 &&

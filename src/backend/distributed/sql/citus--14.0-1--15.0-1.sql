@@ -42,3 +42,9 @@ ALTER TYPE citus.shard_transfer_mode ADD VALUE IF NOT EXISTS 'force_logical_auto
 
 -- parallel_transfer_colocated_shards now defaults to true
 #include "udfs/citus_rebalance_start/15.0-1.sql"
+
+-- track the loaded Citus version of each node in node-local shared memory so the
+-- cluster-wide minimum can be read on every node without any catalog changes
+#include "udfs/citus_version_num/15.0-1.sql"
+#include "udfs/citus_minimum_cluster_version/15.0-1.sql"
+#include "udfs/citus_internal_exchange_node_version/15.0-1.sql"
