@@ -102,6 +102,10 @@ test: pg18
 test: pg19
 test: multi_transaction_recovery_multiple_databases
 
+# cluster_version compares the cluster-wide minimum Citus version with the local
+# version, so it only passes when all nodes run the same build
+test: cluster_version
+
 # Have this placeholder section at the end for the tests that need to be moved back
 # to their original schedules with the next major version of Citus are listed below.
 #

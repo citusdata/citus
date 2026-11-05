@@ -123,7 +123,7 @@ Group id 0 is treated almost everywhere in the code as "the coordinator". Severa
 
 **Internal connections**: Connections to other nodes made by a command running on a client session. Each internal connection is backed by a process, which we sometimes refer to as an internal session. In the code, you can use IsCitusInternalBackend()
 
-**Maintenance daemon**: A background worker that is started in each database that has the Citus extension. It performs distributed deadlock detection, 2PC recovery, synchronizing node metadata after citus_update_node, resource cleanup, and other tasks.
+**Maintenance daemon**: A background worker that is started in each database that has the Citus extension. It performs distributed deadlock detection, 2PC recovery, synchronizing node metadata after citus_update_node, resource cleanup, exchanging loaded Citus versions with the other nodes (for citus_minimum_cluster_version()), and other tasks.
 
 In the query planner, we use the following terminology:
 

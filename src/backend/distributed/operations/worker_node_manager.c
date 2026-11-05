@@ -196,6 +196,19 @@ ActivePrimaryNodeList(LOCKMODE lockMode)
 
 
 /*
+ * ActivePrimaryNodeListWithoutWriteCheck returns the same nodes as
+ * ActivePrimaryNodeList, but also works where writes are not allowed: in
+ * recovery, and with citus.use_secondary_nodes set to 'always'. It is meant
+ * for callers that only inspect the list of primaries without writing to them.
+ */
+List *
+ActivePrimaryNodeListWithoutWriteCheck(LOCKMODE lockMode)
+{
+	return FilterActiveNodeListFunc(lockMode, NodeIsPrimary);
+}
+
+
+/*
  * ActivePrimaryRemoteNodeList returns a list of all active primary nodes in
  * workerNodeHash except the local one.
  */
