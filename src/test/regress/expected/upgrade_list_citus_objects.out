@@ -80,6 +80,7 @@ ORDER BY 1;
  function citus_internal.delete_shard_metadata(bigint)
  function citus_internal.delete_tenant_schema(oid)
  function citus_internal.distribute_object(oid,oid,integer,boolean)
+ function citus_internal.exchange_node_version(integer,integer)
  function citus_internal.find_groupid_for_node(text,integer)
  function citus_internal.get_next_colocation_id()
  function citus_internal.global_blocked_processes()
@@ -136,6 +137,7 @@ ORDER BY 1;
  function citus_jsonb_concatenate_final(jsonb)
  function citus_local_disk_space_stats()
  function citus_locks()
+ function citus_minimum_cluster_version()
  function citus_move_shard_placement(bigint,integer,integer,citus.shard_transfer_mode)
  function citus_move_shard_placement(bigint,text,integer,text,integer,citus.shard_transfer_mode)
  function citus_node_capacity_1(integer)
@@ -194,6 +196,7 @@ ORDER BY 1;
  function citus_update_table_statistics(regclass)
  function citus_validate_rebalance_strategy_functions(regproc,regproc,regproc)
  function citus_version()
+ function citus_version_num()
  function cluster_clock_cmp(cluster_clock,cluster_clock)
  function cluster_clock_eq(cluster_clock,cluster_clock)
  function cluster_clock_ge(cluster_clock,cluster_clock)
@@ -472,5 +475,5 @@ ORDER BY 1;
  view citus_tables
  view pg_dist_shard_placement
  view time_partitions
-(461 rows)
+(464 rows)
 

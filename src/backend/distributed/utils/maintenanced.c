@@ -727,13 +727,18 @@ CitusMaintenanceDaemonMain(Datum main_arg)
 		}
 
 		/*
-		 * Announce this node's loaded Citus version to its peers (and learn
-		 * theirs) so citus_minimum_cluster_version() can be answered locally on
-		 * every node. This is event-driven: it runs at startup and whenever
-		 * pg_dist_node changes, and retries while any peer is unreachable. In
-		 * steady state the flag is clear and we do no work here.
+		 * Make sure this node knows the loaded Citus version of every active
+		 * primary peer, announcing its own in the same round-trip, so
+		 * citus_minimum_cluster_version() can be answered locally on every
+		 * node. This compares the version map with pg_dist_node on every
+		 * iteration rather than reacting to invalidations (which this loop
+		 * swallows by resetting the metadata cache before each transaction), so
+		 * node additions, endpoint changes and failed exchanges are always
+		 * (re)tried, the latter with a backoff. In steady state it does no
+		 * remote work. Standbys skip it, since they would announce themselves
+		 * under their primary's node ID.
 		 */
-		if (ClusterVersionRefreshNeeded())
+		if (!RecoveryInProgress())
 		{
 			InvalidateMetadataSystemCache();
 			StartTransactionCommand();
