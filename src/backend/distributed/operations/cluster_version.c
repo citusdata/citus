@@ -5,16 +5,33 @@
  * Tracks the Citus version running across the whole cluster without any
  * catalog changes.
  *
- * Every node keeps a node-local shared-memory map of nodeId -> loaded Citus
- * version. Because a node's loaded version only changes when it loads a new
- * library (which requires a restart), each node's maintenance daemon announces
- * its own version to every peer once at startup (and again whenever pg_dist_node
- * changes), learning the peers' versions in the same round-trip. There is no
- * periodic recomputation: version changes are restart events, so the announce
- * from the (re)started node keeps every node's map current.
+ * Every node keeps a node-local shared-memory map of its peers' loaded Citus
+ * versions, keyed by the (hostname, port) under which pg_dist_node of a given
+ * database lists them. Keying by endpoint rather than nodeId means that when
+ * citus_update_node() points a nodeId at another server, that server stays
+ * unknown until its own version is learned instead of inheriting the old one.
+ *
+ * On every iteration, each database's maintenance daemon compares the map with
+ * the active primary nodes in pg_dist_node, and calls
+ * citus_internal.exchange_node_version() on every peer that has no entry. The
+ * peer records our version and returns its own, so one round-trip syncs both
+ * maps. A peer has no entry after it is added, after its endpoint changes,
+ * after this node restarts (the map starts empty), or after an earlier
+ * exchange with it failed; failed exchanges are retried with a backoff. Since
+ * this compares state instead of reacting to invalidation events, no change
+ * can be missed, and in steady state it only reads local metadata and shared
+ * memory. A node's loaded version only changes when it restarts, after which
+ * its empty map makes it announce its new version to every peer in its
+ * pg_dist_node. Nodes that are not listed there, e.g. a coordinator that was
+ * never added to the metadata, keep the version they learned before until
+ * they restart themselves or the peer's endpoint changes.
+ *
+ * Hot standbys do not take part in the exchange, since they would announce
+ * themselves under the node ID of their primary.
  *
  * citus_minimum_cluster_version() then derives the cluster-wide minimum from the
- * local map with no fan-out, so it can be answered on every node.
+ * local map with no fan-out. It returns NULL while the version of any active
+ * primary is not known, so that a non-NULL result covers the whole cluster.
  *
  * Copyright (c) Citus Data, Inc.
  *
@@ -24,19 +41,25 @@
 #include "postgres.h"
 
 #include "fmgr.h"
+#include "libpq-fe.h"
 #include "miscadmin.h"
 
+#include "access/xlog.h"
+#include "common/hashfn.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "utils/builtins.h"
+#include "utils/memutils.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
 
 #include "citus_version.h"
+#include "pg_version_compat.h"
 
 #include "distributed/backend_data.h"
 #include "distributed/cluster_version.h"
 #include "distributed/connection_management.h"
-#include "distributed/coordinator_protocol.h"
 #include "distributed/listutils.h"
 #include "distributed/lock_graph.h"
 #include "distributed/metadata_cache.h"
@@ -47,11 +70,33 @@
 #define EXCHANGE_NODE_VERSION_COMMAND \
 	"SELECT citus_internal.exchange_node_version(%d, %d)"
 
+/*
+ * A peer whose exchange failed is retried after EXCHANGE_RETRY_MIN_DELAY_MS,
+ * and the delay doubles with each further failure up to
+ * EXCHANGE_RETRY_MAX_DELAY_MS.
+ */
+#define EXCHANGE_RETRY_MIN_DELAY_MS (5 * 1000)
+#define EXCHANGE_RETRY_MAX_DELAY_MS (60 * 1000)
 
-/* hash entry: nodeId -> loaded Citus version */
+
+/*
+ * Hash key: a node's endpoint as listed in pg_dist_node of a database. Each
+ * database has its own pg_dist_node, so the maintenance daemon of a database
+ * only adds, and prunes inactive endpoints from, the entries of that database.
+ * Entries of databases that were dropped are pruned by any daemon.
+ */
+typedef struct NodeCitusVersionHashKey
+{
+	char hostname[WORKER_LENGTH];
+	int32 port;
+	Oid databaseOid;
+} NodeCitusVersionHashKey;
+
+/* hash entry: (hostname, port, database) -> loaded Citus version */
 typedef struct NodeCitusVersionEntry
 {
-	int32 nodeId;               /* hash key, must be the first field */
+	/* hash key, must be the first field */
+	NodeCitusVersionHashKey key;
 	int32 citusVersion;
 } NodeCitusVersionEntry;
 
@@ -63,16 +108,27 @@ typedef struct ClusterVersionControlData
 	LWLock lock;
 } ClusterVersionControlData;
 
+/*
+ * Retry state of a peer whose exchange failed. It is local to the maintenance
+ * daemon of a database, so that peers that cannot be reached (or that run a
+ * Citus version without the exchange function) are not contacted, and logged
+ * about, on every iteration.
+ */
+typedef struct PeerExchangeRetryEntry
+{
+	/* hash key, must be the first field */
+	NodeCitusVersionHashKey key;
+	int retryDelayMs;
+	TimestampTz nextAttemptTime;
+} PeerExchangeRetryEntry;
+
 
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static ClusterVersionControlData *ClusterVersionControl = NULL;
 static HTAB *NodeCitusVersionHash = NULL;
 
-/*
- * Process-local flag set by the pg_dist_node invalidation callback and read by
- * the maintenance daemon. Starts true so the daemon announces once at startup.
- */
-static volatile sig_atomic_t clusterVersionRefreshNeeded = true;
+/* process-local, only used by the maintenance daemon */
+static HTAB *PeerExchangeRetryHash = NULL;
 
 
 PG_FUNCTION_INFO_V1(citus_version_num);
@@ -80,10 +136,20 @@ PG_FUNCTION_INFO_V1(citus_minimum_cluster_version);
 PG_FUNCTION_INFO_V1(citus_internal_exchange_node_version);
 
 static text * CitusVersionNumToText(int32 versionNum);
+static void InitNodeCitusVersionHashKey(NodeCitusVersionHashKey *key,
+										const char *nodeName, int32 nodePort);
+static NodeCitusVersionEntry * FindNodeCitusVersionEntry(const char *nodeName,
+														 int32 nodePort);
+static bool NodeCitusVersionKnown(const char *nodeName, int32 nodePort);
 static void PruneStaleNodeVersions(List *activeNodeList);
-static bool NodeIdInList(List *nodeList, int32 nodeId);
-static bool ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 localNodeId,
+static bool NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort);
+static bool ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 										 int32 *peerVersion);
+static bool ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now);
+static void RecordFailedExchange(WorkerNode *peer, TimestampTz now);
+static void PruneExchangeRetryState(List *activeNodeList);
+static uint32 NodeCitusVersionHashHash(const void *key, Size keysize);
+static int NodeCitusVersionHashCompare(const void *a, const void *b, Size keysize);
 
 
 /*
@@ -100,16 +166,23 @@ citus_version_num(PG_FUNCTION_ARGS)
 /*
  * citus_minimum_cluster_version returns the oldest (smallest) loaded Citus
  * version among the active primary nodes, formatted as "major.minor.patch". It
- * is served from the node-local shared-memory map, so there is no fan-out and it
- * can be answered on every node. Peers whose version is not known yet are
- * ignored for this (informational) value; the local node always contributes.
+ * is served from the node-local shared-memory map, so there is no fan-out. It
+ * returns NULL when the version of any active primary is not known, e.g. while
+ * a peer is unreachable or runs a Citus version that cannot report its version
+ * through citus_internal.exchange_node_version(), and on hot standbys, which do
+ * not take part in the exchange.
  */
 Datum
 citus_minimum_cluster_version(PG_FUNCTION_ARGS)
 {
 	CheckCitusVersion(ERROR);
 
-	int32 minimumVersion = CitusMinimumClusterVersionNum(NULL);
+	bool allKnown = false;
+	int32 minimumVersion = CitusMinimumClusterVersionNum(&allKnown);
+	if (!allKnown)
+	{
+		PG_RETURN_NULL();
+	}
 
 	PG_RETURN_TEXT_P(CitusVersionNumToText(minimumVersion));
 }
@@ -119,7 +192,10 @@ citus_minimum_cluster_version(PG_FUNCTION_ARGS)
  * citus_internal_exchange_node_version is the internal UDF a node's maintenance
  * daemon calls on each peer to announce its own loaded version. The receiver
  * records the sender's version in its map and returns its own loaded version, so
- * a single round-trip syncs both directions.
+ * a single round-trip syncs both directions. The sender is recorded under its
+ * endpoint in the receiver's pg_dist_node. A sender the receiver cannot find
+ * there (node ID 0, or metadata not synced yet) is not recorded; the receiver's
+ * own daemon contacts it once it appears in the metadata.
  */
 Datum
 citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
@@ -132,7 +208,15 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
 	int32 senderNodeId = PG_GETARG_INT32(0);
 	int32 senderVersion = PG_GETARG_INT32(1);
 
-	SetNodeCitusVersion(senderNodeId, senderVersion);
+	if (senderNodeId > 0)
+	{
+		WorkerNode *senderNode = LookupNodeByNodeId(senderNodeId);
+		if (senderNode != NULL)
+		{
+			SetNodeCitusVersion(senderNode->workerName, senderNode->workerPort,
+								senderVersion);
+		}
+	}
 
 	PG_RETURN_INT32(CITUS_VERSION_NUM);
 }
@@ -142,14 +226,24 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
  * CitusMinimumClusterVersionNum walks the active primary nodes and returns the
  * smallest loaded Citus version among them, reading remote versions from the
  * shared-memory map. The local node is answered from CITUS_VERSION_NUM. If
- * allKnown is not NULL, it is set to false when any active peer's version is not
- * known yet, so feature-gating callers can fail safe.
+ * allKnown is not NULL, it is set to false when the version of any active
+ * primary is not known for its current endpoint; the returned value then only
+ * covers the known nodes, so feature-gating callers should treat their
+ * requirement as not satisfied.
+ *
+ * It only reads metadata and shared memory, so it also works where writes are
+ * not allowed: in recovery, and with citus.use_secondary_nodes set to 'always'.
+ * A hot standby shares the group, and thus the node ID, of its primary, but is
+ * a different server. Therefore, in recovery no active primary is treated as
+ * the local node; since standbys do not take part in the exchange, the primaries
+ * are then unknown.
  */
 int32
 CitusMinimumClusterVersionNum(bool *allKnown)
 {
-	int32 localNodeId = GetLocalNodeId();
-	List *nodeList = ActivePrimaryNodeList(NoLock);
+	bool inRecovery = RecoveryInProgress();
+	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
+	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
 
 	int32 minimumVersion = CITUS_VERSION_NUM;
 	bool everythingKnown = true;
@@ -159,17 +253,16 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 	WorkerNode *workerNode = NULL;
 	foreach_declared_ptr(workerNode, nodeList)
 	{
-		if (workerNode->nodeId == localNodeId)
+		if (!inRecovery && workerNode->nodeId == localNodeId)
 		{
 			/* local node contributes its own compiled version */
 			continue;
 		}
 
-		bool found = false;
 		NodeCitusVersionEntry *entry =
-			hash_search(NodeCitusVersionHash, &workerNode->nodeId, HASH_FIND, &found);
+			FindNodeCitusVersionEntry(workerNode->workerName, workerNode->workerPort);
 
-		if (!found || entry == NULL || entry->citusVersion <= 0)
+		if (entry == NULL || entry->citusVersion <= 0)
 		{
 			everythingKnown = false;
 			continue;
@@ -193,26 +286,29 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 
 
 /*
- * SetNodeCitusVersion records citusVersion for nodeId in the shared-memory map.
- * If the map is full we simply skip it; the node then stays "unknown", which is
- * the safe answer for feature gating.
+ * SetNodeCitusVersion records citusVersion as the loaded Citus version of the
+ * node at nodeName:nodePort in the current database's part of the map. If the
+ * map is full we simply skip it; the node then stays "unknown", which is the
+ * safe answer for feature gating.
  */
 void
-SetNodeCitusVersion(int32 nodeId, int32 citusVersion)
+SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
 {
-	if (nodeId <= 0 || NodeCitusVersionHash == NULL)
+	if (NodeCitusVersionHash == NULL)
 	{
 		return;
 	}
+
+	NodeCitusVersionHashKey key;
+	InitNodeCitusVersionHashKey(&key, nodeName, nodePort);
 
 	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
 
 	bool found = false;
 	NodeCitusVersionEntry *entry =
-		hash_search(NodeCitusVersionHash, &nodeId, HASH_ENTER_NULL, &found);
+		hash_search(NodeCitusVersionHash, &key, HASH_ENTER_NULL, &found);
 	if (entry != NULL)
 	{
-		entry->nodeId = nodeId;
 		entry->citusVersion = citusVersion;
 	}
 
@@ -221,185 +317,405 @@ SetNodeCitusVersion(int32 nodeId, int32 citusVersion)
 
 
 /*
- * ClusterVersionRefreshNeeded returns whether the daemon should (re)run the
- * version announce, e.g. at startup or after pg_dist_node changed.
- */
-bool
-ClusterVersionRefreshNeeded(void)
-{
-	return clusterVersionRefreshNeeded;
-}
-
-
-/*
- * SignalClusterVersionRefresh asks the daemon to re-run the announce. It is
- * called from the pg_dist_node relcache invalidation callback, so a racy set
- * without a lock is fine; the worst case is one extra announce.
- */
-void
-SignalClusterVersionRefresh(void)
-{
-	clusterVersionRefreshNeeded = true;
-}
-
-
-/*
- * AnnounceLocalCitusVersion announces this node's loaded Citus version to every
- * active peer that we do not know yet and records their versions in return.
- * Known peers are skipped, because a peer re-announces to us when it restarts
- * (the only way its version can change). The refresh flag is cleared once every
- * active peer has been reached, and left set to retry otherwise. Must run inside
+ * AnnounceLocalCitusVersion makes sure this database's part of the map has an
+ * entry for the current endpoint of every active primary peer. The maintenance
+ * daemon calls it on every iteration outside of recovery, so it is cheap when
+ * nothing changed: peers that already have an entry are skipped without a
+ * round-trip. Every other peer is sent this node's version and its reply is
+ * recorded. A peer whose exchange fails stays without an entry and is retried
+ * after a delay that doubles with each failure, up to a minute. Must run inside
  * a transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
 {
+	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
+
+	/* drop entries for endpoints that are no longer active primaries */
+	PruneStaleNodeVersions(nodeList);
+
+	/*
+	 * Peers record us under our pg_dist_node entry. If we are not in the
+	 * metadata (e.g. a coordinator that was never added to it), announce node
+	 * ID 0: peers then skip recording us, but we still learn their versions.
+	 */
 	int32 localNodeId = GetLocalNodeId();
+	int32 announcedNodeId = localNodeId;
 	if (localNodeId <= 0 ||
 		localNodeId == GLOBAL_PID_NODE_ID_FOR_NODES_NOT_IN_METADATA)
 	{
-		/*
-		 * Coordinator not added to the metadata: nothing to announce, local
-		 * reads still fold in the local version, so stop. A worker whose
-		 * metadata is not synced yet keeps the flag set to retry.
-		 */
-		if (IsCoordinator())
-		{
-			clusterVersionRefreshNeeded = false;
-		}
-		return;
+		announcedNodeId = 0;
 	}
 
-	List *nodeList = ActivePrimaryNodeList(NoLock);
+	TimestampTz now = GetCurrentTimestamp();
 
-	/* drop entries for nodes that are no longer active to bound the map */
-	PruneStaleNodeVersions(nodeList);
-
-	bool reachedAllPeers = true;
 	WorkerNode *peer = NULL;
 	foreach_declared_ptr(peer, nodeList)
 	{
-		if (peer->nodeId == localNodeId)
-		{
-			continue;
-		}
-
-		LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
-		bool alreadyKnown = false;
-		hash_search(NodeCitusVersionHash, &peer->nodeId, HASH_FIND, &alreadyKnown);
-		LWLockRelease(&ClusterVersionControl->lock);
-
-		if (alreadyKnown)
+		if (peer->nodeId == localNodeId ||
+			NodeCitusVersionKnown(peer->workerName, peer->workerPort) ||
+			ExchangeIsBackingOff(peer, now))
 		{
 			continue;
 		}
 
 		int32 peerVersion = 0;
-		if (ExchangeCitusVersionWithPeer(peer, localNodeId, &peerVersion))
+		if (ExchangeCitusVersionWithPeer(peer, announcedNodeId, &peerVersion))
 		{
-			SetNodeCitusVersion(peer->nodeId, peerVersion);
+			SetNodeCitusVersion(peer->workerName, peer->workerPort, peerVersion);
 		}
 		else
 		{
-			reachedAllPeers = false;
+			RecordFailedExchange(peer, now);
 		}
 	}
 
-	if (reachedAllPeers)
-	{
-		clusterVersionRefreshNeeded = false;
-	}
+	/* forget the retry state of peers that are known now, or no longer active */
+	PruneExchangeRetryState(nodeList);
 }
 
 
 /*
  * ExchangeCitusVersionWithPeer runs citus_internal.exchange_node_version() on the
- * peer, telling it our version and receiving its version. Best-effort: returns
- * false (without raising) if the peer could not be reached.
+ * peer, telling it our node ID and version and receiving its version.
+ * Best-effort: returns false (without raising) if the exchange failed. Failures
+ * are expected while a peer restarts, or before it runs a Citus version that
+ * has the exchange function, so they are only logged at DEBUG1.
  */
 static bool
-ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 localNodeId, int32 *peerVersion)
+ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
+							 int32 *peerVersion)
 {
-	int connectionFlags = 0;
+	/*
+	 * Use a connection of our own and close it right away, so that the daemon
+	 * does not keep an idle connection to every peer, which would show up in
+	 * citus_stat_activity there. Exchanges are rare, so the extra connection
+	 * setup does not matter.
+	 */
+	int connectionFlags = FORCE_NEW_CONNECTION;
 	MultiConnection *connection = GetNodeConnection(connectionFlags,
 												   peer->workerName,
 												   peer->workerPort);
 
-	char *command = psprintf(EXCHANGE_NODE_VERSION_COMMAND, localNodeId,
+	char *command = psprintf(EXCHANGE_NODE_VERSION_COMMAND, announcedNodeId,
 							 CITUS_VERSION_NUM);
+	bool exchanged = false;
 
-	PGresult *result = NULL;
-	int executionResult = ExecuteOptionalRemoteCommand(connection, command, &result);
-
-	if (executionResult != RESPONSE_OKAY || result == NULL || PQntuples(result) != 1)
+	if (connection->pgConn == NULL ||
+		PQstatus(connection->pgConn) != CONNECTION_OK ||
+		SendRemoteCommand(connection, command) == 0)
 	{
+		ReportConnectionError(connection, DEBUG1);
+	}
+	else
+	{
+		bool raiseInterrupts = true;
+		PGresult *result = GetRemoteCommandResult(connection, raiseInterrupts);
+
+		if (!IsResponseOK(result))
+		{
+			ReportResultError(connection, result, DEBUG1);
+		}
+		else if (PQntuples(result) == 1 && PQnfields(result) == 1 &&
+				 !PQgetisnull(result, 0, 0))
+		{
+			*peerVersion = (int32) ParseIntField(result, 0, 0);
+			exchanged = true;
+		}
+
 		PQclear(result);
 		ForgetResults(connection);
-		return false;
 	}
 
-	*peerVersion = (int32) ParseIntField(result, 0, 0);
+	CloseConnection(connection);
 
-	PQclear(result);
-	ForgetResults(connection);
-
-	return true;
+	return exchanged;
 }
 
 
 /*
- * PruneStaleNodeVersions removes map entries for nodes that are no longer in the
- * active primary node list. Stale entries are harmless for reads (they are not
- * in the active list) but we prune them to keep the fixed-size map from filling
+ * ExchangeIsBackingOff returns whether an earlier exchange with the peer failed
+ * and its retry delay has not passed yet.
+ */
+static bool
+ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now)
+{
+	if (PeerExchangeRetryHash == NULL)
+	{
+		return false;
+	}
+
+	NodeCitusVersionHashKey key;
+	InitNodeCitusVersionHashKey(&key, peer->workerName, peer->workerPort);
+
+	bool found = false;
+	PeerExchangeRetryEntry *retryEntry =
+		hash_search(PeerExchangeRetryHash, &key, HASH_FIND, &found);
+
+	return found && now < retryEntry->nextAttemptTime;
+}
+
+
+/*
+ * RecordFailedExchange schedules the next exchange attempt with the peer,
+ * doubling the retry delay of the previous failure up to
+ * EXCHANGE_RETRY_MAX_DELAY_MS.
+ */
+static void
+RecordFailedExchange(WorkerNode *peer, TimestampTz now)
+{
+	if (PeerExchangeRetryHash == NULL)
+	{
+		HASHCTL info;
+		memset(&info, 0, sizeof(info));
+		info.keysize = sizeof(NodeCitusVersionHashKey);
+		info.entrysize = sizeof(PeerExchangeRetryEntry);
+		info.hash = NodeCitusVersionHashHash;
+		info.match = NodeCitusVersionHashCompare;
+
+		/* must outlive the transaction */
+		info.hcxt = TopMemoryContext;
+
+		PeerExchangeRetryHash = hash_create("Citus Cluster Version Retry Hash", 32,
+											&info, HASH_ELEM | HASH_FUNCTION |
+											HASH_COMPARE | HASH_CONTEXT);
+	}
+
+	NodeCitusVersionHashKey key;
+	InitNodeCitusVersionHashKey(&key, peer->workerName, peer->workerPort);
+
+	bool found = false;
+	PeerExchangeRetryEntry *retryEntry =
+		hash_search(PeerExchangeRetryHash, &key, HASH_ENTER, &found);
+
+	retryEntry->retryDelayMs = found ?
+							   Min(retryEntry->retryDelayMs * 2,
+								   EXCHANGE_RETRY_MAX_DELAY_MS) :
+							   EXCHANGE_RETRY_MIN_DELAY_MS;
+	retryEntry->nextAttemptTime = TimestampTzPlusMilliseconds(now,
+															  retryEntry->retryDelayMs);
+}
+
+
+/*
+ * PruneExchangeRetryState removes the retry state of peers whose version is
+ * known now (e.g. because they announced themselves after a restart), or that
+ * are no longer active primaries.
+ */
+static void
+PruneExchangeRetryState(List *activeNodeList)
+{
+	if (PeerExchangeRetryHash == NULL)
+	{
+		return;
+	}
+
+	HASH_SEQ_STATUS status;
+	hash_seq_init(&status, PeerExchangeRetryHash);
+
+	PeerExchangeRetryEntry *retryEntry = NULL;
+	while ((retryEntry = (PeerExchangeRetryEntry *) hash_seq_search(&status)) != NULL)
+	{
+		if (!NodeEndpointInList(activeNodeList, retryEntry->key.hostname,
+								retryEntry->key.port) ||
+			NodeCitusVersionKnown(retryEntry->key.hostname, retryEntry->key.port))
+		{
+			/* removing the entry that the scan just returned is allowed */
+			hash_search(PeerExchangeRetryHash, &retryEntry->key, HASH_REMOVE, NULL);
+		}
+	}
+}
+
+
+/*
+ * PruneStaleNodeVersions removes this database's entries for endpoints that are
+ * no longer active primaries in pg_dist_node, e.g. after citus_remove_node(),
+ * citus_disable_node() or citus_update_node(), as well as the entries of
+ * databases that no longer exist. Readers ignore such entries, but pruning them
+ * means an endpoint that is added back later is exchanged with again (its server
+ * may have changed version meanwhile), and keeps the fixed-size map from filling
  * up over many node add/remove cycles.
  */
 static void
 PruneStaleNodeVersions(List *activeNodeList)
 {
-	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+	bool hasStaleEntries = false;
+	List *otherDatabaseOidList = NIL;
 
-	List *staleNodeIds = NIL;
+	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
+
 	HASH_SEQ_STATUS status;
 	hash_seq_init(&status, NodeCitusVersionHash);
 
 	NodeCitusVersionEntry *entry = NULL;
 	while ((entry = (NodeCitusVersionEntry *) hash_seq_search(&status)) != NULL)
 	{
-		if (!NodeIdInList(activeNodeList, entry->nodeId))
+		if (entry->key.databaseOid != MyDatabaseId)
 		{
-			staleNodeIds = lappend_int(staleNodeIds, entry->nodeId);
+			otherDatabaseOidList = list_append_unique_oid(otherDatabaseOidList,
+														  entry->key.databaseOid);
 		}
-	}
-
-	ListCell *staleCell = NULL;
-	foreach(staleCell, staleNodeIds)
-	{
-		int32 staleNodeId = lfirst_int(staleCell);
-		hash_search(NodeCitusVersionHash, &staleNodeId, HASH_REMOVE, NULL);
+		else if (!NodeEndpointInList(activeNodeList, entry->key.hostname,
+									 entry->key.port))
+		{
+			hasStaleEntries = true;
+		}
 	}
 
 	LWLockRelease(&ClusterVersionControl->lock);
 
-	list_free(staleNodeIds);
+	/* look up the other databases without holding the lock */
+	List *droppedDatabaseOidList = NIL;
+	Oid databaseOid = InvalidOid;
+	foreach_declared_oid(databaseOid, otherDatabaseOidList)
+	{
+		if (!SearchSysCacheExists1(DATABASEOID, ObjectIdGetDatum(databaseOid)))
+		{
+			droppedDatabaseOidList = lappend_oid(droppedDatabaseOidList, databaseOid);
+		}
+	}
+
+	if (!hasStaleEntries && droppedDatabaseOidList == NIL)
+	{
+		return;
+	}
+
+	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+
+	hash_seq_init(&status, NodeCitusVersionHash);
+
+	while ((entry = (NodeCitusVersionEntry *) hash_seq_search(&status)) != NULL)
+	{
+		bool isStale = false;
+		if (entry->key.databaseOid == MyDatabaseId)
+		{
+			isStale = !NodeEndpointInList(activeNodeList, entry->key.hostname,
+										  entry->key.port);
+		}
+		else
+		{
+			isStale = list_member_oid(droppedDatabaseOidList, entry->key.databaseOid);
+		}
+
+		if (isStale)
+		{
+			/* removing the entry that the scan just returned is allowed */
+			hash_search(NodeCitusVersionHash, &entry->key, HASH_REMOVE, NULL);
+		}
+	}
+
+	LWLockRelease(&ClusterVersionControl->lock);
 }
 
 
 /*
- * NodeIdInList returns whether nodeId is present in a list of WorkerNode.
+ * NodeEndpointInList returns whether a node with the given endpoint is present
+ * in a list of WorkerNode.
  */
 static bool
-NodeIdInList(List *nodeList, int32 nodeId)
+NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort)
 {
 	WorkerNode *workerNode = NULL;
 	foreach_declared_ptr(workerNode, nodeList)
 	{
-		if (workerNode->nodeId == nodeId)
+		if (workerNode->workerPort == nodePort &&
+			strncmp(workerNode->workerName, nodeName, WORKER_LENGTH) == 0)
 		{
 			return true;
 		}
 	}
 
 	return false;
+}
+
+
+/*
+ * NodeCitusVersionKnown returns whether the map has a version for the node at
+ * nodeName:nodePort in the current database.
+ */
+static bool
+NodeCitusVersionKnown(const char *nodeName, int32 nodePort)
+{
+	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
+
+	NodeCitusVersionEntry *entry = FindNodeCitusVersionEntry(nodeName, nodePort);
+	bool known = entry != NULL && entry->citusVersion > 0;
+
+	LWLockRelease(&ClusterVersionControl->lock);
+
+	return known;
+}
+
+
+/*
+ * FindNodeCitusVersionEntry returns the map entry for the node at
+ * nodeName:nodePort in the current database, or NULL if there is none. The
+ * caller must hold the map's lock.
+ */
+static NodeCitusVersionEntry *
+FindNodeCitusVersionEntry(const char *nodeName, int32 nodePort)
+{
+	NodeCitusVersionHashKey key;
+	InitNodeCitusVersionHashKey(&key, nodeName, nodePort);
+
+	bool found = false;
+	NodeCitusVersionEntry *entry =
+		hash_search(NodeCitusVersionHash, &key, HASH_FIND, &found);
+
+	return found ? entry : NULL;
+}
+
+
+/*
+ * InitNodeCitusVersionHashKey fills key for the node at nodeName:nodePort in
+ * the current database.
+ */
+static void
+InitNodeCitusVersionHashKey(NodeCitusVersionHashKey *key, const char *nodeName,
+							int32 nodePort)
+{
+	memset(key, 0, sizeof(NodeCitusVersionHashKey));
+	strlcpy(key->hostname, nodeName, WORKER_LENGTH);
+	key->port = nodePort;
+	key->databaseOid = MyDatabaseId;
+}
+
+
+/*
+ * NodeCitusVersionHashHash is the hash function of the version map, hashing the
+ * hostname string rather than the whole fixed-size buffer.
+ */
+static uint32
+NodeCitusVersionHashHash(const void *key, Size keysize)
+{
+	const NodeCitusVersionHashKey *hashKey = (const NodeCitusVersionHashKey *) key;
+
+	uint32 hash = string_hash(hashKey->hostname, WORKER_LENGTH);
+	hash = hash_combine(hash, hash_uint32(hashKey->port));
+	hash = hash_combine(hash, hash_uint32(hashKey->databaseOid));
+
+	return hash;
+}
+
+
+/*
+ * NodeCitusVersionHashCompare is the match function of the version map; it
+ * returns 0 when both keys refer to the same endpoint in the same database.
+ */
+static int
+NodeCitusVersionHashCompare(const void *a, const void *b, Size keysize)
+{
+	const NodeCitusVersionHashKey *keyA = (const NodeCitusVersionHashKey *) a;
+	const NodeCitusVersionHashKey *keyB = (const NodeCitusVersionHashKey *) b;
+
+	if (keyA->port != keyB->port ||
+		keyA->databaseOid != keyB->databaseOid ||
+		strncmp(keyA->hostname, keyB->hostname, WORKER_LENGTH) != 0)
+	{
+		return 1;
+	}
+
+	return 0;
 }
 
 
@@ -458,9 +774,11 @@ ClusterVersionShmemInit(void)
 	HASHCTL info;
 
 	memset(&info, 0, sizeof(info));
-	info.keysize = sizeof(int32);
+	info.keysize = sizeof(NodeCitusVersionHashKey);
 	info.entrysize = sizeof(NodeCitusVersionEntry);
-	uint32 hashFlags = (HASH_ELEM | HASH_BLOBS);
+	info.hash = NodeCitusVersionHashHash;
+	info.match = NodeCitusVersionHashCompare;
+	uint32 hashFlags = (HASH_ELEM | HASH_FUNCTION | HASH_COMPARE);
 
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
@@ -471,10 +789,9 @@ ClusterVersionShmemInit(void)
 
 	if (!alreadyInitialized)
 	{
-		ClusterVersionControl->trancheId = LWLockNewTrancheId();
 		ClusterVersionControl->trancheName = "Citus Cluster Version Tranche";
-		LWLockRegisterTranche(ClusterVersionControl->trancheId,
-							  ClusterVersionControl->trancheName);
+		ClusterVersionControl->trancheId =
+			LWLockNewTrancheIdCompat(ClusterVersionControl->trancheName);
 		LWLockInitialize(&ClusterVersionControl->lock,
 						 ClusterVersionControl->trancheId);
 	}
