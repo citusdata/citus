@@ -19,15 +19,28 @@
  * after this node restarts (the map starts empty), or after an earlier
  * exchange with it failed; failed exchanges are retried with a backoff. Since
  * this compares state instead of reacting to invalidation events, no change
- * can be missed, and in steady state it only reads local metadata and shared
- * memory. A node's loaded version only changes when it restarts, after which
- * its empty map makes it announce its new version to every peer in its
- * pg_dist_node. Nodes that are not listed there, e.g. a coordinator that was
- * never added to the metadata, keep the version they learned before until
- * they restart themselves or the peer's endpoint changes.
+ * can be missed. A node's loaded version only changes when it restarts, after
+ * which its empty map makes it announce its new version to every peer in its
+ * pg_dist_node right away.
  *
- * Hot standbys do not take part in the exchange, since they would announce
- * themselves under the node ID of their primary.
+ * Announcements cannot reach every node, though: a node that is not listed in
+ * a peer's pg_dist_node (e.g. a coordinator that was never added to the
+ * metadata) never hears from that peer, and a different server can start
+ * answering at an address without restarting. Therefore, the daemon also
+ * rechecks the version of every known peer once it is older than
+ * citus.cluster_version_recheck_interval, which bounds how long a version can
+ * stay stale. Since an exchange refreshes the entries on both sides, usually
+ * only one node of a pair rechecks the other.
+ *
+ * Exchanges borrow an idle connection that the daemon already holds to the
+ * peer (deadlock detection keeps one to every node by default), and otherwise
+ * use a connection that is closed right after the exchange.
+ *
+ * Hot standbys only learn the versions of the primaries, announcing node ID 0
+ * so that peers do not record them under the node ID of their primary, and
+ * only while rechecks are enabled, since nobody announces to a standby. A
+ * standby that gets promoted forgets what it learned, so that it announces
+ * itself to every peer.
  *
  * citus_minimum_cluster_version() then derives the cluster-wide minimum from the
  * local map with no fan-out. It returns NULL while the version of any active
@@ -46,6 +59,7 @@
 
 #include "access/xlog.h"
 #include "common/hashfn.h"
+#include "common/pg_prng.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -65,6 +79,7 @@
 #include "distributed/metadata_cache.h"
 #include "distributed/metadata_utility.h"
 #include "distributed/remote_commands.h"
+#include "distributed/time_constants.h"
 #include "distributed/worker_manager.h"
 
 #define EXCHANGE_NODE_VERSION_COMMAND \
@@ -77,6 +92,17 @@
  */
 #define EXCHANGE_RETRY_MIN_DELAY_MS (5 * 1000)
 #define EXCHANGE_RETRY_MAX_DELAY_MS (60 * 1000)
+
+/*
+ * A known peer is rechecked after citus.cluster_version_recheck_interval plus
+ * a random delay of up to this share of it, so that the rechecks of peers that
+ * were learned together are spread out, and the two nodes of a pair rarely
+ * recheck each other at the same time.
+ */
+#define RECHECK_MAX_JITTER_PERMILLE 250
+
+/* bounds the time a daemon iteration spends on rechecking known peers */
+#define MAX_RECHECKS_PER_ITERATION 16
 
 
 /*
@@ -98,7 +124,19 @@ typedef struct NodeCitusVersionEntry
 	/* hash key, must be the first field */
 	NodeCitusVersionHashKey key;
 	int32 citusVersion;
+
+	/* when the version was recorded, and the jitter added to its next recheck */
+	TimestampTz recordedAt;
+	int recheckJitterPermille;
 } NodeCitusVersionEntry;
+
+/* what the map knows about the version of a peer */
+typedef enum PeerVersionState
+{
+	PEER_VERSION_UNKNOWN,
+	PEER_VERSION_RECHECK_DUE,
+	PEER_VERSION_CURRENT
+} PeerVersionState;
 
 /* control struct guarding the shared-memory map */
 typedef struct ClusterVersionControlData
@@ -123,12 +161,16 @@ typedef struct PeerExchangeRetryEntry
 } PeerExchangeRetryEntry;
 
 
+/* GUC: time between rechecks of the version of a known peer in ms, -1 disables */
+int ClusterVersionRecheckInterval = 10 * MS_PER_MINUTE;
+
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static ClusterVersionControlData *ClusterVersionControl = NULL;
 static HTAB *NodeCitusVersionHash = NULL;
 
 /* process-local, only used by the maintenance daemon */
 static HTAB *PeerExchangeRetryHash = NULL;
+static bool LastAnnounceWasInRecovery = false;
 
 
 PG_FUNCTION_INFO_V1(citus_version_num);
@@ -140,14 +182,18 @@ static void InitNodeCitusVersionHashKey(NodeCitusVersionHashKey *key,
 										const char *nodeName, int32 nodePort);
 static NodeCitusVersionEntry * FindNodeCitusVersionEntry(const char *nodeName,
 														 int32 nodePort);
-static bool NodeCitusVersionKnown(const char *nodeName, int32 nodePort);
+static PeerVersionState GetPeerVersionState(const char *nodeName, int32 nodePort,
+											TimestampTz now);
+static bool RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now);
+static void ForgetNodeVersionsOfDatabase(void);
 static void PruneStaleNodeVersions(List *activeNodeList);
 static bool NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort);
 static bool ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 										 int32 *peerVersion);
+static MultiConnection * BorrowIdleConnection(WorkerNode *peer);
 static bool ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now);
 static void RecordFailedExchange(WorkerNode *peer, TimestampTz now);
-static void PruneExchangeRetryState(List *activeNodeList);
+static void PruneExchangeRetryState(List *activeNodeList, TimestampTz now);
 static uint32 NodeCitusVersionHashHash(const void *key, Size keysize);
 static int NodeCitusVersionHashCompare(const void *a, const void *b, Size keysize);
 
@@ -169,8 +215,8 @@ citus_version_num(PG_FUNCTION_ARGS)
  * is served from the node-local shared-memory map, so there is no fan-out. It
  * returns NULL when the version of any active primary is not known, e.g. while
  * a peer is unreachable or runs a Citus version that cannot report its version
- * through citus_internal.exchange_node_version(), and on hot standbys, which do
- * not take part in the exchange.
+ * through citus_internal.exchange_node_version(), and on hot standbys while
+ * rechecks are disabled.
  */
 Datum
 citus_minimum_cluster_version(PG_FUNCTION_ARGS)
@@ -235,8 +281,8 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
  * not allowed: in recovery, and with citus.use_secondary_nodes set to 'always'.
  * A hot standby shares the group, and thus the node ID, of its primary, but is
  * a different server. Therefore, in recovery no active primary is treated as
- * the local node; since standbys do not take part in the exchange, the primaries
- * are then unknown.
+ * the local node; their versions are known only if the standby learned them,
+ * which it does while rechecks are enabled.
  */
 int32
 CitusMinimumClusterVersionNum(bool *allKnown)
@@ -244,6 +290,9 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 	bool inRecovery = RecoveryInProgress();
 	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
 	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
+
+	/* a standby cannot refresh what it learned without rechecks */
+	bool ignoreLearnedVersions = inRecovery && ClusterVersionRecheckInterval < 0;
 
 	int32 minimumVersion = CITUS_VERSION_NUM;
 	bool everythingKnown = true;
@@ -262,7 +311,7 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 		NodeCitusVersionEntry *entry =
 			FindNodeCitusVersionEntry(workerNode->workerName, workerNode->workerPort);
 
-		if (entry == NULL || entry->citusVersion <= 0)
+		if (entry == NULL || entry->citusVersion <= 0 || ignoreLearnedVersions)
 		{
 			everythingKnown = false;
 			continue;
@@ -302,6 +351,11 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
 	NodeCitusVersionHashKey key;
 	InitNodeCitusVersionHashKey(&key, nodeName, nodePort);
 
+	TimestampTz now = GetCurrentTimestamp();
+	int recheckJitterPermille =
+		(int) pg_prng_uint64_range(&pg_global_prng_state, 0,
+								   RECHECK_MAX_JITTER_PERMILLE);
+
 	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
 
 	bool found = false;
@@ -310,6 +364,8 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
 	if (entry != NULL)
 	{
 		entry->citusVersion = citusVersion;
+		entry->recordedAt = now;
+		entry->recheckJitterPermille = recheckJitterPermille;
 	}
 
 	LWLockRelease(&ClusterVersionControl->lock);
@@ -317,18 +373,41 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
 
 
 /*
- * AnnounceLocalCitusVersion makes sure this database's part of the map has an
- * entry for the current endpoint of every active primary peer. The maintenance
- * daemon calls it on every iteration outside of recovery, so it is cheap when
- * nothing changed: peers that already have an entry are skipped without a
- * round-trip. Every other peer is sent this node's version and its reply is
- * recorded. A peer whose exchange fails stays without an entry and is retried
- * after a delay that doubles with each failure, up to a minute. Must run inside
- * a transaction.
+ * AnnounceLocalCitusVersion makes sure this database's part of the map has a
+ * current entry for the endpoint of every active primary peer. The maintenance
+ * daemon calls it on every iteration, so it is cheap when nothing changed:
+ * peers whose entry is current are skipped without a round-trip. Every other
+ * peer, i.e. one without an entry or one that is due for a recheck, is sent
+ * this node's version and its reply is recorded. A failed exchange keeps the
+ * version known before, if any, and is retried after a delay that doubles with
+ * each failure, up to a minute. Must run inside a transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
 {
+	bool inRecovery = RecoveryInProgress();
+
+	/*
+	 * What a standby learned is current, but the peers still have the version
+	 * of the old primary at its address: forget it, so that the promoted node
+	 * announces itself to every peer.
+	 */
+	if (LastAnnounceWasInRecovery && !inRecovery)
+	{
+		ForgetNodeVersionsOfDatabase();
+	}
+
+	LastAnnounceWasInRecovery = inRecovery;
+
+	/*
+	 * Nobody announces to a standby, so it could never refresh what it learned
+	 * without rechecks.
+	 */
+	if (inRecovery && ClusterVersionRecheckInterval < 0)
+	{
+		return;
+	}
+
 	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
 
 	/* drop entries for endpoints that are no longer active primaries */
@@ -337,9 +416,11 @@ AnnounceLocalCitusVersion(void)
 	/*
 	 * Peers record us under our pg_dist_node entry. If we are not in the
 	 * metadata (e.g. a coordinator that was never added to it), announce node
-	 * ID 0: peers then skip recording us, but we still learn their versions.
+	 * ID 0: peers then skip recording us, but we still learn their versions. A
+	 * standby announces node ID 0 as well, since its pg_dist_node entry is its
+	 * primary's, and no primary is the local node.
 	 */
-	int32 localNodeId = GetLocalNodeId();
+	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
 	int32 announcedNodeId = localNodeId;
 	if (localNodeId <= 0 ||
 		localNodeId == GLOBAL_PID_NODE_ID_FOR_NODES_NOT_IN_METADATA)
@@ -348,15 +429,32 @@ AnnounceLocalCitusVersion(void)
 	}
 
 	TimestampTz now = GetCurrentTimestamp();
+	int recheckCount = 0;
 
 	WorkerNode *peer = NULL;
 	foreach_declared_ptr(peer, nodeList)
 	{
-		if (peer->nodeId == localNodeId ||
-			NodeCitusVersionKnown(peer->workerName, peer->workerPort) ||
-			ExchangeIsBackingOff(peer, now))
+		if (peer->nodeId == localNodeId)
 		{
 			continue;
+		}
+
+		PeerVersionState versionState =
+			GetPeerVersionState(peer->workerName, peer->workerPort, now);
+		if (versionState == PEER_VERSION_CURRENT || ExchangeIsBackingOff(peer, now))
+		{
+			continue;
+		}
+
+		/* peers without a known version are never deferred */
+		if (versionState == PEER_VERSION_RECHECK_DUE)
+		{
+			if (recheckCount >= MAX_RECHECKS_PER_ITERATION)
+			{
+				continue;
+			}
+
+			recheckCount++;
 		}
 
 		int32 peerVersion = 0;
@@ -370,8 +468,8 @@ AnnounceLocalCitusVersion(void)
 		}
 	}
 
-	/* forget the retry state of peers that are known now, or no longer active */
-	PruneExchangeRetryState(nodeList);
+	/* forget the retry state of peers that are current now, or no longer active */
+	PruneExchangeRetryState(nodeList, now);
 }
 
 
@@ -387,15 +485,20 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 							 int32 *peerVersion)
 {
 	/*
-	 * Use a connection of our own and close it right away, so that the daemon
-	 * does not keep an idle connection to every peer, which would show up in
-	 * citus_stat_activity there. Exchanges are rare, so the extra connection
-	 * setup does not matter.
+	 * Borrow an idle connection that the daemon already holds to the peer,
+	 * which is usually the one of deadlock detection. Otherwise, use a
+	 * connection of our own and close it right away, so that the daemon does
+	 * not leave an idle connection behind on every peer, which would show up
+	 * in citus_stat_activity there.
 	 */
-	int connectionFlags = FORCE_NEW_CONNECTION;
-	MultiConnection *connection = GetNodeConnection(connectionFlags,
-												   peer->workerName,
-												   peer->workerPort);
+	MultiConnection *connection = BorrowIdleConnection(peer);
+	bool borrowedConnection = connection != NULL;
+	if (!borrowedConnection)
+	{
+		int connectionFlags = FORCE_NEW_CONNECTION;
+		connection = GetNodeConnection(connectionFlags, peer->workerName,
+									   peer->workerPort);
+	}
 
 	char *command = psprintf(EXCHANGE_NODE_VERSION_COMMAND, announcedNodeId,
 							 CITUS_VERSION_NUM);
@@ -427,9 +530,39 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 		ForgetResults(connection);
 	}
 
-	CloseConnection(connection);
+	/*
+	 * A borrowed connection stays cached for its owner; if it broke, it is
+	 * closed at the end of the transaction anyway.
+	 */
+	if (!borrowedConnection)
+	{
+		CloseConnection(connection);
+	}
 
 	return exchanged;
+}
+
+
+/*
+ * BorrowIdleConnection returns an idle, healthy connection to the peer that
+ * this process already has open, or NULL if there is none.
+ */
+static MultiConnection *
+BorrowIdleConnection(WorkerNode *peer)
+{
+	MultiConnection *connection = ConnectionAvailableToNode(peer->workerName,
+															peer->workerPort,
+															CurrentUserName(),
+															CurrentDatabaseName());
+	if (connection == NULL ||
+		connection->pgConn == NULL ||
+		PQstatus(connection->pgConn) != CONNECTION_OK ||
+		PQtransactionStatus(connection->pgConn) != PQTRANS_IDLE)
+	{
+		return NULL;
+	}
+
+	return connection;
 }
 
 
@@ -499,11 +632,12 @@ RecordFailedExchange(WorkerNode *peer, TimestampTz now)
 
 /*
  * PruneExchangeRetryState removes the retry state of peers whose version is
- * known now (e.g. because they announced themselves after a restart), or that
- * are no longer active primaries.
+ * current now (e.g. because they announced themselves after a restart), or that
+ * are no longer active primaries. A peer whose recheck failed is still known
+ * but not current, so it keeps backing off.
  */
 static void
-PruneExchangeRetryState(List *activeNodeList)
+PruneExchangeRetryState(List *activeNodeList, TimestampTz now)
 {
 	if (PeerExchangeRetryHash == NULL)
 	{
@@ -518,11 +652,45 @@ PruneExchangeRetryState(List *activeNodeList)
 	{
 		if (!NodeEndpointInList(activeNodeList, retryEntry->key.hostname,
 								retryEntry->key.port) ||
-			NodeCitusVersionKnown(retryEntry->key.hostname, retryEntry->key.port))
+			GetPeerVersionState(retryEntry->key.hostname, retryEntry->key.port,
+								now) == PEER_VERSION_CURRENT)
 		{
 			/* removing the entry that the scan just returned is allowed */
 			hash_search(PeerExchangeRetryHash, &retryEntry->key, HASH_REMOVE, NULL);
 		}
+	}
+}
+
+
+/*
+ * ForgetNodeVersionsOfDatabase removes all entries of the current database
+ * from the map, and the retry state of this daemon, so that the daemon
+ * exchanges versions with every peer again.
+ */
+static void
+ForgetNodeVersionsOfDatabase(void)
+{
+	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+
+	HASH_SEQ_STATUS status;
+	hash_seq_init(&status, NodeCitusVersionHash);
+
+	NodeCitusVersionEntry *entry = NULL;
+	while ((entry = (NodeCitusVersionEntry *) hash_seq_search(&status)) != NULL)
+	{
+		if (entry->key.databaseOid == MyDatabaseId)
+		{
+			/* removing the entry that the scan just returned is allowed */
+			hash_search(NodeCitusVersionHash, &entry->key, HASH_REMOVE, NULL);
+		}
+	}
+
+	LWLockRelease(&ClusterVersionControl->lock);
+
+	if (PeerExchangeRetryHash != NULL)
+	{
+		hash_destroy(PeerExchangeRetryHash);
+		PeerExchangeRetryHash = NULL;
 	}
 }
 
@@ -630,20 +798,46 @@ NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort)
 
 
 /*
- * NodeCitusVersionKnown returns whether the map has a version for the node at
- * nodeName:nodePort in the current database.
+ * GetPeerVersionState returns whether the map has a version for the node at
+ * nodeName:nodePort in the current database, and if so, whether it is due for
+ * a recheck.
  */
-static bool
-NodeCitusVersionKnown(const char *nodeName, int32 nodePort)
+static PeerVersionState
+GetPeerVersionState(const char *nodeName, int32 nodePort, TimestampTz now)
 {
+	PeerVersionState versionState = PEER_VERSION_UNKNOWN;
+
 	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
 
 	NodeCitusVersionEntry *entry = FindNodeCitusVersionEntry(nodeName, nodePort);
-	bool known = entry != NULL && entry->citusVersion > 0;
+	if (entry != NULL && entry->citusVersion > 0)
+	{
+		versionState = RecheckIsDue(entry, now) ? PEER_VERSION_RECHECK_DUE :
+					   PEER_VERSION_CURRENT;
+	}
 
 	LWLockRelease(&ClusterVersionControl->lock);
 
-	return known;
+	return versionState;
+}
+
+
+/*
+ * RecheckIsDue returns whether the version in the entry was recorded longer
+ * than citus.cluster_version_recheck_interval, plus the entry's jitter, ago.
+ */
+static bool
+RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now)
+{
+	if (ClusterVersionRecheckInterval < 0)
+	{
+		return false;
+	}
+
+	int64 recheckDelayMs = (int64) ClusterVersionRecheckInterval *
+						   (1000 + entry->recheckJitterPermille) / 1000;
+
+	return now >= TimestampTzPlusMilliseconds(entry->recordedAt, recheckDelayMs);
 }
 
 
