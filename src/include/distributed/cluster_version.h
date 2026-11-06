@@ -32,12 +32,15 @@ extern void SetNodeCitusVersion(const char *nodeName, int32 nodePort,
  * the active primary nodes, derived from the shared-memory map; the local node
  * always contributes its own compiled version. If allKnown is not NULL it is set
  * to false when the version of some active primary is not known for its current
- * endpoint (always the case on a hot standby), in which case callers that gate
- * features should treat their requirement as not satisfied.
+ * endpoint (e.g. on a hot standby while rechecks are disabled), in which case
+ * callers that gate features should treat their requirement as not satisfied.
  */
 extern int32 CitusMinimumClusterVersionNum(bool *allKnown);
 
-/* maintenance daemon entry point, called on every iteration outside of recovery */
+/* maintenance daemon entry point, called on every iteration */
 extern void AnnounceLocalCitusVersion(void);
+
+/* GUC: time between rechecks of the version of a known peer in ms, -1 disables */
+extern int ClusterVersionRecheckInterval;
 
 #endif /* CLUSTER_VERSION_H */

@@ -1198,6 +1198,24 @@ RegisterCitusConfigVariables(void)
 		GUC_STANDARD,
 		NULL, NULL, NULL);
 
+	DefineCustomIntVariable(
+		"citus.cluster_version_recheck_interval",
+		gettext_noop("Sets the time between rechecks of the Citus version of "
+					 "the other nodes."),
+		gettext_noop("The maintenance daemon learns the loaded Citus version of "
+					 "the other nodes, which announce their version when they "
+					 "restart. Announcements do not reach every node, e.g. a "
+					 "coordinator that is not in the metadata, so the daemon "
+					 "rechecks the version of each known node this often, "
+					 "which bounds how long a version can stay stale. Hot "
+					 "standbys only learn versions while rechecks are enabled. "
+					 "Use -1 to disable."),
+		&ClusterVersionRecheckInterval,
+		10 * MS_PER_MINUTE, -1, 7 * MS_PER_DAY,
+		PGC_SIGHUP,
+		GUC_UNIT_MS | GUC_STANDARD,
+		NULL, NULL, NULL);
+
 	DefineCustomEnumVariable(
 		"citus.coordinator_aggregation_strategy",
 		gettext_noop("Sets the strategy for when an aggregate cannot be pushed down. "

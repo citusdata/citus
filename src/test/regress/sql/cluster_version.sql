@@ -59,3 +59,13 @@ SELECT citus_minimum_cluster_version() = :'local_version' AS coordinator_knows_a
 :wait_until_versions_known
 SELECT citus_minimum_cluster_version() = :'local_version' AS worker_2_knows_all;
 \c - - - :master_port
+
+-- known peers are rechecked periodically, which corrects a version that went
+-- stale without the peer restarting or changing its endpoint
+ALTER SYSTEM SET citus.cluster_version_recheck_interval TO '1s';
+SELECT pg_reload_conf();
+SELECT citus_internal.exchange_node_version(:worker_1_id, 140003) = citus_version_num() AS returns_local_version;
+DO $$ BEGIN FOR i IN 1 .. 1800 LOOP EXIT WHEN citus_minimum_cluster_version() IS DISTINCT FROM '14.0.3'; PERFORM pg_sleep(0.1); END LOOP; END $$;
+SELECT citus_minimum_cluster_version() = :'local_version' AS corrected_by_recheck;
+ALTER SYSTEM RESET citus.cluster_version_recheck_interval;
+SELECT pg_reload_conf();

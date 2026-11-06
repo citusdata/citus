@@ -734,29 +734,27 @@ CitusMaintenanceDaemonMain(Datum main_arg)
 		 * iteration rather than reacting to invalidations (which this loop
 		 * swallows by resetting the metadata cache before each transaction), so
 		 * node additions, endpoint changes and failed exchanges are always
-		 * (re)tried, the latter with a backoff. In steady state it does no
-		 * remote work. Standbys skip it, since they would announce themselves
-		 * under their primary's node ID.
+		 * (re)tried, the latter with a backoff. Known peers are rechecked every
+		 * citus.cluster_version_recheck_interval. Standbys only learn the
+		 * versions, without announcing themselves under their primary's node
+		 * ID, and only while rechecks are enabled.
 		 */
-		if (!RecoveryInProgress())
+		InvalidateMetadataSystemCache();
+		StartTransactionCommand();
+		PushActiveSnapshot(GetTransactionSnapshot());
+
+		if (!LockCitusExtension())
 		{
-			InvalidateMetadataSystemCache();
-			StartTransactionCommand();
-			PushActiveSnapshot(GetTransactionSnapshot());
-
-			if (!LockCitusExtension())
-			{
-				ereport(DEBUG1, (errmsg("could not lock the citus extension, "
-										"skipping cluster version announce")));
-			}
-			else if (CheckCitusVersion(DEBUG1) && CitusHasBeenLoaded())
-			{
-				AnnounceLocalCitusVersion();
-			}
-
-			PopActiveSnapshot();
-			CommitTransactionCommand();
+			ereport(DEBUG1, (errmsg("could not lock the citus extension, "
+									"skipping cluster version announce")));
 		}
+		else if (CheckCitusVersion(DEBUG1) && CitusHasBeenLoaded())
+		{
+			AnnounceLocalCitusVersion();
+		}
+
+		PopActiveSnapshot();
+		CommitTransactionCommand();
 
 		if (StatStatementsPurgeInterval > 0 &&
 			StatStatementsTrack != STAT_STATEMENTS_TRACK_NONE &&
