@@ -1,0 +1,3 @@
+# Recovery behavior absent from the N-1 coordinator library.
+test: isolation_recovery_group_id_change
+test: isolation_node_removal_recovery

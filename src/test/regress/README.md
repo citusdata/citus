@@ -214,6 +214,9 @@ version checks (`citus.enable_version_checks=off`, `columnar.enable_version_chec
 
 Not all schedules are compatible with N-1 testing:
 
+- `check-isolation` includes `isolation_current_schedule` only when the coordinator
+  uses the current library, including SQL N-1 and worker-only N-1 runs. These tests
+  assert recovery behavior absent from the old coordinator library.
 - **`check-multi-1-create-citus`** and **`check-multi-mx`**: These schedules drop and recreate the
    Citus extension using the default version, which is incompatible with N-1 setups.
 - **`check-vanilla`**: The test preparation steps have not yet been adapted for N-1 workflows.

@@ -205,9 +205,11 @@ check-multi-1-vg: all
 	--pg_ctl-timeout=360 --connection-timeout=500000 --valgrind-path=valgrind --valgrind-log-file=$(CITUS_VALGRIND_LOG_FILE) \
 	-- $(MULTI_REGRESS_OPTS) --schedule=$(citus_abs_srcdir)/multi_1_schedule $(EXTRA_TESTS)
 
+isolation_current_schedule = $(if $(and $(CITUSLIBDIR),$(filter all coordinatoronly,$(N1MODE))),,--schedule=$(citus_abs_srcdir)/isolation_current_schedule)
+
 check-isolation: all  $(isolation_test_files)
 	$(pg_regress_multi_check) --load-extension=citus --isolationtester \
-	-- $(MULTI_REGRESS_OPTS) --inputdir=$(citus_abs_srcdir)/build --schedule=$(citus_abs_srcdir)/isolation_schedule $(EXTRA_TESTS)
+	-- $(MULTI_REGRESS_OPTS) --inputdir=$(citus_abs_srcdir)/build --schedule=$(citus_abs_srcdir)/isolation_schedule $(isolation_current_schedule) $(EXTRA_TESTS)
 
 check-enterprise-isolation: all $(isolation_test_files)
 	$(pg_regress_multi_check) --load-extension=citus --isolationtester \
