@@ -1,0 +1,2 @@
+# These tests require the current coordinator library.
+test: isolation_deadlock_detection_txn_number_collision
