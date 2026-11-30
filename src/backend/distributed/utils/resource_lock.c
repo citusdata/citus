@@ -101,7 +101,6 @@ static bool IsFirstWorkerNode(void);
 static void CitusRangeVarCallbackForLockTable(const RangeVar *rangeVar, Oid relationId,
 											  Oid oldRelationId, void *arg);
 static AclResult CitusLockTableAclCheck(Oid relationId, LOCKMODE lockmode, Oid userId);
-static void SetLocktagForShardDistributionMetadata(int64 shardId, LOCKTAG *tag);
 
 
 /* exports for SQL callable functions */
@@ -530,7 +529,12 @@ LockShardDistributionMetadata(int64 shardId, LOCKMODE lockMode)
 }
 
 
-static void
+/*
+ * SetLocktagForShardDistributionMetadata sets the tag of the distribution
+ * metadata lock of the given shard. The colocated shards of hash-distributed
+ * and single-shard tables share one lock per shard index.
+ */
+void
 SetLocktagForShardDistributionMetadata(int64 shardId, LOCKTAG *tag)
 {
 	ShardInterval *shardInterval = LoadShardInterval(shardId);
@@ -684,6 +688,23 @@ LockTransactionRecovery(LOCKMODE lockmode)
 	SET_LOCKTAG_CITUS_OPERATION(tag, CITUS_TRANSACTION_RECOVERY);
 
 	(void) LockAcquire(&tag, lockmode, sessionLock, dontWait);
+}
+
+
+/*
+ * ConditionalLockTransactionRecovery tries to acquire the transaction recovery
+ * lock without waiting, and returns whether it succeeded.
+ */
+bool
+ConditionalLockTransactionRecovery(LOCKMODE lockmode)
+{
+	LOCKTAG tag;
+	const bool sessionLock = false;
+	const bool dontWait = true;
+
+	SET_LOCKTAG_CITUS_OPERATION(tag, CITUS_TRANSACTION_RECOVERY);
+
+	return LockAcquire(&tag, lockmode, sessionLock, dontWait) != LOCKACQUIRE_NOT_AVAIL;
 }
 
 

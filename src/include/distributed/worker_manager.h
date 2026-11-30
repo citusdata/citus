@@ -19,6 +19,7 @@
 #include "nodes/pg_list.h"
 #include "storage/lmgr.h"
 #include "storage/lockdefs.h"
+#include "utils/snapshot.h"
 
 
 /* Worker nodeName's, nodePort's, and nodeCluster's maximum length */
@@ -90,12 +91,15 @@ extern WorkerNode * FindNodeWithNodeId(int nodeId, bool missingOk);
 extern WorkerNode * FindNodeAnyClusterByNodeId(uint32 nodeId);
 extern WorkerNode * ModifiableWorkerNode(const char *nodeName, int32 nodePort);
 extern List * ReadDistNode(bool includeNodesFromOtherClusters);
+extern List * ReadDistNodeWithSnapshot(bool includeNodesFromOtherClusters,
+									   Snapshot snapshot);
 extern void EnsureCoordinator(void);
 extern void EnsurePropagationToCoordinator(void);
 extern void EnsureCoordinatorUnlessTenantSchema(Oid relationId);
 extern void EnsureCoordinatorIsInMetadata(void);
 extern void InsertCoordinatorIfClusterEmpty(void);
 extern void LockPgDistNodeOnCoordinatorViaSuperUser(LOCKMODE lockMode);
+extern void BlockDistributedQueriesOnMetadataNodes(void);
 extern uint32 GroupForNode(char *nodeName, int32 nodePort);
 extern WorkerNode * PrimaryNodeForGroup(int32 groupId, bool *groupContainsNodes);
 extern bool NodeIsPrimaryAndRemote(WorkerNode *worker);

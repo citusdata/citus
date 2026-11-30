@@ -490,6 +490,25 @@ SplitShard(SplitMode splitMode,
 
 	List *workersForPlacementList = GetWorkerNodesFromWorkerIds(nodeIdsForPlacementList);
 
+	/*
+	 * Lock the nodes that the split removes the shard from and adds the new
+	 * shards to, see AcquireShardTransferNodeLock().
+	 */
+	List *sourcePlacementList = ActiveShardPlacementList(shardIdToSplit);
+	ShardPlacement *sourcePlacement = NULL;
+	foreach_declared_ptr(sourcePlacement, sourcePlacementList)
+	{
+		bool missingOk = false;
+		WorkerNode *sourceNode = FindNodeWithNodeId(sourcePlacement->nodeId, missingOk);
+		AcquireShardTransferNodeLock(sourceNode, RowExclusiveLock, "split shards");
+	}
+
+	WorkerNode *targetNode = NULL;
+	foreach_declared_ptr(targetNode, workersForPlacementList)
+	{
+		AcquireShardTransferNodeLock(targetNode, RowExclusiveLock, "split shards");
+	}
+
 	ErrorIfNotAllNodesHaveReferenceTableReplicas(workersForPlacementList);
 
 	List *sourceColocatedShardIntervalList = NIL;
@@ -1631,13 +1650,20 @@ NonBlockingShardSplit(SplitOperation splitOperation,
 	 */
 	bool skipInterShardRelationshipCreation = false;
 
+	/*
+	 * For now we don't support automatically creating replica identities
+	 * (and maybe an index) for non-blocking shard splits, so we pass
+	 * useAutoIdentityLogicalReplication as false here.
+	 */
+	bool useAutoIdentityLogicalReplication = false;
 	CompleteNonBlockingShardTransfer(sourceColocatedShardIntervalList,
 									 sourceConnection,
 									 publicationInfoHash,
 									 logicalRepTargetList,
 									 groupedLogicalRepTargetsHash,
 									 SHARD_SPLIT,
-									 skipInterShardRelationshipCreation);
+									 skipInterShardRelationshipCreation,
+									 useAutoIdentityLogicalReplication);
 
 	/*
 	 * 10) Delete old shards metadata and mark the shards as to be deferred drop.

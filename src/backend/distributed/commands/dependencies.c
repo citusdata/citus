@@ -20,6 +20,7 @@
 #include "lib/stringinfo.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 
 #include "distributed/commands.h"
@@ -29,6 +30,7 @@
 #include "distributed/metadata/dependency.h"
 #include "distributed/metadata/distobject.h"
 #include "distributed/metadata_cache.h"
+#include "distributed/metadata_replay_security.h"
 #include "distributed/metadata_sync.h"
 #include "distributed/metadata_utility.h"
 #include "distributed/multi_executor.h"
@@ -55,7 +57,8 @@ static void EnsureObjectExistsOnAllNodes(const ObjectAddress *target,
 static char * ObjectExistsOnNodeCommand(const ObjectAddress *target);
 static bool RemoteCommandOnNodeReturnsRow(const char *nodeName, uint32 nodePort,
 										  const char *command);
-static List * GetDependencyCreateDDLCommands(const ObjectAddress *dependency);
+static List * GetDependencyCreateDDLCommands(const ObjectAddress *dependency,
+											 bool bundlePartitionMetadata);
 static bool ShouldPropagateObject(const ObjectAddress *address);
 static char * DropTableIfExistsCommand(Oid relationId);
 
@@ -194,7 +197,10 @@ EnsureObjectAndDependenciesExistOnAllNodes(const ObjectAddress *target)
 static void
 EnsureObjectExistsOnAllNodes(const ObjectAddress *target, bool forceRecreate)
 {
-	List *ddlCommands = GetDependencyCreateDDLCommands(target);
+	bool bundlePartitionMetadata = false;
+	List *ddlCommands = GetDependencyCreateDDLCommands(target,
+													   bundlePartitionMetadata);
+	ddlCommands = ProtectMetadataReplayCommandList(ddlCommands, target);
 
 	if (list_length(ddlCommands) == 0)
 	{
@@ -408,6 +414,7 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 
 	List *objectsWithCommands = NIL;
 	List *ddlCommands = NULL;
+	List *protectedDDLCommands = NIL;
 
 	/*
 	 * If there is any unsupported dependency or circular dependency exists, Citus can
@@ -438,8 +445,14 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 	ObjectAddress *object = NULL;
 	foreach_declared_ptr(object, objectsToBeCreated)
 	{
-		List *dependencyCommands = GetDependencyCreateDDLCommands(object);
+		bool bundlePartitionMetadata = false;
+		List *dependencyCommands = GetDependencyCreateDDLCommands(object,
+																  bundlePartitionMetadata)
+		;
 		ddlCommands = list_concat(ddlCommands, dependencyCommands);
+		protectedDDLCommands =
+			list_concat(protectedDDLCommands,
+						ProtectMetadataReplayCommandList(dependencyCommands, object));
 
 		/* create a new list with objects that actually created commands */
 		if (list_length(dependencyCommands) > 0)
@@ -455,6 +468,8 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 
 	/* since we are executing ddl commands lets disable propagation, primarily for mx */
 	ddlCommands = list_concat(list_make1(DISABLE_DDL_PROPAGATION), ddlCommands);
+	protectedDDLCommands = list_concat(list_make1(DISABLE_DDL_PROPAGATION),
+									   protectedDDLCommands);
 
 	/*
 	 * Make sure that no new nodes are added after this point until the end of the
@@ -528,9 +543,10 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 			const char *nodeName = workerNode->workerName;
 			uint32 nodePort = workerNode->workerPort;
 
+			/* this connection is the extension owner, hence the marked commands */
 			SendCommandListToWorkerOutsideTransaction(nodeName, nodePort,
 													  CitusExtensionOwnerName(),
-													  ddlCommands);
+													  protectedDDLCommands);
 		}
 	}
 
@@ -715,7 +731,10 @@ GetDistributableDependenciesForObject(const ObjectAddress *target)
 		 * in nodes, but we utilize logic it follows to choose the objects that could
 		 * be distributed
 		 */
-		List *dependencyCommands = GetDependencyCreateDDLCommands(dependency);
+		bool bundlePartitionMetadata = false;
+		List *dependencyCommands = GetDependencyCreateDDLCommands(dependency,
+																  bundlePartitionMetadata)
+		;
 
 		/* create a new list with dependencies that actually created commands */
 		if (list_length(dependencyCommands) > 0)
@@ -748,7 +767,8 @@ DropTableIfExistsCommand(Oid relationId)
  * commands to execute on a worker to create the object.
  */
 static List *
-GetDependencyCreateDDLCommands(const ObjectAddress *dependency)
+GetDependencyCreateDDLCommands(const ObjectAddress *dependency,
+							   bool bundlePartitionMetadata)
 {
 	switch (getObjectClass(dependency))
 	{
@@ -785,30 +805,8 @@ GetDependencyCreateDDLCommands(const ObjectAddress *dependency)
 
 				if (IsCitusTable(relationId))
 				{
-					bool creatingShellTableOnRemoteNode = true;
-					List *tableDDLCommands = GetFullTableCreationCommands(relationId,
-																		  WORKER_NEXTVAL_SEQUENCE_DEFAULTS,
-																		  INCLUDE_IDENTITY,
-																		  creatingShellTableOnRemoteNode);
-					TableDDLCommand *tableDDLCommand = NULL;
-					foreach_declared_ptr(tableDDLCommand, tableDDLCommands)
-					{
-						Assert(CitusIsA(tableDDLCommand, TableDDLCommand));
-						commandList = lappend(commandList, GetTableDDLCommand(
-												  tableDDLCommand));
-					}
-
-					/*
-					 * We need to drop table, if exists, first to make table creation
-					 * idempotent. Before dropping the table, we should also break
-					 * dependencies with sequences since `drop cascade table` would also
-					 * drop depended sequences. This is safe as we still record dependency
-					 * with the sequence during table creation.
-					 */
-					commandList = lcons(DropTableIfExistsCommand(relationId),
-										commandList);
-					commandList = lcons(WorkerDropSequenceDependencyCommand(relationId),
-										commandList);
+					commandList = ShellTableCreationCommandList(relationId,
+																bundlePartitionMetadata);
 				}
 
 				return commandList;
@@ -957,18 +955,90 @@ GetDependencyCreateDDLCommands(const ObjectAddress *dependency)
 
 
 /*
+ * ShellTableCreationCommandList returns the ordered list of DDL command strings
+ * that (re)create the shell table for the given Citus table on a worker node.
+ */
+List *
+ShellTableCreationCommandList(Oid relationId, bool bundlePartitionMetadata)
+{
+	List *commandList = NIL;
+
+	bool creatingShellTableOnRemoteNode = true;
+	List *tableDDLCommands = GetFullTableCreationCommands(relationId,
+														  WORKER_NEXTVAL_SEQUENCE_DEFAULTS,
+														  INCLUDE_IDENTITY,
+														  creatingShellTableOnRemoteNode);
+	TableDDLCommand *tableDDLCommand = NULL;
+	foreach_declared_ptr(tableDDLCommand, tableDDLCommands)
+	{
+		Assert(CitusIsA(tableDDLCommand, TableDDLCommand));
+		commandList = lappend(commandList, GetTableDDLCommand(tableDDLCommand));
+	}
+
+	/*
+	 * We need to drop table, if exists, first to make table creation
+	 * idempotent. Before dropping the table, we should also break
+	 * dependencies with sequences since `drop cascade table` would also
+	 * drop depended sequences. This is safe as we still record dependency
+	 * with the sequence during table creation.
+	 */
+	commandList = lcons(DropTableIfExistsCommand(relationId), commandList);
+	commandList = lcons(WorkerDropSequenceDependencyCommand(relationId), commandList);
+
+	if (bundlePartitionMetadata)
+	{
+		CitusTableCacheEntry *cacheEntry = GetCitusTableCacheEntry(relationId);
+		commandList = lappend(commandList, DistributionCreateCommand(cacheEntry));
+	}
+
+	return commandList;
+}
+
+
+/*
  * GetAllDependencyCreateDDLCommands iteratively calls GetDependencyCreateDDLCommands
  * for given dependencies.
  */
 List *
-GetAllDependencyCreateDDLCommands(const List *dependencies)
+GetAllDependencyCreateDDLCommands(const List *dependencies, bool bundlePartitionMetadata)
 {
 	List *commands = NIL;
 
 	ObjectAddress *dependency = NULL;
 	foreach_declared_ptr(dependency, dependencies)
 	{
-		commands = list_concat(commands, GetDependencyCreateDDLCommands(dependency));
+		commands = list_concat(commands,
+							   GetDependencyCreateDDLCommands(dependency,
+															  bundlePartitionMetadata));
+	}
+
+	return commands;
+}
+
+
+/*
+ * GetAllDependencyCreateDDLCommandsForMetadataReplay returns the commands that
+ * recreate the given dependencies, each marked with the owner of the object it
+ * recreates.
+ *
+ * Use this instead of GetAllDependencyCreateDDLCommands whenever the commands are
+ * sent through a superuser connection.
+ */
+List *
+GetAllDependencyCreateDDLCommandsForMetadataReplay(const List *dependencies,
+												   bool bundlePartitionMetadata)
+{
+	List *commands = NIL;
+
+	ObjectAddress *dependency = NULL;
+	foreach_declared_ptr(dependency, dependencies)
+	{
+		List *dependencyCommands =
+			GetDependencyCreateDDLCommands(dependency, bundlePartitionMetadata);
+
+		commands =
+			list_concat(commands,
+						ProtectMetadataReplayCommandList(dependencyCommands, dependency));
 	}
 
 	return commands;
@@ -1129,18 +1199,37 @@ ShouldPropagateAnyObject(List *addresses)
 /*
  * FilterObjectAddressListByPredicate takes a list of ObjectAddress *'s and returns a list
  * only containing the ObjectAddress *'s for which the predicate returned true.
+ *
+ * When flushCaches is true, the caller opts into periodically flushing the coordinator
+ * caches that grow while the predicate opens each object.
  */
 List *
-FilterObjectAddressListByPredicate(List *objectAddressList, AddressPredicate predicate)
+FilterObjectAddressListByPredicate(List *objectAddressList, AddressPredicate predicate,
+								   bool flushCaches)
 {
 	List *result = NIL;
 
+	int64 processedCount = 0;
 	ObjectAddress *address = NULL;
 	foreach_declared_ptr(address, objectAddressList)
 	{
 		if (predicate(address))
 		{
 			result = lappend(result, address);
+		}
+
+		/*
+		 * This loop opens each Citus table (and its dependencies), which accumulates
+		 * postgres relcache/catcache and Citus metadata cache entries on the
+		 * coordinator. For a very large number of distributed objects this transient
+		 * cache growth can exhaust coordinator memory during metadata sync.
+		 *
+		 * Both the input and result lists only hold ObjectAddresses, so it's safe to
+		 * flush the caches.
+		 */
+		if (flushCaches && MetadataSyncCacheFlushIntervalReached(++processedCount))
+		{
+			FlushCachesForMetadataSync();
 		}
 	}
 

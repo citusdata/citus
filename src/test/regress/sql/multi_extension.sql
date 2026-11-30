@@ -74,6 +74,21 @@ BEGIN
 END
 $func$ LANGUAGE plpgsql;
 
+-- helper function that returns true if output of given explain calls citus_shard_sizes()
+CREATE FUNCTION multi_extension.explain_has_citus_shard_sizes(explain_command text)
+RETURNS BOOLEAN AS $$
+DECLARE
+  query_plan text;
+BEGIN
+  FOR query_plan IN EXECUTE explain_command LOOP
+    IF query_plan ILIKE '%citus_shard_sizes%'
+    THEN
+        RETURN true;
+    END IF;
+  END LOOP;
+  RETURN false;
+END; $$ language plpgsql;
+
 CREATE SCHEMA test;
 :create_function_test_maintenance_worker
 
@@ -789,9 +804,51 @@ ALTER EXTENSION citus UPDATE TO '14.2-1';
 -- Should be empty result since upgrade+downgrade should be a no-op
 SELECT * FROM multi_extension.print_extension_changes();
 
+-- In 14.2-1, citus_tables view inner joins with table_sizes, so citus_shard_sizes()
+-- is called even when the query doesn't use table_size.
+SELECT multi_extension.explain_has_citus_shard_sizes($$
+  EXPLAIN (COSTS OFF) SELECT table_name, citus_table_type FROM citus_tables
+$$);
+
 -- Snapshot of state at 15.0-1
 ALTER EXTENSION citus UPDATE TO '15.0-1';
 SELECT * FROM multi_extension.print_extension_changes();
+
+-- In 15.0-1, citus_tables view left joins with table_sizes, so Postgres removes
+-- the join and doesn't call citus_shard_sizes() when the query doesn't use table_size.
+SELECT multi_extension.explain_has_citus_shard_sizes($$
+  EXPLAIN (COSTS OFF) SELECT table_name, citus_table_type FROM citus_tables
+$$);
+
+-- But citus_shard_sizes() is still called when the query uses table_size.
+SELECT multi_extension.explain_has_citus_shard_sizes($$
+  EXPLAIN (COSTS OFF) SELECT table_name, table_size FROM citus_tables
+$$);
+
+DROP FUNCTION multi_extension.explain_has_citus_shard_sizes(text);
+
+-- Exercise time_partitions after upgrading to the planner-safe definition.
+-- Keep this here rather than in multi_partitioning, which also runs against N-1 SQL.
+BEGIN;
+CREATE TABLE multi_extension.range_parent (k int) PARTITION BY RANGE (k);
+CREATE TABLE multi_extension.range_child PARTITION OF multi_extension.range_parent FOR VALUES FROM (0) TO (10);
+CREATE TABLE multi_extension.hash_parent (k int) PARTITION BY HASH (k);
+CREATE TABLE multi_extension.hash_child PARTITION OF multi_extension.hash_parent FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+SET LOCAL geqo_threshold = 2;
+SET LOCAL geqo_pool_size = 2;
+SET LOCAL geqo_generations = 1;
+-- EXECUTE replans each query, including join orders that call the function
+-- before matching the child to its parent and applying the partition filters.
+DO $$
+BEGIN
+  FOR seed IN 0..20 LOOP
+    PERFORM set_config('geqo_seed', (seed / 20.0)::text, true);
+    EXECUTE 'SELECT * FROM time_partitions';
+    EXECUTE 'SELECT parent_table, partition_column, partition, from_value, to_value FROM time_partitions';
+  END LOOP;
+END;
+$$;
+ROLLBACK;
 
 DROP TABLE multi_extension.prev_objects, multi_extension.extension_diff;
 

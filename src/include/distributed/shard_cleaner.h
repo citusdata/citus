@@ -42,7 +42,9 @@ typedef enum CleanupObject
 	CLEANUP_OBJECT_REPLICATION_SLOT = 3,
 	CLEANUP_OBJECT_PUBLICATION = 4,
 	CLEANUP_OBJECT_USER = 5,
-	CLEANUP_OBJECT_DATABASE = 6
+	CLEANUP_OBJECT_DATABASE = 6,
+	CLEANUP_OBJECT_REPLICA_IDENTITY = 7,
+	CLEANUP_OBJECT_INDEX = 8
 } CleanupObject;
 
 /*
@@ -92,6 +94,17 @@ extern OperationId RegisterOperationNeedingCleanup(void);
 extern void InsertCleanupOnSuccessRecordInCurrentTransaction(CleanupObject objectType,
 															 char *objectName,
 															 int nodeGroupId);
+
+/*
+ * ListCleanupRecordsForNodeGroup lists the current cleanup records of the
+ * resources on the given node group, and
+ * InsertCleanupOnSuccessRecordCopiesForOtherOperations inserts deferred
+ * cleanup records in the current transaction for their resources on another
+ * node group, which started as a physical copy of it.
+ */
+extern List * ListCleanupRecordsForNodeGroup(int nodeGroupId);
+extern void InsertCleanupOnSuccessRecordCopiesForOtherOperations(List *cleanupRecordList,
+																 int nodeGroupId);
 
 /*
  * InsertCleanupRecordInSeparateTransaction inserts a new pg_dist_cleanup entry

@@ -18,8 +18,10 @@
 #include "miscadmin.h"
 
 #include "access/htup_details.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_enum.h"
+#include "catalog/pg_index.h"
 #include "lib/stringinfo.h"
 #include "nodes/pg_list.h"
 #include "storage/lmgr.h"
@@ -31,6 +33,7 @@
 #include "utils/palloc.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "distributed/adaptive_executor.h"
 #include "distributed/backend_data.h"
@@ -107,12 +110,14 @@ static void ErrorIfSameNode(char *sourceNodeName, int sourceNodePort,
 static void CopyShardTables(List *shardIntervalList, char *sourceNodeName,
 							int32 sourceNodePort, char *targetNodeName,
 							int32 targetNodePort, bool useLogicalReplication,
+							bool useAutoIdentityLogicalReplication,
 							const char *operationName, uint32 optionFlags);
 static void CopyShardTablesViaLogicalReplication(List *shardIntervalList,
 												 char *sourceNodeName,
 												 int32 sourceNodePort,
 												 char *targetNodeName,
 												 int32 targetNodePort,
+												 bool useAutoIdentityLogicalReplication,
 												 uint32 optionFlags);
 
 static void CopyShardTablesViaBlockWrites(List *shardIntervalList, char *sourceNodeName,
@@ -503,6 +508,23 @@ TransferShards(int64 shardId, char *sourceNodeName,
 
 	AcquirePlacementColocationLock(distributedTableId, RowExclusiveLock, operationName);
 
+	/*
+	 * Lock the node that the shards are added to, and for moves also the node
+	 * that they are removed from, see AcquireShardTransferNodeLock().
+	 */
+	char *nodeLockOperationName = psprintf("%s shards", operationName);
+	WorkerNode *targetNode = FindWorkerNode(targetNodeName, targetNodePort);
+	AcquireShardTransferNodeLock(targetNode, RowExclusiveLock, nodeLockOperationName);
+	if (transferType == SHARD_TRANSFER_MOVE)
+	{
+		WorkerNode *sourceNode = FindWorkerNode(sourceNodeName, sourceNodePort);
+		if (sourceNode != NULL)
+		{
+			AcquireShardTransferNodeLock(sourceNode, RowExclusiveLock,
+										 nodeLockOperationName);
+		}
+	}
+
 	List *colocatedTableList;
 	List *colocatedShardList;
 
@@ -593,10 +615,16 @@ TransferShards(int64 shardId, char *sourceNodeName,
 			return;
 		}
 
+		/*
+		 * Whether shard transfer mode is set to TRANSFER_MODE_FORCE_LOGICAL_AUTO_IDENTITY
+		 * doesn't matter while creating the relationships, so we just pass false here.
+		 */
+		bool useAutoIdentityLogicalReplication = false;
 		CopyShardTables(colocatedShardList, sourceNodeName, sourceNodePort, targetNodeName
 						,
 						targetNodePort, (shardReplicationMode ==
 										 TRANSFER_MODE_FORCE_LOGICAL),
+						useAutoIdentityLogicalReplication,
 						operationFunctionName, optionFlags);
 
 		/* We don't need to do anything else, just return */
@@ -619,6 +647,10 @@ TransferShards(int64 shardId, char *sourceNodeName,
 	if (shardReplicationMode == TRANSFER_MODE_AUTOMATIC)
 	{
 		VerifyTablesHaveReplicaIdentity(colocatedTableList);
+	}
+	else if (shardReplicationMode == TRANSFER_MODE_FORCE_LOGICAL_AUTO_IDENTITY)
+	{
+		ErrorIfTablesCannotUseReplicaIdentityFull(colocatedTableList);
 	}
 
 	EnsureEnoughDiskSpaceForShardMove(colocatedShardList,
@@ -698,9 +730,12 @@ TransferShards(int64 shardId, char *sourceNodeName,
 		ErrorIfCleanupRecordForShardExists(qualifiedShardName);
 	}
 
+	bool useAutoIdentityLogicalReplication =
+		(shardReplicationMode == TRANSFER_MODE_FORCE_LOGICAL_AUTO_IDENTITY);
 	CopyShardTables(colocatedShardList, sourceNodeName, sourceNodePort, targetNodeName,
-					targetNodePort, useLogicalReplication, operationFunctionName,
-					optionFlags);
+					targetNodePort, useLogicalReplication,
+					useAutoIdentityLogicalReplication,
+					operationFunctionName, optionFlags);
 
 	if (transferType == SHARD_TRANSFER_MOVE)
 	{
@@ -778,7 +813,8 @@ TransferShards(int64 shardId, char *sourceNodeName,
  *    - Adds cleanup records to remove the shard data from clone node
  *
  * 3. Reference tables:
- *    - Inserts new placement records on the clone node
+ *    - Inserts new placement records on the clone node, for the reference
+ *      tables that the primary has a placement of
  *    - Data is already present on clone, so only metadata update is needed
  *
  * 4. Citus local tables (only when the primary is the coordinator):
@@ -787,14 +823,22 @@ TransferShards(int64 shardId, char *sourceNodeName,
  *    - A coordinator clone carries a byte-for-byte copy of that shard data, so
  *      cleanup records are added to drop the orphaned copy from the clone node
  *
+ * 5. Resources that earlier operations left on the primary for cleanup, like
+ *    the old placements of moved shards (primaryCleanupRecordList):
+ *    - The clone copied the ones that remained until it stopped replicating,
+ *      so cleanup records are added to drop these copies from the clone node
+ *
  * This function does not perform any actual data movement; it only updates the
  * shard placement metadata and schedules cleanup operations for later execution.
+ * primaryShardList and cloneShardList contain pointers to uint64 shard ids, and
+ * primaryCleanupRecordList comes from ListCleanupRecordsForNodeGroup().
  */
 void
 AdjustShardsForPrimaryCloneNodeSplit(WorkerNode *primaryNode,
 									 WorkerNode *cloneNode,
 									 List *primaryShardList,
-									 List *cloneShardList)
+									 List *cloneShardList,
+									 List *primaryCleanupRecordList)
 {
 	/* Input validation */
 	if (primaryNode == NULL || cloneNode == NULL)
@@ -821,7 +865,7 @@ AdjustShardsForPrimaryCloneNodeSplit(WorkerNode *primaryNode,
 	 * For these shards, we need to remove their data from the clone node
 	 * since the metadata already correctly reflects them on primary.
 	 */
-	uint64 shardId = 0;
+	uint64 *shardIdPointer = NULL;
 	uint32 primaryGroupId = GroupForNode(primaryNode->workerName, primaryNode->workerPort)
 	;
 	uint32 cloneGroupId = GroupForNode(cloneNode->workerName, cloneNode->workerPort);
@@ -835,9 +879,9 @@ AdjustShardsForPrimaryCloneNodeSplit(WorkerNode *primaryNode,
 	 * the shard data from the clone node. The metadata already correctly
 	 * reflects these shards on primary, so no metadata changes are needed.
 	 */
-	foreach_declared_int(shardId, primaryShardList)
+	foreach_declared_ptr(shardIdPointer, primaryShardList)
 	{
-		ShardInterval *shardInterval = LoadShardInterval(shardId);
+		ShardInterval *shardInterval = LoadShardInterval(*shardIdPointer);
 		List *colocatedShardList = ColocatedShardIntervalList(shardInterval);
 
 		char *qualifiedShardName = ConstructQualifiedShardName(shardInterval);
@@ -860,8 +904,9 @@ AdjustShardsForPrimaryCloneNodeSplit(WorkerNode *primaryNode,
 	ereport(NOTICE, (errmsg("processing %d shards for clone node GroupID %d", list_length(
 								cloneShardList), cloneGroupId)));
 
-	foreach_declared_int(shardId, cloneShardList)
+	foreach_declared_ptr(shardIdPointer, cloneShardList)
 	{
+		uint64 shardId = *shardIdPointer;
 		ShardInterval *shardInterval = LoadShardInterval(shardId);
 		List *colocatedShardList = ColocatedShardIntervalList(shardInterval);
 
@@ -942,6 +987,14 @@ AdjustShardsForPrimaryCloneNodeSplit(WorkerNode *primaryNode,
 	}
 
 	/*
+	 * The clone also has copies of the resources that earlier operations left
+	 * on the primary for cleanup, and their cleanup records refer only to the
+	 * primary, so schedule their cleanup on the clone as well.
+	 */
+	InsertCleanupOnSuccessRecordCopiesForOtherOperations(primaryCleanupRecordList,
+														 cloneGroupId);
+
+	/*
 	 * Handle reference tables - these need to be available on both
 	 * primary and clone nodes. Since the clone already has the data,
 	 * we just need to insert placement records for the clone node.
@@ -970,6 +1023,17 @@ AdjustShardsForPrimaryCloneNodeSplit(WorkerNode *primaryNode,
 		foreach_declared_ptr(colocatedShardInterval, colocatedShardList)
 		{
 			uint64 colocatedShardId = colocatedShardInterval->shardId;
+
+			/*
+			 * Reference tables are copied to a node that joins the cluster
+			 * only once a command needs them there, so the primary might not
+			 * have this one yet, and then neither does the clone.
+			 * replicate_reference_tables() copies it to both later.
+			 */
+			if (ActiveShardPlacementOnGroup(primaryGroupId, colocatedShardId) == NULL)
+			{
+				continue;
+			}
 
 			/*
 			 * Insert shard placement record for the clone node and
@@ -1470,8 +1534,15 @@ ErrorIfMoveUnsupportedTableType(Oid relationId)
 
 /*
  * VerifyTablesHaveReplicaIdentity throws an error if any of the tables
- * do not have a replica identity, which is required for logical replication
- * to replicate UPDATE and DELETE commands.
+ * cannot be safely transferred using logical replication in the automatic
+ * shard transfer mode.
+ *
+ * Logical replication needs to be able to publish UPDATE and DELETE commands. A
+ * table that has a REPLICA IDENTITY or PRIMARY KEY satisfies this directly. A
+ * table that has neither cannot publish its UPDATE/DELETE, so the publisher would
+ * reject the user's concurrent writes during the transfer. Therefore, in the
+ * automatic mode, we refuse such a table and direct the user to
+ * force_logical_auto_identity, force_logical, or block_writes.
  */
 void
 VerifyTablesHaveReplicaIdentity(List *colocatedTableList)
@@ -1482,21 +1553,106 @@ VerifyTablesHaveReplicaIdentity(List *colocatedTableList)
 	{
 		Oid colocatedTableId = lfirst_oid(colocatedTableCell);
 
-		if (!RelationCanPublishAllModifications(colocatedTableId))
+		if (RelationCanPublishAllModifications(colocatedTableId))
 		{
-			char *colocatedRelationName = get_rel_name(colocatedTableId);
-
-			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("cannot use logical replication to transfer shards of "
-								   "the relation %s since it doesn't have a REPLICA "
-								   "IDENTITY or PRIMARY KEY", colocatedRelationName),
-							errdetail("UPDATE and DELETE commands on the shard will "
-									  "error out during logical replication unless "
-									  "there is a REPLICA IDENTITY or PRIMARY KEY."),
-							errhint("If you wish to continue without a replica "
-									"identity set the shard_transfer_mode to "
-									"'force_logical' or 'block_writes'.")));
+			continue;
 		}
+
+		char *colocatedRelationName = get_rel_name(colocatedTableId);
+
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot use logical replication to transfer shards of "
+							   "the relation %s since it doesn't have a REPLICA "
+							   "IDENTITY or PRIMARY KEY", colocatedRelationName),
+						errdetail("UPDATE and DELETE commands on the shard will "
+								  "error out during logical replication unless "
+								  "there is a REPLICA IDENTITY or PRIMARY KEY."),
+						errhint("If you wish to continue without a replica "
+								"identity set the shard_transfer_mode to "
+								"'force_logical_auto_identity', 'force_logical' or "
+								"'block_writes'.")));
+	}
+}
+
+
+/*
+ * ErrorIfTablesCannotUseReplicaIdentityFull errors out if force_logical_auto_identity
+ * would set REPLICA IDENTITY FULL on a table that PostgreSQL cannot then apply
+ * UPDATE and DELETE commands to.
+ *
+ * force_logical_auto_identity temporarily sets REPLICA IDENTITY FULL on the source
+ * shards of tables that have no usable replica identity (see
+ * PrepareReplicaIdentitiesForPublication). For such a table the subscriber applies
+ * UPDATE and DELETE by comparing the whole old row (tuples_equal), which requires a
+ * btree/hash equality operator for every replicated column. Tables that already have
+ * a replica identity or primary key are published through that index instead and are
+ * not affected, so we only check the tables that would be published via
+ * REPLICA IDENTITY FULL.
+ */
+void
+ErrorIfTablesCannotUseReplicaIdentityFull(List *tableIdList)
+{
+	Oid relationId = InvalidOid;
+	foreach_declared_oid(relationId, tableIdList)
+	{
+		Relation relation = table_open(relationId, AccessShareLock);
+
+		/*
+		 * A partitioned parent holds no data of its own, and a table with a usable
+		 * replica identity or primary key is published through that index; neither
+		 * is ever set to REPLICA IDENTITY FULL by force_logical_auto_identity, so
+		 * neither needs every column to be comparable.
+		 *
+		 * We deliberately do NOT use RelationCanPublishAllModifications() here: it
+		 * also returns true for a table the user has already set to REPLICA IDENTITY
+		 * FULL, but such a table does need every replicated column to be comparable,
+		 * so we must still check it here.
+		 */
+		if (PartitionedTable(relationId) ||
+			OidIsValid(GetRelationIdentityOrPK(relation)))
+		{
+			table_close(relation, NoLock);
+			continue;
+		}
+
+		TupleDesc tupleDescriptor = RelationGetDescr(relation);
+
+		for (int attributeIndex = 0; attributeIndex < tupleDescriptor->natts;
+			 attributeIndex++)
+		{
+			Form_pg_attribute attributeForm = TupleDescAttr(tupleDescriptor,
+															attributeIndex);
+
+			/* the subscriber ignores dropped and generated columns */
+			if (attributeForm->attisdropped || attributeForm->attgenerated)
+			{
+				continue;
+			}
+
+			TypeCacheEntry *typeEntry = lookup_type_cache(attributeForm->atttypid,
+														  TYPECACHE_EQ_OPR_FINFO);
+			if (OidIsValid(typeEntry->eq_opr_finfo.fn_oid))
+			{
+				continue;
+			}
+
+			char *columnName = NameStr(attributeForm->attname);
+			char *typeName = format_type_be(attributeForm->atttypid);
+
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FUNCTION),
+							errmsg("cannot use shard transfer mode "
+								   "\"force_logical_auto_identity\" for relation %s",
+								   generate_qualified_relation_name(relationId)),
+							errdetail("Column \"%s\" has type %s, which has no equality "
+									  "operator required to replicate UPDATE and DELETE "
+									  "commands using REPLICA IDENTITY FULL.",
+									  columnName, typeName),
+							errhint("Add a replica identity or primary key to the "
+									"relation, or use shard transfer mode "
+									"\"force_logical\" or \"block_writes\".")));
+		}
+
+		table_close(relation, NoLock);
 	}
 }
 
@@ -1694,6 +1850,10 @@ LookupShardTransferMode(Oid shardReplicationModeOid)
 	{
 		shardReplicationMode = TRANSFER_MODE_FORCE_LOGICAL;
 	}
+	else if (strncmp(enumLabel, "force_logical_auto_identity", NAMEDATALEN) == 0)
+	{
+		shardReplicationMode = TRANSFER_MODE_FORCE_LOGICAL_AUTO_IDENTITY;
+	}
 	else if (strncmp(enumLabel, "block_writes", NAMEDATALEN) == 0)
 	{
 		shardReplicationMode = TRANSFER_MODE_BLOCK_WRITES;
@@ -1753,6 +1913,7 @@ ErrorIfReplicatingDistributedTableWithFKeys(List *tableIdList)
 static void
 CopyShardTables(List *shardIntervalList, char *sourceNodeName, int32 sourceNodePort,
 				char *targetNodeName, int32 targetNodePort, bool useLogicalReplication,
+				bool useAutoIdentityLogicalReplication,
 				const char *operationName, uint32 optionFlags)
 {
 	if (list_length(shardIntervalList) < 1)
@@ -1773,7 +1934,9 @@ CopyShardTables(List *shardIntervalList, char *sourceNodeName, int32 sourceNodeP
 	{
 		CopyShardTablesViaLogicalReplication(shardIntervalList, sourceNodeName,
 											 sourceNodePort, targetNodeName,
-											 targetNodePort, optionFlags);
+											 targetNodePort,
+											 useAutoIdentityLogicalReplication,
+											 optionFlags);
 	}
 	else
 	{
@@ -1795,7 +1958,9 @@ CopyShardTables(List *shardIntervalList, char *sourceNodeName, int32 sourceNodeP
 static void
 CopyShardTablesViaLogicalReplication(List *shardIntervalList, char *sourceNodeName,
 									 int32 sourceNodePort, char *targetNodeName,
-									 int32 targetNodePort, uint32 optionFlags)
+									 int32 targetNodePort,
+									 bool useAutoIdentityLogicalReplication,
+									 uint32 optionFlags)
 {
 	MemoryContext localContext = AllocSetContextCreate(CurrentMemoryContext,
 													   "CopyShardTablesViaLogicalReplication",
@@ -1839,7 +2004,7 @@ CopyShardTablesViaLogicalReplication(List *shardIntervalList, char *sourceNodeNa
 	/* data copy is done seperately when logical replication is used */
 	LogicallyReplicateShards(shardIntervalList, sourceNodeName,
 							 sourceNodePort, targetNodeName, targetNodePort,
-							 skipRelationshipCreation);
+							 skipRelationshipCreation, useAutoIdentityLogicalReplication);
 }
 
 

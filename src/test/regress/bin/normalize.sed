@@ -67,6 +67,9 @@ s/name_len_12345678901234567890123456789012345678_fcd8ab6f_[0-9]+/name_len_12345
 /DEBUG:  concurrent ROOT page split/d
 /DEBUG: .+creating and filling new WAL file/d
 
+# ignore asynchronous I/O diagnostics that can randomly appear with pg18
+/^DEBUG:  io [0-9]+ +\|op .*\|target .*\|state .*: /d
+
 # normalize debug connection failure
 s/DEBUG:  connection to the remote node/WARNING:  connection to the remote node/g
 
@@ -87,6 +90,11 @@ s/(NOTICE:  [a-z]+ cascades to table ".*)_[0-9]{5,}"/\1_xxxxx"/g
 
 # connection id
 s/connectionId: [0-9]+/connectionId: xxxxxxx/g
+
+# cached prepared statement names are numbered per connection
+s/(issuing (PREPARE |EXECUTE )?__citus_stmt_)[0-9]+/\1xxx/g
+s/(stmt __citus_stmt_)[0-9]+/\1xxx/g
+s/fast path( \(DML\))?: plan [0-9]+ shard/fast path\1: plan xxx shard/g
 
 # Remove trailing whitespace
 s/ *$//g
@@ -258,6 +266,10 @@ s/^(DETAIL:  "[a-z\ ]+ )pg_temp_[0-9]+(\..*" will be created only locally)$/\1pg
 # will be replaced with
 #   WARNING:  "function func(bigint)" has dependency on unsupported object "schema pg_temp_xxx"
 s/^(WARNING|ERROR)(:  "[a-z\ ]+ .*" has dependency on unsupported object) "schema pg_temp_[0-9]+"$/\1\2 "schema pg_temp_xxx"/g
+
+# pg_depend does not guarantee which local table dependency is visited first.
+s/^(WARNING:  "view regular_schema_worker_5\.table_10_view_1" has dependency to "table regular_schema_worker_5\.local_table_)[56](" that is not in Citus' metadata)$/\1x\2/g
+s/^(HINT:  Distribute "table regular_schema_worker_5\.local_table_)[56](" first to distribute "view regular_schema_worker_5\.table_10_view_1")$/\1x\2/g
 
 # remove jobId's from the messages of the background rebalancer
 s/^ERROR:  A rebalance is already running as job [0-9]+$/ERROR:  A rebalance is already running as job xxx/g
@@ -468,3 +480,13 @@ s/local_table_5_col_1_fkey_([0-9]+)/local_table_5_col_1_fkey1_\1/g
 # these rules can be removed when PG19 is the minimum supported version
 /^([[:space:]]*)139264$/ s/139264$/131072/
 /^([[:space:]]*[0-9]+[[:space:]]+[|][[:space:]]+)139264$/ s/139264$/131072/
+
+# PG19 adds the IO option to EXPLAIN. Citus spells every option out, so remote
+# EXPLAIN commands carry a no-op "IO FALSE" that earlier versions do not send.
+# these rules can be removed when PG19 is the minimum supported version
+s/, IO FALSE,/,/g
+s/"io": false, //g
+
+# The catch-up timeout of citus_promote_clone_and_rebalance() reports WAL
+# positions that vary between runs
+s/Target WAL position is [0-9A-F]+\/[0-9A-F]+; last observed replay position is [0-9A-F]+\/[0-9A-F]+/Target WAL position is X\/X; last observed replay position is X\/X/g
