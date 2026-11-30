@@ -139,4 +139,34 @@ ORDER BY sq.a
 LIMIT 1;
 
 SET client_min_messages TO ERROR;
+
+-- Query-local range table indexes must not make the reference side of the
+-- nested outer join look distributed, causing every shard task to be skipped.
+SELECT count(*), count(s.a)
+FROM (SELECT d1.a FROM d1 RIGHT JOIN r1 USING (a) ORDER BY d1.a) s
+LEFT JOIN d1 USING (a);
+
+-- A different distributed table at the outer query level has the same issue.
+SELECT count(*), count(s.a)
+FROM (SELECT d1.a FROM d1 RIGHT JOIN r1 USING (a) ORDER BY d1.a) s
+LEFT JOIN d2 USING (a);
+
+-- The equivalent LEFT JOIN spelling must return the same duplicate and NULL rows.
+SELECT count(*), count(s.a)
+FROM (SELECT d1.a FROM r1 LEFT JOIN d1 USING (a) ORDER BY d1.a) s
+LEFT JOIN d2 USING (a);
+
+-- PostgreSQL removes the join to d4_unique, but d4_unique stays on the outer
+-- side of the d2 join. A removed relation contributes no shard tasks, so it must
+-- not cause d2's shards to be skipped. Disable router planning so that this
+-- single-shard query uses the pushdown planner.
+CREATE TABLE d4_unique(a int PRIMARY KEY);
+SELECT create_distributed_table('d4_unique', 'a', colocate_with => 'd1');
+INSERT INTO d4_unique VALUES (1), (2), (3);
+SET citus.enable_router_execution TO off;
+SELECT count(*), count(d2.a)
+FROM (SELECT r1.a FROM r1 LEFT JOIN d4_unique ON r1.a = d4_unique.a) s
+LEFT JOIN d2 ON s.a = d2.a AND d2.a = 1;
+RESET citus.enable_router_execution;
+
 DROP SCHEMA recurring_join_pushdown CASCADE;
