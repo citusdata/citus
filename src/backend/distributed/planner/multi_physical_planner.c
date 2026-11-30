@@ -178,6 +178,7 @@ static uint32 HashPartitionCount(void);
 static Job * BuildJobTreeTaskList(Job *jobTree,
 								  PlannerRestrictionContext *plannerRestrictionContext);
 static bool IsInnerTableOfOuterJoin(RelationRestriction *relationRestriction,
+									List *relationRestrictionList,
 									bool *outerPartHasDistributedTable);
 static void ErrorIfUnsupportedShardDistribution(Query *query);
 static Task * QueryPushdownTaskCreate(Query *originalQuery, int shardIndex,
@@ -2379,6 +2380,7 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 		 * distributed table.
 		 */
 		if (IsInnerTableOfOuterJoin(relationRestriction,
+									relationRestrictionContext->relationRestrictionList,
 									&outerPartHasDistributedTable))
 		{
 			if (outerPartHasDistributedTable)
@@ -2482,10 +2484,11 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
  *   b) on the inner part of said join
  *
  *  The function also sets outerPartHasDistributedTable if the outer part
- *  of the corresponding join has a distributed table.
+ *  of the corresponding join has a distributed table in relationRestrictionList.
  */
 static bool
 IsInnerTableOfOuterJoin(RelationRestriction *relationRestriction,
+						List *relationRestrictionList,
 						bool *outerPartHasDistributedTable)
 {
 	RestrictInfo *joinInfo = NULL;
@@ -2507,19 +2510,19 @@ IsInnerTableOfOuterJoin(RelationRestriction *relationRestriction,
 		if (!isInOuter)
 		{
 			/*
-			 * Range table indexes are local to each query level. Resolve the
-			 * outer relations in this restriction's PlannerInfo, not against
-			 * distributed table indexes collected from other subqueries.
+			 * Range table indexes are local to each query level, so only look at
+			 * relations planned with this restriction's PlannerInfo. Use relation
+			 * restrictions rather than range table entries: a relation removed by
+			 * PostgreSQL's join removal can stay in outer_relids, but it has no
+			 * restriction and therefore contributes no shard tasks.
 			 */
-			PlannerInfo *plannerInfo = relationRestriction->plannerInfo;
 			*outerPartHasDistributedTable = false;
-			int outerRelationIndex = -1;
-			while ((outerRelationIndex = bms_next_member(joinInfo->outer_relids,
-														 outerRelationIndex)) >= 0)
+			RelationRestriction *outerRestriction = NULL;
+			foreach_declared_ptr(outerRestriction, relationRestrictionList)
 			{
-				RangeTblEntry *outerRte =
-					plannerInfo->simple_rte_array[outerRelationIndex];
-				if (IsTableWithDistKeyRTE((Node *) outerRte))
+				if (outerRestriction->plannerInfo == relationRestriction->plannerInfo &&
+					bms_is_member(outerRestriction->index, joinInfo->outer_relids) &&
+					IsTableWithDistKeyRTE((Node *) outerRestriction->rte))
 				{
 					*outerPartHasDistributedTable = true;
 					break;
