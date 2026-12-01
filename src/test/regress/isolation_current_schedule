@@ -1,2 +1,4 @@
 # These tests require the current coordinator library.
+test: isolation_recovery_group_id_change
+test: isolation_node_removal_recovery
 test: isolation_deadlock_detection_txn_number_collision
