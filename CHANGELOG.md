@@ -1,4 +1,4 @@
-### citus v12.1.17 (November 23, 2026) ###
+### citus v12.1.18 (November 23, 2026) ###
 
 * Adds compatibility with PostgreSQL 14.25, 15.20 and 16.16, including fixes
   for queries affected by outer-join removal and system-column or whole-row
