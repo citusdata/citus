@@ -197,3 +197,28 @@ test: multi_having_var_remapping
 # check-multi-1-create-citus, which is not part of the N-1 test matrix.
 # ----------
 test: node_removal_transaction_recovery
+
+# ----------
+# local_dist_join_removed_outer_join covers PostgreSQL join-removal compatibility
+# absent from the N-1 (14.2.0) coordinator library. Run it only under
+# check-multi-1-create-citus, which is not part of the N-1 test matrix.
+# Move back to multi_1_schedule at Citus 15.
+# ----------
+test: local_dist_join_removed_outer_join
+
+# ----------
+# insert_select_single_shard_table_8959 covers an INSERT ... SELECT crash
+# (#8959) fixed in 14.3; the N-1 (14.2-1) coordinator library still segfaults
+# or produces invalid worker SQL on these statements, so this cannot run under
+# the N-1 test matrix. Move back to multi_1_schedule at Citus 15.
+# ----------
+test: insert_select_single_shard_table_8959
+
+# ----------
+# insert_typmod_routing covers routing INSERTs by the distribution column
+# value after the column's typmod is applied. The N-1 coordinator library
+# routes a constant value before the typmod is applied, so this cannot run
+# under the N-1 test matrix. Move to multi_1_schedule once the N-1 library has
+# the fix.
+# ----------
+test: insert_typmod_routing
