@@ -2110,11 +2110,11 @@ When a Citus operation needs a connection to a worker node (hostname, port, user
 - Pick any connection (default), open a new one if none exists
 - Force a new connection (FORCE_NEW_CONNECTION), even if connections already exist
 - Pick a connection outside of a transaction (OUTSIDE_TRANSACTION), or open a new one if none exists
-- Pick the connection used for metadata syncing (REQUIRE_METADATA_CONNECTION), or open a new one if none exists and mark it for metadata syncing
+- Pick the connection used for metadata operations in the current transaction (REQUIRE_METADATA_CONNECTION), or pick or open one and use it for metadata operations until the transaction ends
 
 In addition, the caller can claim a connection exclusively, in which case it will not be returned until it is unclaimed (or transaction end). For instance, the adaptive executor claims connections it uses exclusively. When it calls `StartNodeUserDatabaseConnection` again, it will always get a new connection that it can use to parallelize the query.
 
-It is important that global commands like creating a type, or a function, or changing Citus metadata, all use the same connection. Otherwise, we might end up creating a type over one connection, and a function that depends on it over another. The use of the REQUIRE_METADATA_CONNECTION flag prevents this.
+It is important that global commands like creating a type, or a function, or changing Citus metadata, all use the same connection. Otherwise, we might end up creating a type over one connection, and a function that depends on it over another. The use of the REQUIRE_METADATA_CONNECTION flag prevents this. If the metadata connection of the transaction is not available after a remote transaction was started over it, for instance because it is claimed, the request errors out rather than using another connection. If no remote transaction was started over it, for instance because it failed to connect, another connection is used instead. OUTSIDE_TRANSACTION requests do not return that connection.
 
 The FORCE_NEW_CONNECTION and OUTSIDE_TRANSACTION flags can BOTH be used to execute (and commit) commands outside of the current transaction. Many usages of the older FORCE_NEW_CONNECTION flag could perhaps be replaced by OUTSIDE_TRANSACTION. A benefit of FORCE_NEW_CONNECTION is that it can provide a more intuitive way to parallelize commands than claiming connections exclusively. For instance, the `run_command_on_shards` uses FORCE_NEW_CONNECTION for this purpose.
 
@@ -2417,6 +2417,15 @@ For DDL paths that can be initiated from a worker, currently the create / alter 
 These are also what makes implicit reference table replication safe when triggered from a worker (see the [Reference tables](#citus-concepts) definition). Note that the table-level `ShareLock` on `pg_dist_node` that these paths additionally take remotely on the coordinator is described separately under [Lock Types](#lock-types).
 
 Within the scope of these locks, code paths that can never be initiated from a worker do not check the local node role at all and they just acquire the lock locally as before. The "should we acquire this remotely on the coordinator?" branch only exists in the worker-initiable paths.
+
+#### Citus Advisory Locks 5: Shard transfer node locks
+
+The colocation locks are per colocation group, so they cannot tell which nodes an operation adds shards to or removes shards from. `AcquireShardTransferNodeLock()` locks a node instead, by its group id:
+
+* Shard moves and copies (`TransferShards()`) take it in `RowExclusiveLock` for the target node, and moves also for the source node. Splits (`SplitShard()`, which also serves `create_distributed_table_concurrently`) take it for the source node and the target nodes. The blocking rebalancer and `replicate_table_shards()` take it for all nodes in their plan, for their whole run, since they run every move or copy in a separate transaction. `RowExclusiveLock` does not conflict with itself, so these operations do not block each other.
+* `citus_promote_clone_and_rebalance()` takes it in `ExclusiveLock` for the node whose clone it promotes, so that no shard is added to or removed from the node while the clone catches up. Otherwise the clone could miss data that only reaches the node after it stops replicating.
+
+All of these operations run on the coordinator, so the lock is only taken there. Like the colocation locks, it is acquired without waiting: the operation that comes second errors out.
 
 ### 4. **Low-level Locks (SpinLocks and LWLocks)**:
 
