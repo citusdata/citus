@@ -12,6 +12,8 @@ CREATE SCHEMA move_after_modifications;
 SET search_path TO move_after_modifications;
 -- some moves below would otherwise wait for their own transaction forever
 SET statement_timeout TO '60s';
+-- to check for the cleanup records of this test at the end
+SELECT coalesce(max(record_id), 0) AS last_cleanup_record_id FROM pg_dist_cleanup \gset
 CREATE TABLE dist (id int PRIMARY KEY, value int);
 SELECT create_distributed_table('dist', 'id', shard_count => 8, colocate_with => 'none');
 INSERT INTO dist SELECT i, i FROM generate_series(1, 100) i;
@@ -77,8 +79,12 @@ SELECT citus_move_shard_placement(:third_shard_id, 'localhost', :worker_1_port, 
 ROLLBACK;
 
 RESET statement_timeout;
-SELECT public.wait_for_resource_cleanup();
+-- citus_cleanup_orphaned_resources() skips the records of removed nodes, which
+-- earlier tests in the schedule can leave behind, so wait_for_resource_cleanup()
+-- could wait forever; only check for the records of this test
 SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
 DROP SCHEMA move_after_modifications CASCADE;
 RESET client_min_messages;
 
