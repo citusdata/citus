@@ -222,6 +222,13 @@ Not all schedules are compatible with N-1 testing:
 - **`check-vanilla`**: The test preparation steps have not yet been adapted for N-1 workflows.
 - **`check-operations-1-create-citus`**: Six-worker operations tests requiring fixes
   absent from the N-1 coordinator library run only in the normal test matrix.
+- **`check-add-backup-node`**: When `CITUSLIBDIR` is set and `N1MODE` is `all` or
+  `coordinatoronly`, a generated schedule omits the clone promotion tests that require the
+  coordinator library of this release: `multi_add_node_from_backup_negative`,
+  `multi_add_node_from_backup_coordinator`, `multi_add_node_from_backup_concurrent`,
+  `multi_add_node_from_backup_fence`, `multi_add_node_from_backup_identity_failure` and
+  `multi_add_node_from_backup_reference_tables`. SQL-only and worker-only N-1 runs still
+  include them.
 
 The `multi_1_create_citus_schedule` was split out from `multi_1_schedule` to isolate tests that
 drop/create the Citus extension, so the remaining `multi_1_schedule` tests can be reused safely
