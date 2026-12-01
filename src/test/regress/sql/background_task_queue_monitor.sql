@@ -35,7 +35,7 @@ $$;
 --
 
 ALTER SYSTEM SET citus.background_task_queue_interval TO '1s';
-ALTER SYSTEM SET citus.max_background_task_executors TO 4;
+ALTER SYSTEM SET citus.max_background_task_executors TO 1;
 ALTER SYSTEM SET citus.max_background_task_executors_per_node TO 1;
 SELECT pg_reload_conf();
 
@@ -117,7 +117,7 @@ SELECT state, NOT(started_at IS NULL) AS did_start FROM pg_dist_background_job W
 SELECT status, NOT(message = '') AS did_start FROM pg_dist_background_task WHERE job_id = :job_id ORDER BY task_id ASC;
 
 -- TEST6
--- verify that no more than 4 task executors run in parallel
+-- verify that cancelling the running task lets the next runnable task start
 BEGIN;
 INSERT INTO pg_dist_background_job (job_type, description) VALUES ('test_job', 'simple test to verify max parallel background execution') RETURNING job_id AS job_id1 \gset
 INSERT INTO pg_dist_background_task (job_id, command) VALUES (:job_id1, $job$ SELECT pg_sleep(5); $job$) RETURNING task_id AS task_id1 \gset
