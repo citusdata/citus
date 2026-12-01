@@ -41,6 +41,13 @@ You can pass `--repeat` or `r` parameter to run the given test for multiple time
 src/test/regress/citus_tests/run_test.py multi_utility_warnings -r 1000
 ```
 
+Follower-schedule tests include their preceding setup tests and create a fresh
+primary/follower cluster for each repetition, since they change replication topology.
+
+Output-plugin-denial tests also include their preceding setup and use a cluster
+with the Citus logical decoding plugin excluded from the allowlist.
+Both routes support `--valgrind` while preserving these cluster settings.
+
 To force the script to use base schedules rather than minimal ones, you can
 pass `-b` or `--use-base-schedule`.
 
@@ -210,6 +217,8 @@ Not all schedules are compatible with N-1 testing:
 - **`check-multi-1-create-citus`** and **`check-multi-mx`**: These schedules drop and recreate the
    Citus extension using the default version, which is incompatible with N-1 setups.
 - **`check-vanilla`**: The test preparation steps have not yet been adapted for N-1 workflows.
+- **`check-operations-1-create-citus`**: Six-worker operations tests requiring fixes
+  absent from the N-1 coordinator library run only in the normal test matrix.
 
 The `multi_1_create_citus_schedule` was split out from `multi_1_schedule` to isolate tests that
 drop/create the Citus extension, so the remaining `multi_1_schedule` tests can be reused safely
