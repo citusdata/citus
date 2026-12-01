@@ -49,6 +49,8 @@ SELECT 1 FROM master_add_node('localhost', :worker_2_port);
 (1 row)
 
 ALTER SYSTEM SET citus.background_task_queue_interval TO '1s';
+ALTER SYSTEM SET citus.max_background_task_executors = 1;
+ALTER SYSTEM SET citus.max_background_task_executors_per_node = 1;
 SELECT pg_reload_conf();
  pg_reload_conf
 ---------------------------------------------------------------------
@@ -344,13 +346,6 @@ FROM pg_dist_background_task_depend D  WHERE job_id = 17778 ORDER BY D.task_id, 
 -- and that we can change the GUC on the fly
 -- citus_task_wait calls are used to ensure consistent pg_dist_background_task query
 -- output i.e. to avoid flakiness
-ALTER SYSTEM SET citus.max_background_task_executors_per_node = 1;
-SELECT pg_reload_conf();
- pg_reload_conf
----------------------------------------------------------------------
- t
-(1 row)
-
 -- First let's restart the scenario
 DROP SCHEMA background_rebalance_parallel CASCADE;
 TRUNCATE pg_dist_background_job CASCADE;
@@ -537,17 +532,14 @@ SELECT citus_task_wait(1015, desired_status => 'running');
 
 (1 row)
 
--- Both tasks can start. Either may finish before the snapshot.
-SELECT job_id, task_id,
-       CASE WHEN task_id IN (1014, 1015) AND status IN ('running', 'done')
-            THEN 'started' ELSE status::text END AS status,
-       nodes_involved
+-- The total limit is 1, so task 1014 has finished before task 1015 starts.
+SELECT job_id, task_id, status, nodes_involved
 FROM pg_dist_background_task WHERE job_id in (:job_id) ORDER BY task_id;
  job_id | task_id |  status  | nodes_involved
 ---------------------------------------------------------------------
   17779 |    1013 | done     | {50,56}
-  17779 |    1014 | started  | {50,57}
-  17779 |    1015 | started  | {50,56}
+  17779 |    1014 | done     | {50,57}
+  17779 |    1015 | running  | {50,56}
   17779 |    1016 | blocked  | {50,57}
   17779 |    1017 | runnable | {50,56}
   17779 |    1018 | blocked  | {50,57}
@@ -601,13 +593,6 @@ SELECT citus_rebalance_stop();
  citus_rebalance_stop
 ---------------------------------------------------------------------
 
-(1 row)
-
-ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
-SELECT pg_reload_conf();
- pg_reload_conf
----------------------------------------------------------------------
- t
 (1 row)
 
 -- PART 3
@@ -877,9 +862,11 @@ select citus_remove_node('localhost', :worker_3_port);
 (1 row)
 
 -- PART 4
--- Same kind of scenario as PART 1, but calling citus_rebalance_start() without
--- arguments. A single task copies the missing reference table placements, but
--- moves of different shard groups in the same colocation group can run in parallel.
+-- Expected differences from PART 1:
+--   * reference table shards are copied by one task per (shard, missing node)
+--     instead of a single replicate_reference_tables() task, and
+--   * moves of the same colocation group do not depend on each other, they only
+--     depend on the reference table copies and on node-based ordering.
 ALTER SEQUENCE pg_dist_background_task_task_id_seq RESTART 2000;
 CREATE SCHEMA background_rebalance_parallel;
 SET search_path TO background_rebalance_parallel;
@@ -933,41 +920,63 @@ SELECT 1 FROM citus_add_node('localhost', :worker_4_port);
         1
 (1 row)
 
-SELECT citus_rebalance_start AS job_id FROM citus_rebalance_start() \gset
+SELECT citus_rebalance_start AS job_id
+FROM citus_rebalance_start(parallel_transfer_reference_tables := true,
+                           parallel_transfer_colocated_shards := true) \gset
 SELECT citus_rebalance_wait();
  citus_rebalance_wait
 ---------------------------------------------------------------------
 
 (1 row)
 
-SELECT task_id, command
+-- reference table copy tasks are prefixed with a SET LOCAL application_name that
+-- contains the gpid of the backend, which differs between runs, so strip it.
+-- Also mask the source node of reference table copies: it is the coordinator when
+-- the coordinator is in the metadata and a worker otherwise, which depends on how
+-- the test is run.
+CREATE FUNCTION task_command(p_task_id bigint) RETURNS text AS $$
+    SELECT regexp_replace(
+               regexp_replace(command, '^SET LOCAL application_name TO ''[^'']*'';\s*', ''),
+               'copy_single_shard_placement\((\d+),\d+,', 'copy_single_shard_placement(\1,<source>,')
+    FROM pg_dist_background_task WHERE task_id = p_task_id;
+$$ LANGUAGE sql;
+SELECT task_id, task_command(task_id)
 FROM pg_dist_background_task WHERE job_id = :job_id ORDER BY task_id;
- task_id |                               command
+ task_id |                                          task_command
 ---------------------------------------------------------------------
-    2000 | SELECT pg_catalog.replicate_reference_tables('auto')
-    2001 | SELECT pg_catalog.citus_move_shard_placement(85674101,62,64,'auto')
-    2002 | SELECT pg_catalog.citus_move_shard_placement(85674100,61,65,'auto')
-    2003 | SELECT pg_catalog.citus_move_shard_placement(85674109,62,64,'auto')
-    2004 | SELECT pg_catalog.citus_move_shard_placement(85674108,61,65,'auto')
-(5 rows)
+    2000 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,3,'auto')
+    2001 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,4,'auto')
+    2002 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,3,'auto')
+    2003 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,4,'auto')
+    2004 | SELECT pg_catalog.citus_move_shard_placement(85674101,62,64,'auto')
+    2005 | SELECT pg_catalog.citus_move_shard_placement(85674100,61,65,'auto')
+    2006 | SELECT pg_catalog.citus_move_shard_placement(85674109,62,64,'auto')
+    2007 | SELECT pg_catalog.citus_move_shard_placement(85674108,61,65,'auto')
+(8 rows)
 
 -- 85674100 and 85674101 are both shards of table1_colg1, so their moves are in the
 -- same colocation group, yet neither move depends on the other
-SELECT task_id, depends_on
+SELECT task_id, task_command(task_id), depends_on, task_command(depends_on)
 FROM pg_dist_background_task_depend WHERE job_id = :job_id ORDER BY task_id, depends_on ASC;
- task_id | depends_on
+ task_id |                                          task_command                                           | depends_on |                                          task_command
 ---------------------------------------------------------------------
-    2001 |       2000
-    2002 |       2000
-    2003 |       2000
-    2004 |       2000
-(4 rows)
+    2001 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,4,'auto') |       2000 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,3,'auto')
+    2003 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,4,'auto') |       2002 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,3,'auto')
+    2004 | SELECT pg_catalog.citus_move_shard_placement(85674101,62,64,'auto')                             |       2001 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,4,'auto')
+    2004 | SELECT pg_catalog.citus_move_shard_placement(85674101,62,64,'auto')                             |       2003 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,4,'auto')
+    2005 | SELECT pg_catalog.citus_move_shard_placement(85674100,61,65,'auto')                             |       2001 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,4,'auto')
+    2005 | SELECT pg_catalog.citus_move_shard_placement(85674100,61,65,'auto')                             |       2003 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,4,'auto')
+    2006 | SELECT pg_catalog.citus_move_shard_placement(85674109,62,64,'auto')                             |       2001 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,4,'auto')
+    2006 | SELECT pg_catalog.citus_move_shard_placement(85674109,62,64,'auto')                             |       2003 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,4,'auto')
+    2007 | SELECT pg_catalog.citus_move_shard_placement(85674108,61,65,'auto')                             |       2001 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,64,4,'auto')
+    2007 | SELECT pg_catalog.citus_move_shard_placement(85674108,61,65,'auto')                             |       2003 | SELECT citus_internal.citus_internal_copy_single_shard_placement(85674116,<source>,65,4,'auto')
+(10 rows)
 
 -- every task finished and both new nodes got their reference table placement
 SELECT status, count(*) FROM pg_dist_background_task WHERE job_id = :job_id GROUP BY status;
  status | count
 ---------------------------------------------------------------------
- done   |     5
+ done   |     8
 (1 row)
 
 SELECT nodeport, count(*)
@@ -1001,6 +1010,164 @@ select citus_remove_node('localhost', :worker_4_port);
  citus_remove_node
 ---------------------------------------------------------------------
 
+(1 row)
+
+-- PART 5
+-- Pin the 8/4 executor limits and the transfer options so the scenario does not
+-- change if the defaults change.
+ALTER SYSTEM SET citus.max_background_task_executors = 8;
+ALTER SYSTEM SET citus.max_background_task_executors_per_node = 4;
+SELECT pg_reload_conf();
+ pg_reload_conf
+---------------------------------------------------------------------
+ t
+(1 row)
+
+CREATE SCHEMA background_rebalance_parallel;
+SET search_path TO background_rebalance_parallel;
+CREATE TABLE distributed_table (id int PRIMARY KEY);
+SELECT create_distributed_table('distributed_table', 'id', shard_count => 8, colocate_with => 'none');
+ create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+CREATE TABLE ref_table (id int PRIMARY KEY);
+SELECT create_reference_table('ref_table');
+ create_reference_table
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT 1 FROM citus_add_node('localhost', :worker_3_port);
+ ?column?
+---------------------------------------------------------------------
+        1
+(1 row)
+
+SELECT 1 FROM citus_add_node('localhost', :worker_4_port);
+ ?column?
+---------------------------------------------------------------------
+        1
+(1 row)
+
+SELECT citus_rebalance_start AS job_id
+FROM citus_rebalance_start(parallel_transfer_reference_tables := false,
+                           parallel_transfer_colocated_shards := true) \gset
+SELECT citus_job_wait(:job_id);
+ citus_job_wait
+---------------------------------------------------------------------
+
+(1 row)
+
+-- One reference copy task, with all four moves depending only on that task.
+SELECT status, count(*) FROM pg_dist_background_task WHERE job_id = :job_id GROUP BY status ORDER BY status;
+ status | count
+---------------------------------------------------------------------
+ done   |     5
+(1 row)
+
+SELECT count(*) AS reference_copy_tasks
+FROM pg_dist_background_task WHERE job_id = :job_id AND command LIKE 'SELECT pg_catalog.replicate_reference_tables(%';
+ reference_copy_tasks
+---------------------------------------------------------------------
+                    1
+(1 row)
+
+SELECT count(*) AS move_dependencies, count(*) FILTER (WHERE
+       prerequisite.command LIKE 'SELECT pg_catalog.replicate_reference_tables(%') AS reference_copy_dependencies
+FROM pg_dist_background_task_depend AS dependency
+JOIN pg_dist_background_task AS prerequisite ON prerequisite.task_id = dependency.depends_on
+WHERE dependency.job_id = :job_id;
+ move_dependencies | reference_copy_dependencies
+---------------------------------------------------------------------
+                 4 |                           4
+(1 row)
+
+-- Hold the executors with an advisory lock so no task finishes before the
+-- snapshot. The fifth task on node 1 hits the per-node limit. The only task
+-- on node 3 hits the global limit after four tasks each on nodes 1 and 2 start.
+ALTER SEQUENCE pg_dist_background_task_task_id_seq RESTART 3000;
+SELECT pg_advisory_lock(85674, 1);
+ pg_advisory_lock
+---------------------------------------------------------------------
+
+(1 row)
+
+BEGIN;
+INSERT INTO pg_dist_background_job (job_type, description)
+VALUES ('test_job', 'background executor limits') RETURNING job_id \gset
+INSERT INTO pg_dist_background_task (job_id, command, nodes_involved)
+SELECT :job_id, 'SELECT pg_advisory_xact_lock_shared(85674, 1)', ARRAY[node_id]
+FROM (VALUES (1, 5), (2, 4), (3, 1)) AS nodes(node_id, task_count)
+CROSS JOIN LATERAL generate_series(1, task_count) AS task_number
+ORDER BY node_id, task_number;
+COMMIT;
+SET statement_timeout TO '15s';
+SELECT citus_task_wait(3008, desired_status => 'running');
+ citus_task_wait
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT nodes_involved, status, count(*)
+FROM pg_dist_background_task WHERE job_id = :job_id
+GROUP BY nodes_involved, status ORDER BY nodes_involved, status;
+ nodes_involved |  status  | count
+---------------------------------------------------------------------
+ {1}            | runnable |     1
+ {1}            | running  |     4
+ {2}            | running  |     4
+ {3}            | runnable |     1
+(4 rows)
+
+SELECT pg_advisory_unlock(85674, 1);
+ pg_advisory_unlock
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT citus_job_wait(:job_id);
+ citus_job_wait
+---------------------------------------------------------------------
+
+(1 row)
+
+RESET statement_timeout;
+SELECT status, count(*) FROM pg_dist_background_task WHERE job_id = :job_id GROUP BY status ORDER BY status;
+ status | count
+---------------------------------------------------------------------
+ done   |    10
+(1 row)
+
+DROP SCHEMA background_rebalance_parallel CASCADE;
+TRUNCATE pg_dist_background_job CASCADE;
+TRUNCATE pg_dist_background_task CASCADE;
+TRUNCATE pg_dist_background_task_depend;
+SELECT public.wait_for_resource_cleanup();
+ wait_for_resource_cleanup
+---------------------------------------------------------------------
+
+(1 row)
+
+select citus_remove_node('localhost', :worker_3_port);
+ citus_remove_node
+---------------------------------------------------------------------
+
+(1 row)
+
+select citus_remove_node('localhost', :worker_4_port);
+ citus_remove_node
+---------------------------------------------------------------------
+
+(1 row)
+
+ALTER SYSTEM RESET citus.max_background_task_executors;
+ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
+SELECT pg_reload_conf();
+ pg_reload_conf
+---------------------------------------------------------------------
+ t
 (1 row)
 
 -- keep the rest of the tests inact that depends node/group ids

@@ -34,6 +34,8 @@ SELECT 1 FROM master_add_node('localhost', :worker_1_port);
 SELECT 1 FROM master_add_node('localhost', :worker_2_port);
 
 ALTER SYSTEM SET citus.background_task_queue_interval TO '1s';
+ALTER SYSTEM SET citus.max_background_task_executors = 1;
+ALTER SYSTEM SET citus.max_background_task_executors_per_node = 1;
 SELECT pg_reload_conf();
 
 -- Colocation group 1: create two tables table1_colg1, table2_colg1 and in a colocation group
@@ -151,9 +153,6 @@ FROM pg_dist_background_task_depend D  WHERE job_id = 17778 ORDER BY D.task_id, 
 -- citus_task_wait calls are used to ensure consistent pg_dist_background_task query
 -- output i.e. to avoid flakiness
 
-ALTER SYSTEM SET citus.max_background_task_executors_per_node = 1;
-SELECT pg_reload_conf();
-
 -- First let's restart the scenario
 DROP SCHEMA background_rebalance_parallel CASCADE;
 TRUNCATE pg_dist_background_job CASCADE;
@@ -230,11 +229,8 @@ SELECT pg_reload_conf();
 SELECT citus_task_wait(1014, desired_status => 'running');
 SELECT citus_task_wait(1015, desired_status => 'running');
 
--- Both tasks can start. Either may finish before the snapshot.
-SELECT job_id, task_id,
-       CASE WHEN task_id IN (1014, 1015) AND status IN ('running', 'done')
-            THEN 'started' ELSE status::text END AS status,
-       nodes_involved
+-- The total limit is 1, so task 1014 has finished before task 1015 starts.
+SELECT job_id, task_id, status, nodes_involved
 FROM pg_dist_background_task WHERE job_id in (:job_id) ORDER BY task_id;
 
 -- decrease back to 1
@@ -250,8 +246,6 @@ SELECT job_id, task_id, status, nodes_involved
 FROM pg_dist_background_task WHERE job_id in (:job_id) ORDER BY task_id;
 
 SELECT citus_rebalance_stop();
-ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
-SELECT pg_reload_conf();
 
 -- PART 3
 -- Test to verify that there's a hard dependency when A specific node is first being used as a
@@ -414,9 +408,11 @@ SELECT public.wait_for_resource_cleanup();
 select citus_remove_node('localhost', :worker_3_port);
 
 -- PART 4
--- Same kind of scenario as PART 1, but calling citus_rebalance_start() without
--- arguments. A single task copies the missing reference table placements, but
--- moves of different shard groups in the same colocation group can run in parallel.
+-- Expected differences from PART 1:
+--   * reference table shards are copied by one task per (shard, missing node)
+--     instead of a single replicate_reference_tables() task, and
+--   * moves of the same colocation group do not depend on each other, they only
+--     depend on the reference table copies and on node-based ordering.
 ALTER SEQUENCE pg_dist_background_task_task_id_seq RESTART 2000;
 CREATE SCHEMA background_rebalance_parallel;
 SET search_path TO background_rebalance_parallel;
@@ -440,15 +436,29 @@ SELECT create_reference_table('ref_table');
 SELECT 1 FROM citus_add_node('localhost', :worker_3_port);
 SELECT 1 FROM citus_add_node('localhost', :worker_4_port);
 
-SELECT citus_rebalance_start AS job_id FROM citus_rebalance_start() \gset
+SELECT citus_rebalance_start AS job_id
+FROM citus_rebalance_start(parallel_transfer_reference_tables := true,
+                           parallel_transfer_colocated_shards := true) \gset
 SELECT citus_rebalance_wait();
 
-SELECT task_id, command
+-- reference table copy tasks are prefixed with a SET LOCAL application_name that
+-- contains the gpid of the backend, which differs between runs, so strip it.
+-- Also mask the source node of reference table copies: it is the coordinator when
+-- the coordinator is in the metadata and a worker otherwise, which depends on how
+-- the test is run.
+CREATE FUNCTION task_command(p_task_id bigint) RETURNS text AS $$
+    SELECT regexp_replace(
+               regexp_replace(command, '^SET LOCAL application_name TO ''[^'']*'';\s*', ''),
+               'copy_single_shard_placement\((\d+),\d+,', 'copy_single_shard_placement(\1,<source>,')
+    FROM pg_dist_background_task WHERE task_id = p_task_id;
+$$ LANGUAGE sql;
+
+SELECT task_id, task_command(task_id)
 FROM pg_dist_background_task WHERE job_id = :job_id ORDER BY task_id;
 
 -- 85674100 and 85674101 are both shards of table1_colg1, so their moves are in the
 -- same colocation group, yet neither move depends on the other
-SELECT task_id, depends_on
+SELECT task_id, task_command(task_id), depends_on, task_command(depends_on)
 FROM pg_dist_background_task_depend WHERE job_id = :job_id ORDER BY task_id, depends_on ASC;
 
 -- every task finished and both new nodes got their reference table placement
@@ -466,6 +476,74 @@ TRUNCATE pg_dist_background_task_depend;
 SELECT public.wait_for_resource_cleanup();
 select citus_remove_node('localhost', :worker_3_port);
 select citus_remove_node('localhost', :worker_4_port);
+
+-- PART 5
+-- Pin the 8/4 executor limits and the transfer options so the scenario does not
+-- change if the defaults change.
+ALTER SYSTEM SET citus.max_background_task_executors = 8;
+ALTER SYSTEM SET citus.max_background_task_executors_per_node = 4;
+SELECT pg_reload_conf();
+
+CREATE SCHEMA background_rebalance_parallel;
+SET search_path TO background_rebalance_parallel;
+CREATE TABLE distributed_table (id int PRIMARY KEY);
+SELECT create_distributed_table('distributed_table', 'id', shard_count => 8, colocate_with => 'none');
+CREATE TABLE ref_table (id int PRIMARY KEY);
+SELECT create_reference_table('ref_table');
+SELECT 1 FROM citus_add_node('localhost', :worker_3_port);
+SELECT 1 FROM citus_add_node('localhost', :worker_4_port);
+
+SELECT citus_rebalance_start AS job_id
+FROM citus_rebalance_start(parallel_transfer_reference_tables := false,
+                           parallel_transfer_colocated_shards := true) \gset
+SELECT citus_job_wait(:job_id);
+
+-- One reference copy task, with all four moves depending only on that task.
+SELECT status, count(*) FROM pg_dist_background_task WHERE job_id = :job_id GROUP BY status ORDER BY status;
+SELECT count(*) AS reference_copy_tasks
+FROM pg_dist_background_task WHERE job_id = :job_id AND command LIKE 'SELECT pg_catalog.replicate_reference_tables(%';
+SELECT count(*) AS move_dependencies, count(*) FILTER (WHERE
+       prerequisite.command LIKE 'SELECT pg_catalog.replicate_reference_tables(%') AS reference_copy_dependencies
+FROM pg_dist_background_task_depend AS dependency
+JOIN pg_dist_background_task AS prerequisite ON prerequisite.task_id = dependency.depends_on
+WHERE dependency.job_id = :job_id;
+
+-- Hold the executors with an advisory lock so no task finishes before the
+-- snapshot. The fifth task on node 1 hits the per-node limit. The only task
+-- on node 3 hits the global limit after four tasks each on nodes 1 and 2 start.
+ALTER SEQUENCE pg_dist_background_task_task_id_seq RESTART 3000;
+SELECT pg_advisory_lock(85674, 1);
+BEGIN;
+INSERT INTO pg_dist_background_job (job_type, description)
+VALUES ('test_job', 'background executor limits') RETURNING job_id \gset
+INSERT INTO pg_dist_background_task (job_id, command, nodes_involved)
+SELECT :job_id, 'SELECT pg_advisory_xact_lock_shared(85674, 1)', ARRAY[node_id]
+FROM (VALUES (1, 5), (2, 4), (3, 1)) AS nodes(node_id, task_count)
+CROSS JOIN LATERAL generate_series(1, task_count) AS task_number
+ORDER BY node_id, task_number;
+COMMIT;
+
+SET statement_timeout TO '15s';
+SELECT citus_task_wait(3008, desired_status => 'running');
+SELECT nodes_involved, status, count(*)
+FROM pg_dist_background_task WHERE job_id = :job_id
+GROUP BY nodes_involved, status ORDER BY nodes_involved, status;
+SELECT pg_advisory_unlock(85674, 1);
+SELECT citus_job_wait(:job_id);
+RESET statement_timeout;
+SELECT status, count(*) FROM pg_dist_background_task WHERE job_id = :job_id GROUP BY status ORDER BY status;
+
+DROP SCHEMA background_rebalance_parallel CASCADE;
+TRUNCATE pg_dist_background_job CASCADE;
+TRUNCATE pg_dist_background_task CASCADE;
+TRUNCATE pg_dist_background_task_depend;
+SELECT public.wait_for_resource_cleanup();
+select citus_remove_node('localhost', :worker_3_port);
+select citus_remove_node('localhost', :worker_4_port);
+ALTER SYSTEM RESET citus.max_background_task_executors;
+ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
+SELECT pg_reload_conf();
+
 -- keep the rest of the tests inact that depends node/group ids
 ALTER SEQUENCE pg_catalog.pg_dist_groupid_seq RESTART :last_group_id_cls;
 ALTER SEQUENCE pg_catalog.pg_dist_node_nodeid_seq RESTART :last_node_id_cls;
