@@ -177,6 +177,14 @@ test: multi_orderby_pushdown
 test: adaptive_executor_batching
 
 # ----------
+# update_subscript_fetch_8987 covers an UPDATE .. SET crash (#8987); the N-1
+# (14.2-1) coordinator library still segfaults on these statements, so this
+# cannot run under the N-1 test matrix. Move to multi_schedule, next to
+# subscripting_op, once the N-1 coordinator library has the fix.
+# ----------
+test: update_subscript_fetch_8987
+
+# ----------
 # multi_having_var_remapping covers a planner fix introduced in 14.3, absent from
 # the N-1 (14.2.0) Citus binary. Keep these cases out of the N-1 test matrix;
 # they remain part of multi_having_pushdown on main.
@@ -189,6 +197,13 @@ test: multi_having_var_remapping
 # check-multi-1-create-citus, which is not part of the N-1 test matrix.
 # ----------
 test: node_removal_transaction_recovery
+
+# ----------
+# citus_use_authinfo covers a superuser check introduced in 14.3; not present
+# in the N-1 (14.2-1) coordinator library. Run it only under
+# check-multi-1-create-citus, which is not part of the N-1 test matrix.
+# ----------
+test: citus_use_authinfo
 
 # ----------
 # local_dist_join_removed_outer_join covers PostgreSQL join-removal compatibility
@@ -205,3 +220,12 @@ test: local_dist_join_removed_outer_join
 # the N-1 test matrix. Move back to multi_1_schedule at Citus 15.
 # ----------
 test: insert_select_single_shard_table_8959
+
+# ----------
+# insert_typmod_routing covers routing INSERTs by the distribution column
+# value after the column's typmod is applied. The N-1 coordinator library
+# routes a constant value before the typmod is applied, so this cannot run
+# under the N-1 test matrix. Move to multi_1_schedule once the N-1 library has
+# the fix.
+# ----------
+test: insert_typmod_routing
