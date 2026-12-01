@@ -151,6 +151,9 @@ FROM pg_dist_background_task_depend D  WHERE job_id = 17778 ORDER BY D.task_id, 
 -- citus_task_wait calls are used to ensure consistent pg_dist_background_task query
 -- output i.e. to avoid flakiness
 
+ALTER SYSTEM SET citus.max_background_task_executors_per_node = 1;
+SELECT pg_reload_conf();
+
 -- First let's restart the scenario
 DROP SCHEMA background_rebalance_parallel CASCADE;
 TRUNCATE pg_dist_background_job CASCADE;
@@ -213,7 +216,6 @@ FROM pg_dist_background_task_depend
 WHERE job_id in (:job_id)
 ORDER BY 1, 2 ASC;
 
--- default citus.max_background_task_executors_per_node is 1
 -- show that first exactly one task per node is running
 -- among the tasks that are not blocked
 SELECT citus_task_wait(1013, desired_status => 'running');
@@ -228,13 +230,15 @@ SELECT pg_reload_conf();
 SELECT citus_task_wait(1014, desired_status => 'running');
 SELECT citus_task_wait(1015, desired_status => 'running');
 
--- show that at most 2 tasks per node are running
--- among the tasks that are not blocked
-SELECT job_id, task_id, status, nodes_involved
+-- Both tasks can start. Either may finish before the snapshot.
+SELECT job_id, task_id,
+       CASE WHEN task_id IN (1014, 1015) AND status IN ('running', 'done')
+            THEN 'started' ELSE status::text END AS status,
+       nodes_involved
 FROM pg_dist_background_task WHERE job_id in (:job_id) ORDER BY task_id;
 
--- decrease to default (1)
-ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
+-- decrease back to 1
+ALTER SYSTEM SET citus.max_background_task_executors_per_node = 1;
 SELECT pg_reload_conf();
 SELECT citus_task_wait(1015, desired_status => 'done');
 SELECT citus_task_wait(1014, desired_status => 'done');
@@ -246,6 +250,8 @@ SELECT job_id, task_id, status, nodes_involved
 FROM pg_dist_background_task WHERE job_id in (:job_id) ORDER BY task_id;
 
 SELECT citus_rebalance_stop();
+ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
+SELECT pg_reload_conf();
 
 -- PART 3
 -- Test to verify that there's a hard dependency when A specific node is first being used as a
@@ -409,15 +415,8 @@ select citus_remove_node('localhost', :worker_3_port);
 
 -- PART 4
 -- Same kind of scenario as PART 1, but calling citus_rebalance_start() without
--- arguments, so it runs with the defaults parallel_transfer_reference_tables = true
--- and parallel_transfer_colocated_shards = true. PART 1-3 pass false explicitly
--- to keep covering the serial path, so this part is what covers the defaults.
---
--- Expected differences from PART 1:
---   * reference table shards are copied by one task per (shard, missing node)
---     instead of a single replicate_reference_tables() task, and
---   * moves of the same colocation group do not depend on each other, they only
---     depend on the reference table copies and on node-based ordering.
+-- arguments. A single task copies the missing reference table placements, but
+-- moves of different shard groups in the same colocation group can run in parallel.
 ALTER SEQUENCE pg_dist_background_task_task_id_seq RESTART 2000;
 CREATE SCHEMA background_rebalance_parallel;
 SET search_path TO background_rebalance_parallel;
@@ -444,24 +443,12 @@ SELECT 1 FROM citus_add_node('localhost', :worker_4_port);
 SELECT citus_rebalance_start AS job_id FROM citus_rebalance_start() \gset
 SELECT citus_rebalance_wait();
 
--- reference table copy tasks are prefixed with a SET LOCAL application_name that
--- contains the gpid of the backend, which differs between runs, so strip it.
--- Also mask the source node of reference table copies: it is the coordinator when
--- the coordinator is in the metadata and a worker otherwise, which depends on how
--- the test is run.
-CREATE FUNCTION task_command(p_task_id bigint) RETURNS text AS $$
-    SELECT regexp_replace(
-               regexp_replace(command, '^SET LOCAL application_name TO ''[^'']*'';\s*', ''),
-               'copy_single_shard_placement\((\d+),\d+,', 'copy_single_shard_placement(\1,<source>,')
-    FROM pg_dist_background_task WHERE task_id = p_task_id;
-$$ LANGUAGE sql;
-
-SELECT task_id, task_command(task_id)
+SELECT task_id, command
 FROM pg_dist_background_task WHERE job_id = :job_id ORDER BY task_id;
 
 -- 85674100 and 85674101 are both shards of table1_colg1, so their moves are in the
 -- same colocation group, yet neither move depends on the other
-SELECT task_id, task_command(task_id), depends_on, task_command(depends_on)
+SELECT task_id, depends_on
 FROM pg_dist_background_task_depend WHERE job_id = :job_id ORDER BY task_id, depends_on ASC;
 
 -- every task finished and both new nodes got their reference table placement

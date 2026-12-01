@@ -40,6 +40,5 @@ ALTER TYPE citus.shard_transfer_mode ADD VALUE IF NOT EXISTS 'force_logical_auto
 
 #include "udfs/citus_tables/15.0-1.sql"
 
--- parallel_transfer_reference_tables and parallel_transfer_colocated_shards
--- now default to true
+-- parallel_transfer_colocated_shards now defaults to true
 #include "udfs/citus_rebalance_start/15.0-1.sql"

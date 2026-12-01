@@ -32,6 +32,8 @@ END;
 $$;
 --
 ALTER SYSTEM SET citus.background_task_queue_interval TO '1s';
+ALTER SYSTEM SET citus.max_background_task_executors TO 4;
+ALTER SYSTEM SET citus.max_background_task_executors_per_node TO 1;
 SELECT pg_reload_conf();
  pg_reload_conf
 ---------------------------------------------------------------------
@@ -206,7 +208,7 @@ SELECT status, NOT(message = '') AS did_start FROM pg_dist_background_task WHERE
 (3 rows)
 
 -- TEST6
--- verify that we do not allow parallel task executors more than citus.max_background_task_executors(4 by default)
+-- verify that no more than 4 task executors run in parallel
 BEGIN;
 INSERT INTO pg_dist_background_job (job_type, description) VALUES ('test_job', 'simple test to verify max parallel background execution') RETURNING job_id AS job_id1 \gset
 INSERT INTO pg_dist_background_task (job_id, command) VALUES (:job_id1, $job$ SELECT pg_sleep(5); $job$) RETURNING task_id AS task_id1 \gset
@@ -252,9 +254,9 @@ SELECT job_id, task_id, status FROM pg_dist_background_task
     ORDER BY job_id, task_id; -- show that last task is not running but ready to run(runnable)
  job_id  | task_id |  status
 ---------------------------------------------------------------------
- 1450005 | 1450009 | done
- 1450005 | 1450010 | done
- 1450005 | 1450011 | done
+ 1450005 | 1450009 | running
+ 1450005 | 1450010 | running
+ 1450005 | 1450011 | running
  1450006 | 1450012 | running
  1450007 | 1450013 | runnable
 (5 rows)
@@ -282,9 +284,9 @@ SELECT job_id, task_id, status FROM pg_dist_background_task
     ORDER BY job_id, task_id;  -- show that last task is running
  job_id  | task_id |  status
 ---------------------------------------------------------------------
- 1450005 | 1450009 | done
- 1450005 | 1450010 | done
- 1450005 | 1450011 | done
+ 1450005 | 1450009 | running
+ 1450005 | 1450010 | running
+ 1450005 | 1450011 | running
  1450006 | 1450012 | cancelled
  1450007 | 1450013 | running
 (5 rows)
@@ -318,9 +320,9 @@ SELECT job_id, task_id, status FROM pg_dist_background_task
     ORDER BY job_id, task_id;  -- show that multiple cancels worked
  job_id  | task_id |  status
 ---------------------------------------------------------------------
- 1450005 | 1450009 | done
- 1450005 | 1450010 | done
- 1450005 | 1450011 | done
+ 1450005 | 1450009 | cancelled
+ 1450005 | 1450010 | cancelled
+ 1450005 | 1450011 | cancelled
  1450006 | 1450012 | cancelled
  1450007 | 1450013 | cancelled
 (5 rows)
@@ -372,9 +374,9 @@ SELECT task_id, status FROM pg_dist_background_task
     ORDER BY task_id; -- show that last task is not running but ready to run(runnable)
  task_id |  status
 ---------------------------------------------------------------------
- 1450014 | done
- 1450015 | done
- 1450016 | done
+ 1450014 | running
+ 1450015 | running
+ 1450016 | running
  1450017 | running
  1450018 | runnable
 (5 rows)
@@ -397,9 +399,9 @@ SELECT task_id, status FROM pg_dist_background_task
     ORDER BY task_id;  -- show that last task is running
  task_id | status
 ---------------------------------------------------------------------
- 1450014 | done
- 1450015 | done
- 1450016 | done
+ 1450014 | running
+ 1450015 | running
+ 1450016 | running
  1450017 | running
  1450018 | running
 (5 rows)
@@ -445,9 +447,9 @@ SELECT task_id, status FROM pg_dist_background_task
     ORDER BY task_id; -- show that all tasks are cancelled
  task_id |  status
 ---------------------------------------------------------------------
- 1450014 | done
- 1450015 | done
- 1450016 | done
+ 1450014 | cancelled
+ 1450015 | cancelled
+ 1450016 | cancelled
  1450017 | cancelled
  1450018 | cancelled
 (5 rows)
@@ -815,7 +817,7 @@ SELECT job_id, task_id, status, nodes_involved FROM pg_dist_background_task
  1450017 | 1450032 | running | {1,4}
 (8 rows)
 
-ALTER SYSTEM RESET citus.max_background_task_executors_per_node;
+ALTER SYSTEM SET citus.max_background_task_executors_per_node TO 1;
 SELECT pg_reload_conf();
  pg_reload_conf
 ---------------------------------------------------------------------

@@ -46,5 +46,5 @@ DROP FUNCTION IF EXISTS citus_internal.distribute_object(oid, oid, int, boolean)
 
 #include "../udfs/citus_tables/12.0-1.sql"
 
--- restore the false defaults of the parallel transfer parameters
+-- restore the false default for parallel_transfer_colocated_shards
 #include "../udfs/citus_rebalance_start/13.2-1.sql"

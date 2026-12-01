@@ -2680,15 +2680,13 @@ parallel though we have a few ways to limit concurrency:
    before all the ones that it depends on have finished.
 2. The maximum number of parallel tasks being executed at the same time can be
    limited using `citus.max_background_task_executors`. The default for
-   this is 4.
+   this is 8. The number of available PostgreSQL background worker slots can
+   further limit how many tasks run at once.
 3. Tasks can specify which nodes are involved in the task, that way we can
    control that a single node is not involved into too many tasks. The
    rebalancer specifies both the source and target node as being involved in
-   the task. That together with the default of 1 for
-   `citus.max_background_task_executors_per_node` makes sure that a node
-   doesn't handle more than a single shard move at once, while still allowing
-   moves involving different nodes to happen in parallel. For larger machines
-   it can be beneficial to increase the default a bit.
+   the task. By default, `citus.max_background_task_executors_per_node` limits
+   each node to 4 concurrent tasks.
 
 ## Resource cleanup
 
