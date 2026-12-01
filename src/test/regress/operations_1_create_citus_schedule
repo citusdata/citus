@@ -1,0 +1,7 @@
+test: multi_test_helpers multi_test_helpers_superuser
+test: multi_cluster_management
+test: multi_test_catalog_views
+
+# The FK-cache fix is absent from the N-1 (13.4.0) coordinator library.
+# Keep six-worker coverage outside the N-1 matrix.
+test: background_rebalance_parallel_reference_fkeys
