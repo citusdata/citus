@@ -37,6 +37,9 @@
 * Prevents removed nodes from recovering another node's prepared
   transactions and fixes concurrent recovery during node removal (#9034)
 
+* Pending merge of #9013: closes data consistency gaps when promoting
+  clone nodes with `citus_promote_clone_and_rebalance()`
+
 * Fixes crashes when `UPDATE` assigns an array or JSONB subscript value
   to a column (#9015)
 
