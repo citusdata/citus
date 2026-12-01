@@ -214,6 +214,13 @@ Not all schedules are compatible with N-1 testing:
   `coordinatoronly`, a generated schedule omits
   `isolation_deadlock_detection_txn_number_collision`, which requires the fixed
   coordinator library. SQL-only and worker-only N-1 runs still include the test.
+- **`check-add-backup-node`**: In the same N-1 runs, a generated schedule omits the clone
+  promotion tests that require the coordinator library of this release:
+  `multi_add_node_from_backup_negative`, `multi_add_node_from_backup_coordinator`,
+  `multi_add_node_from_backup_concurrent`, `multi_add_node_from_backup_fence`,
+  `multi_add_node_from_backup_identity_failure` and
+  `multi_add_node_from_backup_reference_tables`. SQL-only and worker-only N-1 runs still
+  include them.
 
 The `multi_1_create_citus_schedule` was split out from `multi_1_schedule` to isolate tests that
 drop/create the Citus extension, so the remaining `multi_1_schedule` tests can be reused safely
