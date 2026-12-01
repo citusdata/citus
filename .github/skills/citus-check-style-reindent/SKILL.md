@@ -3,7 +3,8 @@ name: citus-check-style-reindent
 description: >-
   Fix a failing citusdata/citus `check-style` job by running `make reindent` with the exact
   uncrustify/citus_indent versions the currently checked-out branch pins (read from its own
-  `STYLEGUIDE.md` and its own `.github/workflows/build_and_test.yml`), then inspect and commit the
+  `STYLEGUIDE.md` and its own `.github/ci-versions.json`, falling back to
+  `.github/workflows/build_and_test.yml` on older branches), then inspect and commit the
   resulting style-only changes locally. USE WHEN `check-style` fails on whatever Citus branch is
   already checked out, or when asked to run `make reindent` safely. Works entirely on the current
   branch: it does not fetch, check out, or compare against any other branch. This skill
@@ -45,7 +46,13 @@ curl -L https://github.com/uncrustify/uncrustify/archive/uncrustify-<VERSION>.ta
 `<VERSION>` is the exact `uncrustify` version for this run. Follow any newer installation
 instructions in `STYLEGUIDE.md` if they differ from the example below.
 
-**b. The `citusdata/tools` version**, from the workflow that runs `check-style`:
+**b. The `citusdata/tools` version**, from `.github/ci-versions.json` (or `.github/workflows/build_and_test.yml` on older branches without `.github/ci-versions.json`):
+
+```bash
+jq -r '.style_checker_tools_version' .github/ci-versions.json
+```
+
+If `.github/ci-versions.json` is absent on an older branch, fall back to:
 
 ```bash
 grep style_checker_tools_version .github/workflows/build_and_test.yml
@@ -120,8 +127,8 @@ git diff
 ```
 
 Formatter-version skew is the first suspect if unrelated files or unrelated lines changed. Do not
-commit a broad rewrite. Re-check both pins from step 1 — the `uncrustify` version in
-`STYLEGUIDE.md` and `style_checker_tools_version` in `.github/workflows/build_and_test.yml` —
+commit a broad rewrite. Re-check both pins from step 1 (the `uncrustify` version in
+`STYLEGUIDE.md` and `style_checker_tools_version` in `.github/ci-versions.json`),
 restore only the changes made by this reindent run, and rerun with the correct tooling.
 
 If there is no diff, report that `make reindent` made no changes and do not create an empty commit.

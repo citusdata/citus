@@ -8,7 +8,7 @@ no backport. Handle both before declaring a red "your fault".
 ## PG-version compat (the #1 non-obvious C-backport failure)
 `main` may support different PG majors than the release branches, so code `main` wrote unconditionally
 against a newer PG API breaks the older-PG build on a release branch. Check each branch's supported
-PG set in `.github/workflows/build_and_test.yml` (the `pgNN_version` params block). Today, these are the
+PG set in `.github/ci-versions.json` (or `.github/workflows/build_and_test.yml` on older branches without `.github/ci-versions.json`). Today, these are the
 supported PG majors by main and two most recent release branches:
 
 | Branch        | PG majors built      |
