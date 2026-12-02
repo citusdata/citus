@@ -33,6 +33,9 @@
 * Preserves upgrade and downgrade paths through Citus 13.6, including the
   planner-safe `time_partitions` definition (#9037)
 
+* Restores missing columnar upgrade and downgrade paths through 13.5 and
+  aligns upgrade helper search paths with the 13.x release line (#9050)
+
 * Avoids conflicts with PostgreSQL's libcurl feature macro (#9022)
 
 ### citus v14.3.0 (October 23, 2026) ###
