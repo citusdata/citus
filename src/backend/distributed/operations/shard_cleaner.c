@@ -276,6 +276,10 @@ DropOrphanedResourcesForCleanup()
 		char *resourceName = record->objectName;
 		WorkerNode *workerNode = LookupNodeForGroup(record->nodeGroupId);
 
+		/* Cleanup can rebuild the node cache, invalidating workerNode. */
+		char *workerName = pstrdup(workerNode->workerName);
+		int workerPort = workerNode->workerPort;
+
 		/*
 		 * Now that we have the lock, check if record exists.
 		 * The operation could have completed successfully just after we called
@@ -287,22 +291,22 @@ DropOrphanedResourcesForCleanup()
 		}
 
 		if (TryDropResourceByCleanupRecordOutsideTransaction(record,
-															 workerNode->workerName,
-															 workerNode->workerPort))
+															 workerName,
+															 workerPort))
 		{
 			if (record->policy == CLEANUP_DEFERRED_ON_SUCCESS)
 			{
 				ereport(LOG, (errmsg("deferred drop of orphaned resource %s on %s:%d "
 									 "completed",
 									 resourceName,
-									 workerNode->workerName, workerNode->workerPort)));
+									 workerName, workerPort)));
 			}
 			else
 			{
 				ereport(LOG, (errmsg("cleaned up orphaned resource %s on %s:%d which "
 									 "was left behind after a failed operation",
 									 resourceName,
-									 workerNode->workerName, workerNode->workerPort)));
+									 workerName, workerPort)));
 			}
 
 			/* delete the cleanup record */
