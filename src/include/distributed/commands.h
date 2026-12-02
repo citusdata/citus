@@ -306,7 +306,7 @@ extern List * PreprocessAlterExtensionUpdateStmt(Node *stmt,
 												 const char *queryString,
 												 ProcessUtilityContext
 												 processUtilityContext);
-extern void PostprocessAlterExtensionCitusUpdateStmt(Node *node);
+extern void PostprocessAlterExtensionCitusUpdateStmt(const char *oldVersion);
 extern List * PreprocessAlterExtensionContentsStmt(Node *node,
 												   const char *queryString,
 												   ProcessUtilityContext

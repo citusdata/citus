@@ -10,6 +10,8 @@
 
 #include "postgres.h"
 
+#include <ctype.h>
+
 #include "access/genam.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
@@ -48,6 +50,7 @@ static char * ExtractNewExtensionVersion(Node *parseTree);
 static void AddSchemaFieldIfMissing(CreateExtensionStmt *stmt);
 static List * FilterDistributedExtensions(List *extensionObjectList);
 static List * ExtensionNameListToObjectAddressList(List *extensionObjectList);
+static bool IsCitusPatchUpgrade(const char *oldVersion, const char *newVersion);
 static void MarkExistingObjectDependenciesDistributedIfSupported(void);
 static List * GetAllViews(void);
 static bool ShouldPropagateExtensionCommand(Node *parseTree);
@@ -498,16 +501,16 @@ PreprocessAlterExtensionUpdateStmt(Node *node, const char *queryString,
  * utility hook.
  */
 void
-PostprocessAlterExtensionCitusUpdateStmt(Node *node)
+PostprocessAlterExtensionCitusUpdateStmt(const char *oldVersion)
 {
-	bool citusIsUpdatedToLatestVersion = InstalledAndAvailableVersionsSame();
+	const char *newVersion = NULL;
 
 	/*
-	 * Knowing that Citus version was different than the available version before
-	 * standard process utility runs ALTER EXTENSION command, we perform post
-	 * process operations if Citus is updated to that available version
+	 * Only reconcile when we reached the available version. Patch upgrades do
+	 * not introduce new distributable object types, so leave pg_dist_object alone.
 	 */
-	if (!citusIsUpdatedToLatestVersion)
+	if (!InstalledAndAvailableVersionsSame(&newVersion) ||
+		IsCitusPatchUpgrade(oldVersion, newVersion))
 	{
 		return;
 	}
@@ -517,6 +520,45 @@ PostprocessAlterExtensionCitusUpdateStmt(Node *node)
 	 * infrastructure in older versions of Citus (but now should be) as distributed
 	 */
 	MarkExistingObjectDependenciesDistributedIfSupported();
+}
+
+
+/*
+ * IsCitusPatchUpgrade recognizes a forward schema revision within one major.minor.
+ * Unrecognized version strings must not suppress the dependency scan.
+ */
+static bool
+IsCitusPatchUpgrade(const char *oldVersion, const char *newVersion)
+{
+	/* Match each separator in major.minor-schema, including the terminating NUL. */
+	for (const char *separator = ".-"; ; separator++)
+	{
+		if (!isdigit((unsigned char) *oldVersion) ||
+			!isdigit((unsigned char) *newVersion))
+		{
+			return false;
+		}
+
+		char *oldEnd = NULL;
+		char *newEnd = NULL;
+		unsigned long oldPart = strtoul(oldVersion, &oldEnd, 10);
+		unsigned long newPart = strtoul(newVersion, &newEnd, 10);
+		if (oldPart > INT_MAX || newPart > INT_MAX ||
+			*oldEnd != *separator || *newEnd != *separator)
+		{
+			return false;
+		}
+		if (*separator == '\0')
+		{
+			return oldPart < newPart;
+		}
+		if (oldPart != newPart)
+		{
+			return false;
+		}
+		oldVersion = oldEnd + 1;
+		newVersion = newEnd + 1;
+	}
 }
 
 

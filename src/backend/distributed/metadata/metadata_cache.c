@@ -2472,21 +2472,15 @@ CheckInstalledVersion(int elevel)
 
 /*
  * InstalledAndAvailableVersionsSame compares extension's available version and
- * its current version from the pg_extension catalog table. If they are not same
- * returns false, otherwise returns true.
+ * its current version from pg_extension, returning the latter in installedVersion.
  */
 bool
-InstalledAndAvailableVersionsSame(void)
+InstalledAndAvailableVersionsSame(const char **installedVersion)
 {
-	char *installedVersion = InstalledExtensionVersion();
+	*installedVersion = InstalledExtensionVersion();
 	char *availableVersion = AvailableExtensionVersion();
 
-	if (strncmp(installedVersion, availableVersion, NAMEDATALEN) == 0)
-	{
-		return true;
-	}
-
-	return false;
+	return strncmp(*installedVersion, availableVersion, NAMEDATALEN) == 0;
 }
 
 

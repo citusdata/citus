@@ -868,10 +868,17 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 											   IsA(parsetree, AlterExtensionStmt);
 
 		bool citusCanBeUpdatedToAvailableVersion = false;
+		const char *oldCitusVersion = NULL;
 
 		if (isAlterExtensionUpdateCitusStmt)
 		{
-			citusCanBeUpdatedToAvailableVersion = !InstalledAndAvailableVersionsSame();
+			/* Take PostgreSQL's update lock before reading the version it will update. */
+			Relation relation = NULL;
+			get_object_address(OBJECT_EXTENSION, (Node *) makeString("citus"),
+							   &relation, ShareUpdateExclusiveLock, false);
+
+			citusCanBeUpdatedToAvailableVersion =
+				!InstalledAndAvailableVersionsSame(&oldCitusVersion);
 
 			/*
 			 * Check whether need to install/drop citus_columnar when upgrade/downgrade citus
@@ -899,7 +906,7 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		 */
 		if (isAlterExtensionUpdateCitusStmt && citusCanBeUpdatedToAvailableVersion)
 		{
-			PostprocessAlterExtensionCitusUpdateStmt(parsetree);
+			PostprocessAlterExtensionCitusUpdateStmt(oldCitusVersion);
 		}
 
 		PostStandardProcessUtility(parsetree);
