@@ -1,3 +1,54 @@
+### citus v13.6.0 (TBD) ###
+
+* Adds support for PostgreSQL 15.20, 16.16 and 17.12 (#8977)
+
+* Fixes planning of distributed queries when PostgreSQL removes outer
+  joins, including joins through nullable subqueries (#8977)
+
+* Preserves outer-join results when hiding shard and Citus-dependent
+  objects from catalog queries (#8977)
+
+* Fixes CDC tuple cleanup after schema changes on PostgreSQL 15 and 16
+  (#8977)
+
+* Propagates the locally stored encrypted password when creating roles,
+  keeping password verifiers consistent across nodes (#8968)
+
+* Fixes out-of-bounds backend data access for auxiliary processes and
+  prepared transactions (#9021)
+
+* Fixes `INSERT ... SELECT` errors on schema-sharded tables by skipping
+  distribution-key filters for tables without a distribution key (#9027)
+
+* Fixes distributed aggregates with non-column `GROUP BY` expressions
+  (#9029)
+
+* Prevents join-order errors when querying `time_partitions` (#9035)
+
+* Applies distribution-column type modifiers when routing `INSERT`s,
+  preventing rows from being stored in the wrong shard (#9041)
+
+* Fixes foreign-key dependency cache corruption during parallel
+  reference-table rebalancing (#9033)
+
+* Prevents distributed deadlock detection from cancelling an unrelated
+  transaction (#9032)
+
+* Prevents removed nodes from recovering another node's prepared
+  transactions and fixes concurrent recovery during node removal (#9034)
+
+* Closes data consistency gaps when promoting clone nodes with
+  `citus_promote_clone_and_rebalance()` (#9013)
+
+* Fixes a crash in orphaned resource cleanup after the worker node cache
+  is rebuilt (#9044, #9048)
+
+* Fixes crashes when `UPDATE` assigns an array or JSONB subscript value
+  to a column (#9015)
+
+* Restricts the `citus_use_authinfo` subscription option to superusers
+  (#9007)
+
 ### citus v13.5.0 (October 23, 2026) ###
 
 * Speeds up `ALTER EXTENSION citus UPDATE` when many distributed objects
