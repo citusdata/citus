@@ -8,9 +8,9 @@
  *-------------------------------------------------------------------------
  */
 
-#include "postgres.h"
-
 #include <ctype.h>
+
+#include "postgres.h"
 
 #include "access/genam.h"
 #include "access/xact.h"
