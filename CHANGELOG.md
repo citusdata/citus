@@ -40,6 +40,9 @@
 * Closes data consistency gaps when promoting clone nodes with
   `citus_promote_clone_and_rebalance()` (#9013)
 
+* Fixes a crash in orphaned resource cleanup after the worker node cache
+  is rebuilt (#9044, #9048)
+
 * Fixes crashes when `UPDATE` assigns an array or JSONB subscript value
   to a column (#9015)
 
