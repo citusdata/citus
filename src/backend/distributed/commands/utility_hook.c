@@ -867,11 +867,11 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		bool isAlterExtensionUpdateCitusStmt = isCreateAlterExtensionUpdateCitusStmt &&
 											   IsA(parsetree, AlterExtensionStmt);
 
-		bool citusCanBeUpdatedToAvailableVersion = false;
+		bool shouldMarkObjects = false;
 
 		if (isAlterExtensionUpdateCitusStmt)
 		{
-			citusCanBeUpdatedToAvailableVersion = !InstalledAndAvailableVersionsSame();
+			shouldMarkObjects = ShouldMarkObjectsAfterCitusUpdate();
 
 			/*
 			 * Check whether need to install/drop citus_columnar when upgrade/downgrade citus
@@ -897,7 +897,7 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		 * to mark existing objects as distributed depending on the "version" parameter if
 		 * specified in "ALTER EXTENSION citus UPDATE" command
 		 */
-		if (isAlterExtensionUpdateCitusStmt && citusCanBeUpdatedToAvailableVersion)
+		if (shouldMarkObjects)
 		{
 			PostprocessAlterExtensionCitusUpdateStmt(parsetree);
 		}
