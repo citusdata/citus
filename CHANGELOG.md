@@ -19,7 +19,7 @@
   write fencing, WAL catch-up, and promoted-node identity (#9014)
 
 * Fixes a use-after-free crash during orphaned resource cleanup when the
-  worker node cache is rebuilt (#9044)
+  worker node cache is rebuilt (#9044, #9047)
 
 * Fixes a crash when `UPDATE` assigns an array or JSONB subscript value
   to a column (#9020)
