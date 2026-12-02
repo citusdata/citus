@@ -1,3 +1,43 @@
+### citus v14.4.0 (December 1, 2026) ###
+
+* Restricts the `citus_use_authinfo` subscription option to superusers
+  (#9006)
+
+* Propagates the stored encrypted password when creating roles, keeping
+  password verifiers consistent across nodes (#8969)
+
+* Fixes compatibility with PostgreSQL minor-release changes to outer-join
+  removal, extension dependencies, and shard visibility (#8975)
+
+* Fixes backend process-slot identification on PostgreSQL 17 and later
+  (#8898)
+
+* Fixes distributed deadlock detection cancelling a backend after it has
+  moved on to another transaction (#9030)
+
+* Fixes data consistency gaps when promoting clone nodes, including
+  write fencing, WAL catch-up, and promoted-node identity (#9014)
+
+* Fixes a use-after-free crash during orphaned resource cleanup when the
+  worker node cache is rebuilt (#9044, #9047)
+
+* Fixes a crash when `UPDATE` assigns an array or JSONB subscript value
+  to a column (#9020)
+
+* Applies the distribution column's type modifier when routing `INSERT`
+  statements (#9042)
+
+* Fixes `INSERT ... SELECT` into single-shard tables without a distribution
+  column (#9026)
+
+* Preserves upgrade and downgrade paths through Citus 13.6, including the
+  planner-safe `time_partitions` definition (#9037)
+
+* Restores missing columnar upgrade and downgrade paths through 13.5 and
+  aligns upgrade helper search paths with the 13.x release line (#9050)
+
+* Avoids conflicts with PostgreSQL's libcurl feature macro (#9022)
+
 ### citus v14.3.0 (October 23, 2026) ###
 
 * Adds sorted-merge execution for multi-shard `ORDER BY` queries, avoiding
