@@ -2488,12 +2488,12 @@ InstalledAndAvailableVersionsSame(void)
 
 
 /*
- * ShouldMarkObjectsAfterCitusUpdate skips dependency marking on SQL patch
- * upgrades and downgrades within a release. Neither repairs previously missing
- * pg_dist_object entries.
+ * LockAndCheckCitusVersionsOnSameRelease checks whether the installed and
+ * available labels are identical or canonical SQL revisions of one release.
+ * Unrecognized, unequal labels are treated as a possible release change.
  */
 bool
-ShouldMarkObjectsAfterCitusUpdate(void)
+LockAndCheckCitusVersionsOnSameRelease(void)
 {
 	/* Read the source version only after any concurrent updater has finished. */
 	Relation relation = NULL;
@@ -2504,7 +2504,7 @@ ShouldMarkObjectsAfterCitusUpdate(void)
 	const char *available = AvailableExtensionVersion();
 	if (strcmp(installed, available) == 0)
 	{
-		return false;
+		return true;
 	}
 
 	/* Match the complete major.minor- prefix, including the dash. */
@@ -2513,17 +2513,12 @@ ShouldMarkObjectsAfterCitusUpdate(void)
 		!ConsumeCanonicalVersionComponent(&source, '-') ||
 		strncmp(installed, available, source - installed) != 0)
 	{
-		return true;
+		return false;
 	}
 
 	const char *target = available + (source - installed);
-	if (!ConsumeCanonicalVersionComponent(&source, '\0') ||
-		!ConsumeCanonicalVersionComponent(&target, '\0'))
-	{
-		return true;
-	}
-
-	return false;
+	return ConsumeCanonicalVersionComponent(&source, '\0') &&
+		   ConsumeCanonicalVersionComponent(&target, '\0');
 }
 
 
