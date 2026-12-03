@@ -499,6 +499,8 @@ PruneShards(Oid relationId, Index rangeTableId, List *whereClauseList,
 	/* found no valid restriction, build list of all shards */
 	if (!foundRestriction)
 	{
+		/* An unprunable OR arm invalidates any previously inferred single key. */
+		singlePartitionValueConst = NULL;
 		prunedList = ShardArrayToList(cacheEntry->sortedShardIntervalArray,
 									  cacheEntry->shardIntervalArrayLength);
 	}
@@ -1142,8 +1144,14 @@ AddPartitionKeyRestrictionToInstance(ClauseWalkerContext *context, OpExpr *opCla
 	 * VarConstOpExprClause extracts the operands but does not commute the operator.
 	 */
 	Node *leftOperand = strip_implicit_coercions(linitial(opClause->args));
-	if (IsA(leftOperand, Const))
+	if (IsA(leftOperand, Const) && !OperatorImplementsEquality(operatorId))
 	{
+		/* Assignment casts can round bounds and exclude matching rows. */
+		if (constantClause->consttype != partitionType)
+		{
+			return;
+		}
+
 		operatorId = get_commutator(operatorId);
 		if (!OidIsValid(operatorId))
 		{
@@ -1201,18 +1209,23 @@ AddPartitionKeyRestrictionToInstance(ClauseWalkerContext *context, OpExpr *opCla
 
 			case BTLessEqualStrategyNumber:
 			{
-				if (!prune->lessEqualConsts ||
+				bool isIntegerComparison = sameIntegerType &&
+					operatorId == get_opfamily_member(INTEGER_BTREE_FAM_OID,
+													  partitionType, partitionType,
+													  BTLessEqualStrategyNumber);
+				int comparison = prune->lessEqualConsts ?
 					PerformValueCompare((FunctionCallInfo) &
 										context->compareValueFunctionCall,
 										constantClause->constvalue,
-										prune->lessEqualConsts->constvalue) < 0)
+										prune->lessEqualConsts->constvalue) : -1;
+
+				/* Prefer an eligible integer bound when equally restrictive. */
+				if (comparison < 0 ||
+					(comparison == 0 && isIntegerComparison &&
+					 !prune->lessEqualIsIntegerComparison))
 				{
 					prune->lessEqualConsts = constantClause;
-					prune->lessEqualIsIntegerComparison =
-						sameIntegerType &&
-						operatorId == get_opfamily_member(INTEGER_BTREE_FAM_OID,
-														  partitionType, partitionType,
-														  BTLessEqualStrategyNumber);
+					prune->lessEqualIsIntegerComparison = isIntegerComparison;
 				}
 				break;
 			}
@@ -1236,19 +1249,23 @@ AddPartitionKeyRestrictionToInstance(ClauseWalkerContext *context, OpExpr *opCla
 
 			case BTGreaterEqualStrategyNumber:
 			{
-				if (!prune->greaterEqualConsts ||
+				bool isIntegerComparison = sameIntegerType &&
+					operatorId == get_opfamily_member(INTEGER_BTREE_FAM_OID,
+														  partitionType, partitionType,
+														  BTGreaterEqualStrategyNumber);
+				int comparison = prune->greaterEqualConsts ?
 					PerformValueCompare((FunctionCallInfo) &
 										context->compareValueFunctionCall,
 										constantClause->constvalue,
-										prune->greaterEqualConsts->constvalue) > 0
-					)
+										prune->greaterEqualConsts->constvalue) : 1;
+
+				/* Prefer an eligible integer bound when equally restrictive. */
+				if (comparison > 0 ||
+					(comparison == 0 && isIntegerComparison &&
+					 !prune->greaterEqualIsIntegerComparison))
 				{
 					prune->greaterEqualConsts = constantClause;
-					prune->greaterEqualIsIntegerComparison =
-						sameIntegerType &&
-						operatorId == get_opfamily_member(INTEGER_BTREE_FAM_OID,
-														  partitionType, partitionType,
-														  BTGreaterEqualStrategyNumber);
+					prune->greaterEqualIsIntegerComparison = isIntegerComparison;
 				}
 				break;
 			}

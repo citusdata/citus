@@ -130,6 +130,7 @@ test: multi_or_arm_pruning
 # routing and mixed-direction regression checks out of the shared N-1 schedules.
 # ----------
 test: multi_singleton_range_pruning
+test: multi_singleton_range_review
 
 # ----------
 # node_removal_transaction_recovery covers node removal behavior introduced in
