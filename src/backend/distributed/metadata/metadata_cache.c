@@ -21,6 +21,7 @@
 #include "access/xact.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_enum.h"
@@ -283,6 +284,7 @@ static void PrepareWorkerNodeCache(void);
 static bool CheckInstalledVersion(int elevel);
 static char * AvailableExtensionVersion(void);
 static char * InstalledExtensionVersion(void);
+static bool ConsumeCanonicalVersionComponent(const char **cursor, char terminator);
 static bool CitusHasBeenLoadedInternal(void);
 static void InitializeCaches(void);
 static void InitializeDistCache(void);
@@ -2481,12 +2483,59 @@ InstalledAndAvailableVersionsSame(void)
 	char *installedVersion = InstalledExtensionVersion();
 	char *availableVersion = AvailableExtensionVersion();
 
-	if (strncmp(installedVersion, availableVersion, NAMEDATALEN) == 0)
+	return strcmp(installedVersion, availableVersion) == 0;
+}
+
+
+/*
+ * LockAndCheckCitusVersionsOnSameRelease checks whether the installed and
+ * available labels are identical or canonical SQL revisions of one release.
+ * Unrecognized, unequal labels are treated as a possible release change.
+ */
+bool
+LockAndCheckCitusVersionsOnSameRelease(void)
+{
+	/* Read the source version only after any concurrent updater has finished. */
+	Relation relation = NULL;
+	get_object_address(OBJECT_EXTENSION, (Node *) makeString("citus"),
+					   &relation, ShareUpdateExclusiveLock, false);
+
+	const char *installed = InstalledExtensionVersion();
+	const char *available = AvailableExtensionVersion();
+	if (strcmp(installed, available) == 0)
 	{
 		return true;
 	}
 
-	return false;
+	/* Match the complete major.minor- prefix, including the dash. */
+	const char *source = installed;
+	if (!ConsumeCanonicalVersionComponent(&source, '.') ||
+		!ConsumeCanonicalVersionComponent(&source, '-') ||
+		strncmp(installed, available, source - installed) != 0)
+	{
+		return false;
+	}
+
+	const char *target = available + (source - installed);
+	return ConsumeCanonicalVersionComponent(&source, '\0') &&
+		   ConsumeCanonicalVersionComponent(&target, '\0');
+}
+
+
+/* Advance past a canonical decimal component and its terminator, if present. */
+static bool
+ConsumeCanonicalVersionComponent(const char **cursor, char terminator)
+{
+	const char *start = *cursor;
+	char *end = NULL;
+	unsigned long number = strtoul(start, &end, 10);
+	if (*start < '0' || *start > '9' || (*start == '0' && end != start + 1) ||
+		number > INT_MAX || *end != terminator)
+	{
+		return false;
+	}
+	*cursor = end + 1;
+	return true;
 }
 
 
