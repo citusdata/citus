@@ -284,7 +284,7 @@ static void PrepareWorkerNodeCache(void);
 static bool CheckInstalledVersion(int elevel);
 static char * AvailableExtensionVersion(void);
 static char * InstalledExtensionVersion(void);
-static int ReadCanonicalVersionComponent(const char **cursor, char terminator);
+static bool ConsumeCanonicalVersionComponent(const char **cursor, char terminator);
 static bool CitusHasBeenLoadedInternal(void);
 static void InitializeCaches(void);
 static void InitializeDistCache(void);
@@ -2488,9 +2488,9 @@ InstalledAndAvailableVersionsSame(void)
 
 
 /*
- * ShouldMarkObjectsAfterCitusUpdate skips dependency marking on forward SQL
- * revisions of the same release. Such updates do not add distributable object
- * types, so they also do not repair previously missing pg_dist_object entries.
+ * ShouldMarkObjectsAfterCitusUpdate skips dependency marking on SQL patch
+ * upgrades and downgrades within a release. Neither repairs previously missing
+ * pg_dist_object entries.
  */
 bool
 ShouldMarkObjectsAfterCitusUpdate(void)
@@ -2507,24 +2507,29 @@ ShouldMarkObjectsAfterCitusUpdate(void)
 		return false;
 	}
 
-	/* Match the complete major.minor- prefix before comparing the revisions. */
+	/* Match the complete major.minor- prefix, including the dash. */
 	const char *source = installed;
-	if (ReadCanonicalVersionComponent(&source, '.') < 0 ||
-		ReadCanonicalVersionComponent(&source, '-') < 0 ||
+	if (!ConsumeCanonicalVersionComponent(&source, '.') ||
+		!ConsumeCanonicalVersionComponent(&source, '-') ||
 		strncmp(installed, available, source - installed) != 0)
 	{
 		return true;
 	}
 
 	const char *target = available + (source - installed);
-	int oldRevision = ReadCanonicalVersionComponent(&source, '\0');
-	return oldRevision < 0 || ReadCanonicalVersionComponent(&target, '\0') <= oldRevision;
+	if (!ConsumeCanonicalVersionComponent(&source, '\0') ||
+		!ConsumeCanonicalVersionComponent(&target, '\0'))
+	{
+		return true;
+	}
+
+	return false;
 }
 
 
-/* Read an unsigned decimal component and its terminator, or return -1. */
-static int
-ReadCanonicalVersionComponent(const char **cursor, char terminator)
+/* Advance past a canonical decimal component and its terminator, if present. */
+static bool
+ConsumeCanonicalVersionComponent(const char **cursor, char terminator)
 {
 	const char *start = *cursor;
 	char *end = NULL;
@@ -2532,10 +2537,10 @@ ReadCanonicalVersionComponent(const char **cursor, char terminator)
 	if (*start < '0' || *start > '9' || (*start == '0' && end != start + 1) ||
 		number > INT_MAX || *end != terminator)
 	{
-		return -1;
+		return false;
 	}
 	*cursor = end + 1;
-	return (int) number;
+	return true;
 }
 
 

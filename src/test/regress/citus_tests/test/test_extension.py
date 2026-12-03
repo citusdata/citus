@@ -48,8 +48,8 @@ def test_create_drop_citus(coord):
 @pytest.mark.skipif(PG_MAJOR_VERSION < 18, reason="requires extension_control_path")
 @pytest.mark.parametrize(
     "minor_step,revision,remarked",
-    [(0, 10, False), (1, 10, True), (0, 8, True)],
-    ids=["patch", "adjacent-minor", "downgrade"],
+    [(0, 10, False), (1, 10, True), (0, 8, False)],
+    ids=["patch-upgrade", "adjacent-minor", "patch-downgrade"],
 )
 def test_upgrade_object_marking(coord, tmp_path, minor_step, revision, remarked):
     version_sql = "SELECT extversion FROM pg_extension WHERE extname = 'citus'"
