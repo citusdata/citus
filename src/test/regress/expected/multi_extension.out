@@ -1945,8 +1945,9 @@ SELECT * FROM multi_extension.print_extension_changes();
  function worker_apply_sequence_command(text,regtype) void        |
                                                                   | function citus_internal.exchange_node_version(integer,integer) integer
                                                                   | function citus_minimum_cluster_version() text
+                                                                  | function citus_minimum_cluster_version_num() integer
                                                                   | function citus_version_num() integer
-(5 rows)
+(6 rows)
 
 -- In 15.0-1, citus_tables view left joins with table_sizes, so Postgres removes
 -- the join and doesn't call citus_shard_sizes() when the query doesn't use table_size.

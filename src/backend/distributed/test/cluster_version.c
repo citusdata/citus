@@ -14,6 +14,7 @@
 
 #include "fmgr.h"
 
+#include "access/xlog.h"
 #include "utils/builtins.h"
 
 #include "distributed/cluster_version.h"
@@ -59,7 +60,8 @@ set_node_citus_version(PG_FUNCTION_ARGS)
 	int32 nodePort = PG_GETARG_INT32(1);
 	int32 citusVersion = PG_GETARG_INT32(2);
 
-	SetNodeCitusVersion(text_to_cstring(nodeNameText), nodePort, citusVersion);
+	SetNodeCitusVersion(text_to_cstring(nodeNameText), nodePort, citusVersion,
+						RecoveryInProgress());
 
 	PG_RETURN_VOID();
 }

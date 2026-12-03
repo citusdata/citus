@@ -23,6 +23,11 @@
  * version only changes when it restarts, after which its empty map makes it
  * announce its new version to every peer in its pg_dist_node right away.
  *
+ * Before calling a peer that has no entry, the daemon checks that the peer has
+ * the exchange function, since calling it on a peer that runs an older Citus
+ * version, e.g. during an upgrade, would log an error there on every attempt.
+ * Rechecks of known peers skip this, since those peers had the function.
+ *
  * A node only records versions that it looked up at a peer's endpoint itself.
  * An announced version is not recorded, since another server can announce the
  * node ID of the peer, e.g. a clone that is being promoted; if it differs from
@@ -46,18 +51,22 @@
  * so that peers ignore them rather than check them against the version of
  * their primary, and only while rechecks are enabled, since nobody announces
  * to a standby. A standby that gets promoted forgets what it learned, so that
- * it announces itself to every peer.
+ * it announces itself to every peer. The entries remember that they were
+ * learned in recovery, so this also happens if the maintenance daemon restarts
+ * right after the promotion.
  *
  * citus_minimum_cluster_version() then derives the cluster-wide minimum from the
- * local map with no fan-out. It returns NULL while the version of any active
- * primary is not known, so that a non-NULL result covers the whole cluster.
+ * local map with no fan-out, as text, and citus_minimum_cluster_version_num()
+ * as a number encoded like citus_version_num(), which compares correctly. They
+ * return NULL while the version of any active primary is not known, so that a
+ * non-NULL result covers the whole cluster.
  * Only the versions of primaries are tracked, so connections whose queries go
  * to secondary nodes, and connections of other clusters, such as follower
  * clusters, get NULL as well.
  *
  * citus.enable_cluster_version_tracking turns the tracking off: the daemon
- * then does not contact other nodes for it, and citus_minimum_cluster_version()
- * returns NULL while there are other primaries. The node still answers the
+ * then does not contact other nodes for it, and both functions return NULL
+ * while there are other primaries. The node still answers the
  * exchanges of its peers. The test harnesses turn it off for isolation and
  * failure tests, like the other daemon tasks that connect to other nodes.
  *
@@ -99,6 +108,15 @@
 
 #define EXCHANGE_NODE_VERSION_COMMAND \
 		"SELECT citus_internal.exchange_node_version(%d, %d)"
+
+/*
+ * Whether a peer has citus_internal.exchange_node_version(). This needs a
+ * query of its own: a query cannot call the function only if it exists, since
+ * PostgreSQL looks up the functions of a query before it runs any part of it.
+ */
+#define EXCHANGE_FUNCTION_EXISTS_COMMAND \
+		"SELECT (pg_catalog.to_regprocedure(" \
+		"'citus_internal.exchange_node_version(integer,integer)') IS NOT NULL)::int"
 
 /*
  * A peer whose exchange failed is retried after EXCHANGE_RETRY_MIN_DELAY_MS,
@@ -146,6 +164,13 @@ typedef struct NodeCitusVersionEntry
 	/* when the version was recorded, and the jitter added to its next recheck */
 	TimestampTz recordedAt;
 	int recheckJitterPermille;
+
+	/*
+	 * Whether this node was in recovery when it looked the version up, and thus
+	 * announced node ID 0, so that it forgets the version once it is promoted,
+	 * see ForgetNodeVersionsLearnedInRecovery().
+	 */
+	bool learnedInRecovery;
 } NodeCitusVersionEntry;
 
 /* what the map knows about the version of a peer */
@@ -191,11 +216,14 @@ static HTAB *NodeCitusVersionHash = NULL;
 
 /* process-local, only used by the maintenance daemon */
 static HTAB *PeerExchangeRetryHash = NULL;
-static bool LastAnnounceWasInRecovery = false;
+
+/* process-local: whether this process logged that the map is full */
+static bool ReportedFullNodeVersionMap = false;
 
 
 PG_FUNCTION_INFO_V1(citus_version_num);
 PG_FUNCTION_INFO_V1(citus_minimum_cluster_version);
+PG_FUNCTION_INFO_V1(citus_minimum_cluster_version_num);
 PG_FUNCTION_INFO_V1(citus_internal_exchange_node_version);
 
 static text * CitusVersionNumToText(int32 versionNum);
@@ -209,11 +237,14 @@ static PeerVersionState GetPeerVersionState(const char *nodeName, int32 nodePort
 											TimestampTz now);
 static bool RechecksEnabled(void);
 static bool RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now);
-static void ForgetNodeVersionsOfDatabase(void);
+static void ForgetNodeVersionsLearnedInRecovery(void);
 static void PruneStaleNodeVersions(List *activeNodeList);
 static bool NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort);
 static bool ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
-										 int32 *peerVersion);
+										 bool checkFunctionFirst, int32 *peerVersion);
+static bool PeerHasExchangeFunction(MultiConnection *connection);
+static bool RunSingleIntCommand(MultiConnection *connection, const char *command,
+								int64 *value);
 static MultiConnection * BorrowIdleConnection(WorkerNode *peer);
 static bool ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now);
 static void RecordFailedExchange(WorkerNode *peer, TimestampTz now);
@@ -243,7 +274,8 @@ citus_version_num(PG_FUNCTION_ARGS)
  * rechecks are disabled, and while citus.enable_cluster_version_tracking is
  * off. It also returns NULL on connections whose queries go to secondary
  * nodes, or that belong to another cluster, see
- * CitusMinimumClusterVersionNum().
+ * CitusMinimumClusterVersionNum(). To compare versions, use
+ * citus_minimum_cluster_version_num(): as text, 15.10.0 sorts before 15.9.0.
  */
 Datum
 citus_minimum_cluster_version(PG_FUNCTION_ARGS)
@@ -258,6 +290,27 @@ citus_minimum_cluster_version(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_TEXT_P(CitusVersionNumToText(minimumVersion));
+}
+
+
+/*
+ * citus_minimum_cluster_version_num returns the same version as
+ * citus_minimum_cluster_version(), encoded like citus_version_num(), so that
+ * it compares correctly. It returns NULL in the same cases.
+ */
+Datum
+citus_minimum_cluster_version_num(PG_FUNCTION_ARGS)
+{
+	CheckCitusVersion(ERROR);
+
+	bool allKnown = false;
+	int32 minimumVersion = CitusMinimumClusterVersionNum(&allKnown);
+	if (!allKnown)
+	{
+		PG_RETURN_NULL();
+	}
+
+	PG_RETURN_INT32(minimumVersion);
 }
 
 
@@ -456,16 +509,20 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 
 /*
  * SetNodeCitusVersion records citusVersion as the loaded Citus version of the
- * node at nodeName:nodePort in the current database's part of the map. If the
- * map is full we simply skip it; the node then stays "unknown", which is the
- * safe answer for feature gating.
+ * node at nodeName:nodePort in the current database's part of the map, and
+ * returns whether it did. The map has room for citus.max_worker_nodes_tracked
+ * entries for all databases together. If it is full, a new endpoint is not
+ * recorded and stays "unknown", which is the safe answer for feature gating;
+ * this is logged once per process. learnedInRecovery tells whether this node
+ * was in recovery when it looked the version up.
  */
-void
-SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
+bool
+SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion,
+					bool learnedInRecovery)
 {
 	if (NodeCitusVersionHash == NULL)
 	{
-		return;
+		return false;
 	}
 
 	NodeCitusVersionHashKey key;
@@ -486,9 +543,25 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
 		entry->citusVersion = citusVersion;
 		entry->recordedAt = now;
 		entry->recheckJitterPermille = recheckJitterPermille;
+		entry->learnedInRecovery = learnedInRecovery;
 	}
 
 	LWLockRelease(&ClusterVersionControl->lock);
+
+	if (entry == NULL && !ReportedFullNodeVersionMap)
+	{
+		ReportedFullNodeVersionMap = true;
+		ereport(WARNING, (errmsg("could not record the Citus version of node %s:%d",
+								 nodeName, nodePort),
+						  errdetail("The map of the Citus versions of other nodes is "
+									"full, so citus_minimum_cluster_version() "
+									"returns NULL until it has room."),
+						  errhint("Increase citus.max_worker_nodes_tracked, which "
+								  "sets the size of the map for all databases "
+								  "together, and restart the server.")));
+	}
+
+	return entry != NULL;
 }
 
 
@@ -500,7 +573,11 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion)
  * peer, i.e. one without an entry or one that is due for a recheck, is sent
  * this node's version and its reply is recorded. A failed exchange keeps the
  * version known before, if any, and is retried after a delay that doubles with
- * each failure, up to a minute. Must run inside a transaction.
+ * each failure, up to a minute. Peers are called one at a time, so a peer whose
+ * connection attempts hang holds up the daemon for up to
+ * citus.node_connection_timeout per attempt; the retry delay limits this to
+ * about one attempt per minute for each such peer. Must run inside a
+ * transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
@@ -509,15 +586,16 @@ AnnounceLocalCitusVersion(void)
 
 	/*
 	 * What a standby learned is current, but the peers still have the version
-	 * of the old primary at its address: forget it, so that the promoted node
-	 * announces itself to every peer.
+	 * of the old primary at its address: once promoted, forget it, so that the
+	 * node announces itself to every peer. The entries remember that they were
+	 * learned in recovery, rather than this process remembering that it ran in
+	 * recovery, so that this also happens if the maintenance daemon restarts
+	 * right after the promotion.
 	 */
-	if (LastAnnounceWasInRecovery && !inRecovery)
+	if (!inRecovery)
 	{
-		ForgetNodeVersionsOfDatabase();
+		ForgetNodeVersionsLearnedInRecovery();
 	}
-
-	LastAnnounceWasInRecovery = inRecovery;
 
 	/*
 	 * Nobody announces to a standby, so it could never refresh what it learned
@@ -578,12 +656,19 @@ AnnounceLocalCitusVersion(void)
 			recheckCount++;
 		}
 
+		/*
+		 * A peer whose version is not known yet might run a Citus version
+		 * without the exchange function, so check first that it has it, rather
+		 * than log an error there; peers that are due for a recheck had it. A
+		 * version that does not fit into a full map is retried like a failed
+		 * exchange, rather than on every iteration.
+		 */
+		bool checkFunctionFirst = versionState == PEER_VERSION_UNKNOWN;
 		int32 peerVersion = 0;
-		if (ExchangeCitusVersionWithPeer(peer, announcedNodeId, &peerVersion))
-		{
-			SetNodeCitusVersion(peer->workerName, peer->workerPort, peerVersion);
-		}
-		else
+		if (!ExchangeCitusVersionWithPeer(peer, announcedNodeId, checkFunctionFirst,
+										  &peerVersion) ||
+			!SetNodeCitusVersion(peer->workerName, peer->workerPort, peerVersion,
+								 inRecovery))
 		{
 			RecordFailedExchange(peer, now);
 		}
@@ -599,11 +684,14 @@ AnnounceLocalCitusVersion(void)
  * peer, telling it our node ID and version and receiving its version.
  * Best-effort: returns false (without raising) if the exchange failed. Failures
  * are expected while a peer restarts, or before it runs a Citus version that
- * has the exchange function, so they are only logged at DEBUG1.
+ * has the exchange function, so they are only logged at DEBUG1. If
+ * checkFunctionFirst, it first checks that the peer has the function, so that a
+ * peer that runs an older Citus version does not log an error for every
+ * attempt.
  */
 static bool
 ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
-							 int32 *peerVersion)
+							 bool checkFunctionFirst, int32 *peerVersion)
 {
 	/*
 	 * Borrow an idle connection that the daemon already holds to the peer,
@@ -621,34 +709,23 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 									   peer->workerPort);
 	}
 
-	char *command = psprintf(EXCHANGE_NODE_VERSION_COMMAND, announcedNodeId,
-							 CITUS_VERSION_NUM);
 	bool exchanged = false;
 
 	if (connection->pgConn == NULL ||
-		PQstatus(connection->pgConn) != CONNECTION_OK ||
-		SendRemoteCommand(connection, command) == 0)
+		PQstatus(connection->pgConn) != CONNECTION_OK)
 	{
 		ReportConnectionError(connection, DEBUG1);
 	}
-	else
+	else if (!checkFunctionFirst || PeerHasExchangeFunction(connection))
 	{
-		bool raiseInterrupts = true;
-		PGresult *result = GetRemoteCommandResult(connection, raiseInterrupts);
-
-		if (!IsResponseOK(result))
+		char *command = psprintf(EXCHANGE_NODE_VERSION_COMMAND, announcedNodeId,
+								 CITUS_VERSION_NUM);
+		int64 version = 0;
+		if (RunSingleIntCommand(connection, command, &version))
 		{
-			ReportResultError(connection, result, DEBUG1);
-		}
-		else if (PQntuples(result) == 1 && PQnfields(result) == 1 &&
-				 !PQgetisnull(result, 0, 0))
-		{
-			*peerVersion = (int32) ParseIntField(result, 0, 0);
+			*peerVersion = (int32) version;
 			exchanged = true;
 		}
-
-		PQclear(result);
-		ForgetResults(connection);
 	}
 
 	/*
@@ -661,6 +738,70 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 	}
 
 	return exchanged;
+}
+
+
+/*
+ * PeerHasExchangeFunction returns whether the peer at the other end of the
+ * connection has citus_internal.exchange_node_version(). A peer that runs an
+ * older Citus version does not, and calling the function there would log an
+ * error on the peer.
+ */
+static bool
+PeerHasExchangeFunction(MultiConnection *connection)
+{
+	int64 functionExists = 0;
+	if (!RunSingleIntCommand(connection, EXCHANGE_FUNCTION_EXISTS_COMMAND,
+							 &functionExists))
+	{
+		return false;
+	}
+
+	if (functionExists != 1)
+	{
+		ereport(DEBUG1, (errmsg("node %s:%d does not have "
+								"citus_internal.exchange_node_version() yet",
+								connection->hostname, connection->port)));
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * RunSingleIntCommand runs command over the connection and returns its single
+ * integer result in *value. Best-effort: returns false (without raising) if the
+ * command failed or did not return a single non-NULL value.
+ */
+static bool
+RunSingleIntCommand(MultiConnection *connection, const char *command, int64 *value)
+{
+	if (SendRemoteCommand(connection, command) == 0)
+	{
+		ReportConnectionError(connection, DEBUG1);
+		return false;
+	}
+
+	bool raiseInterrupts = true;
+	PGresult *result = GetRemoteCommandResult(connection, raiseInterrupts);
+	bool succeeded = false;
+
+	if (!IsResponseOK(result))
+	{
+		ReportResultError(connection, result, DEBUG1);
+	}
+	else if (PQntuples(result) == 1 && PQnfields(result) == 1 &&
+			 !PQgetisnull(result, 0, 0))
+	{
+		*value = ParseIntField(result, 0, 0);
+		succeeded = true;
+	}
+
+	PQclear(result);
+	ForgetResults(connection);
+
+	return succeeded;
 }
 
 
@@ -784,14 +925,19 @@ PruneExchangeRetryState(List *activeNodeList, TimestampTz now)
 
 
 /*
- * ForgetNodeVersionsOfDatabase removes all entries of the current database
- * from the map, and the retry state of this daemon, so that the daemon
- * exchanges versions with every peer again.
+ * ForgetNodeVersionsLearnedInRecovery removes the current database's entries
+ * that were learned in recovery, i.e. while this node was a standby and
+ * announced node ID 0, and if there were any, the retry state of this daemon,
+ * so that a node that got promoted exchanges versions with every peer again.
+ * Called on every iteration on primaries, so it first checks under a shared
+ * lock whether there is anything to remove.
  */
 static void
-ForgetNodeVersionsOfDatabase(void)
+ForgetNodeVersionsLearnedInRecovery(void)
 {
-	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+	bool hasEntriesLearnedInRecovery = false;
+
+	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
 
 	HASH_SEQ_STATUS status;
 	hash_seq_init(&status, NodeCitusVersionHash);
@@ -799,7 +945,28 @@ ForgetNodeVersionsOfDatabase(void)
 	NodeCitusVersionEntry *entry = NULL;
 	while ((entry = (NodeCitusVersionEntry *) hash_seq_search(&status)) != NULL)
 	{
-		if (entry->key.databaseOid == MyDatabaseId)
+		if (entry->key.databaseOid == MyDatabaseId && entry->learnedInRecovery)
+		{
+			hasEntriesLearnedInRecovery = true;
+			hash_seq_term(&status);
+			break;
+		}
+	}
+
+	LWLockRelease(&ClusterVersionControl->lock);
+
+	if (!hasEntriesLearnedInRecovery)
+	{
+		return;
+	}
+
+	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+
+	hash_seq_init(&status, NodeCitusVersionHash);
+
+	while ((entry = (NodeCitusVersionEntry *) hash_seq_search(&status)) != NULL)
+	{
+		if (entry->key.databaseOid == MyDatabaseId && entry->learnedInRecovery)
 		{
 			/* removing the entry that the scan just returned is allowed */
 			hash_search(NodeCitusVersionHash, &entry->key, HASH_REMOVE, NULL);
@@ -1140,7 +1307,14 @@ ClusterVersionShmemInit(void)
 	info.entrysize = sizeof(NodeCitusVersionEntry);
 	info.hash = NodeCitusVersionHashHash;
 	info.match = NodeCitusVersionHashCompare;
-	uint32 hashFlags = (HASH_ELEM | HASH_FUNCTION | HASH_COMPARE);
+
+	/*
+	 * The map has room for citus.max_worker_nodes_tracked entries, for all
+	 * databases together. HASH_FIXED_SIZE keeps it from growing into the spare
+	 * shared memory that other parts of the server, such as the lock table,
+	 * rely on.
+	 */
+	uint32 hashFlags = (HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_FIXED_SIZE);
 
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 

@@ -25,10 +25,11 @@ extern void ClusterVersionShmemInit(void);
 /*
  * SetNodeCitusVersion records citusVersion as the loaded Citus version of the
  * node at nodeName:nodePort, as listed in pg_dist_node of the current database,
- * in the node-local shared-memory map.
+ * in the node-local shared-memory map, remembering whether this node was in
+ * recovery when it looked the version up. Returns false if the map is full.
  */
-extern void SetNodeCitusVersion(const char *nodeName, int32 nodePort,
-								int32 citusVersion);
+extern bool SetNodeCitusVersion(const char *nodeName, int32 nodePort,
+								int32 citusVersion, bool learnedInRecovery);
 
 /*
  * CitusMinimumClusterVersionNum returns the smallest loaded Citus version among

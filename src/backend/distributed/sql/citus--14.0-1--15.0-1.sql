@@ -47,4 +47,5 @@ ALTER TYPE citus.shard_transfer_mode ADD VALUE IF NOT EXISTS 'force_logical_auto
 -- cluster-wide minimum can be read on every node without any catalog changes
 #include "udfs/citus_version_num/15.0-1.sql"
 #include "udfs/citus_minimum_cluster_version/15.0-1.sql"
+#include "udfs/citus_minimum_cluster_version_num/15.0-1.sql"
 #include "udfs/citus_internal_exchange_node_version/15.0-1.sql"

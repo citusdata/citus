@@ -1,9 +1,10 @@
 --
 -- CLUSTER_VERSION
 --
--- Tests citus_version_num(), citus_minimum_cluster_version(), and the
--- node-local version map that the maintenance daemons fill by calling
--- citus_internal.exchange_node_version() on each other.
+-- Tests citus_version_num(), citus_minimum_cluster_version(),
+-- citus_minimum_cluster_version_num(), and the node-local version map that
+-- the maintenance daemons fill by calling citus_internal.exchange_node_version()
+-- on each other.
 --
 -- citus_minimum_cluster_version() is compared with the local version, so this
 -- test only passes when all nodes run the same build; it cannot run in N-1
@@ -23,7 +24,8 @@ SELECT nodeid AS worker_1_id FROM pg_dist_node WHERE nodeport = :worker_1_port \
 \set wait_until_versions_known 'DO $$ BEGIN FOR i IN 1 .. 1800 LOOP EXIT WHEN citus_minimum_cluster_version() IS NOT NULL; PERFORM pg_sleep(0.1); END LOOP; END $$;'
 
 :wait_until_versions_known
-SELECT citus_minimum_cluster_version() = :'local_version' AS coordinator_knows_all;
+SELECT citus_minimum_cluster_version() = :'local_version' AS coordinator_knows_all,
+       citus_minimum_cluster_version_num() = citus_version_num() AS num_matches;
 \c - - - :worker_1_port
 :wait_until_versions_known
 SELECT citus_minimum_cluster_version() = :'local_version' AS worker_1_knows_all;
@@ -47,7 +49,7 @@ CREATE FUNCTION set_node_citus_version(node_name text, node_port int, citus_vers
 
 -- a peer with an older version lowers the minimum
 SELECT set_node_citus_version('localhost', :worker_1_port, 140003);
-SELECT citus_minimum_cluster_version();
+SELECT citus_minimum_cluster_version(), citus_minimum_cluster_version_num();
 SELECT set_node_citus_version('localhost', :worker_1_port, citus_version_num());
 SELECT citus_minimum_cluster_version() = :'local_version' AS restored;
 
@@ -61,7 +63,8 @@ SELECT citus_minimum_cluster_version() = :'local_version' AS unchanged;
 -- version is not known, the minimum is unknown rather than taken from the old
 -- endpoint
 SELECT citus_update_node(:worker_1_id, 'localhost', 9999);
-SELECT citus_minimum_cluster_version() IS NULL AS unknown_after_move;
+SELECT citus_minimum_cluster_version() IS NULL AS unknown_after_move,
+       citus_minimum_cluster_version_num() IS NULL AS num_unknown_after_move;
 
 -- An announced version is not recorded, since the sender might not be the
 -- server at the endpoint of the node ID that it announces: a clone that is
@@ -113,9 +116,10 @@ SELECT pg_reload_conf();
 --
 -- In a second database, the coordinator is not in pg_dist_node, so it
 -- announces node ID 0 and nobody announces themselves to it. There, worker 1
--- first acts towards the coordinator like a peer that runs a Citus version
--- without citus_internal.exchange_node_version(), and then logs which backend
--- runs each exchange that the coordinator starts.
+-- first fails the exchanges that the coordinator starts, and then logs which
+-- backend runs each of them. (A peer that does not have
+-- citus_internal.exchange_node_version() at all is not called, but only
+-- checked for the function, see test_cluster_version.py.)
 --
 CREATE DATABASE cluster_version_db;
 \c - - - :worker_1_port
@@ -176,7 +180,7 @@ DO $$ BEGIN FOR i IN 1 .. 600 LOOP EXIT WHEN EXISTS (SELECT 1 FROM node_version_
 SELECT node_port = :worker_2_port AS is_worker_2, citus_version = citus_version_num() AS is_local_version
 FROM node_version_map() WHERE database_oid = (SELECT oid FROM pg_database WHERE datname = 'cluster_version_db');
 \c cluster_version_db - - :master_port
-SELECT citus_minimum_cluster_version() IS NULL AS unknown_with_peer_without_function;
+SELECT citus_minimum_cluster_version() IS NULL AS unknown_while_exchanges_fail;
 
 -- the delay doubles with each failure, so there is no retry within 7 seconds
 -- of the second attempt
@@ -185,7 +189,7 @@ SELECT cluster_version.wait_for_coordinator_attempts(2);
 SELECT pg_sleep(7);
 SELECT cluster_version.coordinator_attempt_count();
 
--- once worker 1 has the function, the next retry learns its version
+-- once the exchanges with worker 1 succeed, the next retry learns its version
 SET citus.enable_ddl_propagation TO off;
 CREATE OR REPLACE FUNCTION citus_internal.exchange_node_version(node_id int, citus_version int) RETURNS int
     LANGUAGE plpgsql AS $$
@@ -263,6 +267,66 @@ ALTER SYSTEM RESET citus.distributed_deadlock_detection_factor;
 ALTER SYSTEM RESET citus.recover_2pc_interval;
 ALTER SYSTEM RESET citus.cluster_version_recheck_interval;
 SELECT pg_reload_conf();
+
+-- The map has room for citus.max_worker_nodes_tracked entries, for all
+-- databases together, and does not grow beyond that. While tracking is off,
+-- so that no maintenance daemon records or prunes versions, make the
+-- coordinator forget the version of worker 1 in this database, and fill the
+-- map from a database without Citus, whose entries no maintenance daemon
+-- prunes.
+ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
+SELECT pg_reload_conf();
+-- the maintenance daemons apply the reload as soon as they get the signal
+SELECT pg_sleep(0.5);
+SELECT nodeid AS db_worker_1_id FROM pg_dist_node WHERE nodeport = :worker_1_port \gset
+SELECT citus_internal.exchange_node_version(:db_worker_1_id, 140003) = citus_version_num() AS returns_local_version;
+\c regression - - :master_port
+CREATE DATABASE cluster_version_filler;
+\c cluster_version_filler - - :master_port
+CREATE FUNCTION node_version_map(OUT database_oid oid, OUT node_name text, OUT node_port int,
+                                 OUT citus_version int, OUT recorded_at timestamptz)
+    RETURNS SETOF record
+    LANGUAGE C STRICT
+    AS 'citus', $$node_version_map$$;
+CREATE FUNCTION set_node_citus_version(node_name text, node_port int, citus_version int)
+    RETURNS void
+    LANGUAGE C STRICT
+    AS 'citus', $$set_node_citus_version$$;
+SELECT count(*) > 0 AS filled
+FROM (SELECT set_node_citus_version('filler', port, 150000)
+      FROM generate_series(1, current_setting('citus.max_worker_nodes_tracked')::int -
+                              (SELECT count(*) FROM node_version_map())::int) AS port) AS fill;
+-- a version that does not fit is not recorded, which is logged once per process
+SELECT set_node_citus_version('localhost', 1, 150000);
+SELECT set_node_citus_version('localhost', 2, 150000);
+SELECT count(*) = current_setting('citus.max_worker_nodes_tracked')::int AS map_is_full
+FROM node_version_map();
+SELECT count(*) AS worker_1_entries FROM node_version_map()
+WHERE node_port = :worker_1_port
+  AND database_oid = (SELECT oid FROM pg_database WHERE datname = 'cluster_version_db');
+
+-- Once tracking is on again, the coordinator looks up the version of worker 1,
+-- which does not fit, so it retries after 5 seconds, like after a failed
+-- exchange, rather than on the next iterations of the maintenance daemon
+\c cluster_version_db - - :worker_1_port
+TRUNCATE cluster_version.coordinator_exchanges;
+\c cluster_version_db - - :master_port
+ALTER SYSTEM RESET citus.enable_cluster_version_tracking;
+SELECT pg_reload_conf();
+\c cluster_version_db - - :worker_1_port
+DO $$ BEGIN FOR i IN 1 .. 600 LOOP EXIT WHEN EXISTS (SELECT 1 FROM cluster_version.coordinator_exchanges); PERFORM pg_sleep(0.1); END LOOP; END $$;
+SELECT pg_sleep(2.5);
+SELECT count(*) AS coordinator_exchanges FROM cluster_version.coordinator_exchanges;
+\c cluster_version_db - - :master_port
+SELECT citus_minimum_cluster_version() IS NULL AS unknown_while_map_is_full;
+
+-- dropping the database without Citus makes room, so that the retry records
+-- the version
+\c regression - - :master_port
+DROP DATABASE cluster_version_filler;
+\c cluster_version_db - - :master_port
+:wait_until_versions_known
+SELECT citus_minimum_cluster_version() = :'local_version' AS recorded_once_there_is_room;
 
 -- every node keeps the versions it learned in the second database, until the
 -- maintenance daemons of the other databases prune them after it is dropped
