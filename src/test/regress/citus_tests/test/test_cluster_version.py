@@ -11,8 +11,10 @@ cluster_version covers the rest; these tests need standbys, promotions,
 restarts and changes of server settings.
 """
 
+import re
 import time
 
+import pytest
 from common import Postgres, run
 
 VERSION_QUERY = "SELECT citus_minimum_cluster_version()"
@@ -83,6 +85,19 @@ def set_recheck_interval(node, interval):
 def disable_rechecks(node):
     """Keeps node from rechecking the versions it knows"""
     set_recheck_interval(node, "-1")
+
+
+def restart_maintenance_daemon(node):
+    """Terminates the maintenance daemon of the database of node, and waits
+    until another one runs"""
+    daemon_query = """
+        SELECT pid FROM pg_stat_activity
+        WHERE application_name = 'Citus Maintenance Daemon'
+          AND datname = current_database()
+    """
+    old_pid = node.sql_value(daemon_query)
+    node.sql("SELECT pg_terminate_backend(%s)", (old_pid,))
+    wait_until(node, f"SELECT EXISTS ({daemon_query} AND pid <> %s)", True, (old_pid,))
 
 
 def create_standby(primary, pgdata, settings=()):
@@ -161,7 +176,8 @@ def test_standby_learns_versions(cluster_factory, tmp_path):
         standby.cleanup()
 
 
-def test_promoted_standby_announces_itself(cluster_factory, tmp_path):
+@pytest.mark.parametrize("restart_daemon", [False, True])
+def test_promoted_standby_announces_itself(cluster_factory, tmp_path, restart_daemon):
     cluster = cluster_factory(1)
     coord = cluster.coordinator
     worker = cluster.workers[0]
@@ -199,7 +215,19 @@ def test_promoted_standby_announces_itself(cluster_factory, tmp_path):
         # versions with every peer, announcing the node ID of the worker. Its
         # version differs from the stale one, so the coordinator looks up the
         # version at the endpoint of the worker again.
+        if restart_daemon:
+            # The versions remember that they were learned in recovery, so this
+            # also happens if the maintenance daemon that runs after the
+            # promotion did not run in recovery, e.g. because it restarted right
+            # after the promotion. Restart it while the tracking is off.
+            standby.configure("citus.enable_cluster_version_tracking = off")
+            standby.reload()
+            wait_until(standby, "SHOW citus.enable_cluster_version_tracking", "off")
+            restart_maintenance_daemon(standby)
         standby.sql("SELECT pg_promote()")
+        if restart_daemon:
+            standby.sql("ALTER SYSTEM RESET citus.enable_cluster_version_tracking")
+            standby.reload()
         wait_until(coord, VERSION_QUERY, local_version)
 
         # a node that restarts starts with an empty map, so it announces itself
@@ -327,3 +355,63 @@ def test_zero_recheck_interval_disables_rechecks(cluster_factory):
     plant_version(coord, worker, STALE_VERSION)
     time.sleep(3)  # longer than an iteration of the maintenance daemon
     assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
+
+
+def rename_exchange_function(node, old_name, new_name):
+    """Renames citus_internal.exchange_node_version() on node, e.g. to make it
+    look like a node that runs an older Citus version"""
+    with node.cur() as cur:
+        cur.execute("SET citus.enable_ddl_propagation TO off")
+        cur.execute(
+            f"ALTER FUNCTION citus_internal.{old_name}(int, int) RENAME TO {new_name}"
+        )
+
+
+def test_peer_without_exchange_function(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    worker_id = coord.sql_value(
+        "SELECT nodeid FROM pg_dist_node WHERE nodeport = %s", (worker.port,)
+    )
+    wait_until(coord, VERSION_QUERY, local_version)
+
+    # A peer that runs an older Citus version does not have the exchange
+    # function. Calling it there would log an error on every attempt, so the
+    # coordinator checks first whether a peer whose version it does not know
+    # has the function.
+    rename_exchange_function(worker, "exchange_node_version", "hidden_exchange")
+    try:
+        worker.configure("log_statement = 'all'")
+        worker.reload()
+        wait_until(worker, "SHOW log_statement", "all")
+        with worker.log_handle() as log:
+            # an announcement of another version makes the coordinator look up
+            # the version of the worker again
+            coord.sql(
+                "SELECT citus_internal.exchange_node_version(%s::int, %s::int)",
+                (worker_id, STALE_VERSION),
+            )
+
+            # wait for the first attempt and the retry 5 seconds later
+            worker_log = ""
+            deadline = time.monotonic() + 60
+            while (
+                len(re.findall(r"statement: .*exchange_node_version", worker_log)) < 2
+            ):
+                assert time.monotonic() < deadline, worker_log
+                time.sleep(0.1)
+                worker_log += log.read()
+
+        assert (
+            "exchange_node_version(integer, integer) does not exist" not in worker_log
+        )
+        assert coord.sql_value(VERSION_QUERY) is None
+    finally:
+        rename_exchange_function(worker, "hidden_exchange", "exchange_node_version")
+        worker.sql("ALTER SYSTEM RESET log_statement")
+        worker.reload()
+
+    # once the worker has the function, a retry learns its version
+    wait_until(coord, VERSION_QUERY, local_version)
