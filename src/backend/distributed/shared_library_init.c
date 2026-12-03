@@ -1202,14 +1202,14 @@ RegisterCitusConfigVariables(void)
 		"citus.cluster_version_recheck_interval",
 		gettext_noop("Sets the time between rechecks of the Citus version of "
 					 "the other nodes."),
-		gettext_noop("The maintenance daemon learns the loaded Citus version of "
-					 "the other nodes, which announce their version when they "
-					 "restart. Announcements do not reach every node, e.g. a "
-					 "coordinator that is not in the metadata, so the daemon "
-					 "rechecks the version of each known node this often, "
-					 "which bounds how long a version can stay stale. Hot "
-					 "standbys only learn versions while rechecks are enabled. "
-					 "Use 0 or -1 to disable."),
+		gettext_noop("The maintenance daemon looks up the loaded Citus version "
+					 "of the other nodes, and looks it up again when a node "
+					 "announces another version after a restart. Announcements "
+					 "do not reach every node, e.g. a coordinator that is not "
+					 "in the metadata, so the daemon rechecks the version of "
+					 "each known node this often, which bounds how long a "
+					 "version can stay stale. Hot standbys only learn versions "
+					 "while rechecks are enabled. Use 0 or -1 to disable."),
 		&ClusterVersionRecheckInterval,
 		10 * MS_PER_MINUTE, -1, 7 * MS_PER_DAY,
 		PGC_SIGHUP,
