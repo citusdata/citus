@@ -138,6 +138,7 @@ ORDER BY 1;
  function citus_local_disk_space_stats()
  function citus_locks()
  function citus_minimum_cluster_version()
+ function citus_minimum_cluster_version_num()
  function citus_move_shard_placement(bigint,integer,integer,citus.shard_transfer_mode)
  function citus_move_shard_placement(bigint,text,integer,text,integer,citus.shard_transfer_mode)
  function citus_node_capacity_1(integer)
@@ -475,5 +476,5 @@ ORDER BY 1;
  view citus_tables
  view pg_dist_shard_placement
  view time_partitions
-(464 rows)
+(465 rows)
 
