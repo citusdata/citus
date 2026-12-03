@@ -14,14 +14,20 @@
  * On every iteration, each database's maintenance daemon compares the map with
  * the active primary nodes in pg_dist_node, and calls
  * citus_internal.exchange_node_version() on every peer that has no entry. The
- * peer records our version and returns its own, so one round-trip syncs both
- * maps. A peer has no entry after it is added, after its endpoint changes,
- * after this node restarts (the map starts empty), or after an earlier
- * exchange with it failed; failed exchanges are retried with a backoff. Since
- * this compares state instead of reacting to invalidation events, no change
- * can be missed. A node's loaded version only changes when it restarts, after
- * which its empty map makes it announce its new version to every peer in its
- * pg_dist_node right away.
+ * call announces our version, and returns the peer's version, which we record.
+ * A peer has no entry after it is added, after its endpoint changes, after
+ * this node restarts (the map starts empty), after it announced a version that
+ * differs from its entry, or after an earlier exchange with it failed; failed
+ * exchanges are retried with a backoff. Since this compares state instead of
+ * reacting to invalidation events, no change can be missed. A node's loaded
+ * version only changes when it restarts, after which its empty map makes it
+ * announce its new version to every peer in its pg_dist_node right away.
+ *
+ * A node only records versions that it looked up at a peer's endpoint itself.
+ * An announced version is not recorded, since another server can announce the
+ * node ID of the peer, e.g. a clone that is being promoted; if it differs from
+ * the version that the receiver has, the receiver looks up the version at the
+ * endpoint again. See CheckAnnouncedNodeCitusVersion().
  *
  * Announcements cannot reach every node, though: a node that is not listed in
  * a peer's pg_dist_node (e.g. a coordinator that was never added to the
@@ -29,22 +35,31 @@
  * answering at an address without restarting. Therefore, the daemon also
  * rechecks the version of every known peer once it is older than
  * citus.cluster_version_recheck_interval, which bounds how long a version can
- * stay stale. Since an exchange refreshes the entries on both sides, usually
- * only one node of a pair rechecks the other.
+ * stay stale. Since an announcement of an unchanged version refreshes the
+ * receiver's entry, usually only one node of a pair rechecks the other.
  *
  * Exchanges borrow an idle connection that the daemon already holds to the
  * peer (deadlock detection keeps one to every node by default), and otherwise
  * use a connection that is closed right after the exchange.
  *
  * Hot standbys only learn the versions of the primaries, announcing node ID 0
- * so that peers do not record them under the node ID of their primary, and
- * only while rechecks are enabled, since nobody announces to a standby. A
- * standby that gets promoted forgets what it learned, so that it announces
- * itself to every peer.
+ * so that peers ignore them rather than check them against the version of
+ * their primary, and only while rechecks are enabled, since nobody announces
+ * to a standby. A standby that gets promoted forgets what it learned, so that
+ * it announces itself to every peer.
  *
  * citus_minimum_cluster_version() then derives the cluster-wide minimum from the
  * local map with no fan-out. It returns NULL while the version of any active
  * primary is not known, so that a non-NULL result covers the whole cluster.
+ * Only the versions of primaries are tracked, so connections whose queries go
+ * to secondary nodes, and connections of other clusters, such as follower
+ * clusters, get NULL as well.
+ *
+ * citus.enable_cluster_version_tracking turns the tracking off: the daemon
+ * then does not contact other nodes for it, and citus_minimum_cluster_version()
+ * returns NULL while there are other primaries. The node still answers the
+ * exchanges of its peers. The test harnesses turn it off for isolation and
+ * failure tests, like the other daemon tasks that connect to other nodes.
  *
  * Copyright (c) Citus Data, Inc.
  *
@@ -83,7 +98,7 @@
 #include "distributed/worker_manager.h"
 
 #define EXCHANGE_NODE_VERSION_COMMAND \
-	"SELECT citus_internal.exchange_node_version(%d, %d)"
+		"SELECT citus_internal.exchange_node_version(%d, %d)"
 
 /*
  * A peer whose exchange failed is retried after EXCHANGE_RETRY_MIN_DELAY_MS,
@@ -103,6 +118,9 @@
 
 /* bounds the time a daemon iteration spends on rechecking known peers */
 #define MAX_RECHECKS_PER_ITERATION 16
+
+/* number of columns StoreNodeCitusVersions() returns */
+#define NODE_CITUS_VERSION_COLUMNS 5
 
 
 /*
@@ -161,8 +179,11 @@ typedef struct PeerExchangeRetryEntry
 } PeerExchangeRetryEntry;
 
 
-/* GUC: time between rechecks of the version of a known peer in ms, -1 disables */
+/* GUC: ms between rechecks of the version of a known peer, 0 or -1 disables */
 int ClusterVersionRecheckInterval = 10 * MS_PER_MINUTE;
+
+/* GUC: whether the maintenance daemon tracks the Citus versions of other nodes */
+bool EnableClusterVersionTracking = true;
 
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static ClusterVersionControlData *ClusterVersionControl = NULL;
@@ -182,8 +203,11 @@ static void InitNodeCitusVersionHashKey(NodeCitusVersionHashKey *key,
 										const char *nodeName, int32 nodePort);
 static NodeCitusVersionEntry * FindNodeCitusVersionEntry(const char *nodeName,
 														 int32 nodePort);
+static void CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
+										   int32 announcedVersion);
 static PeerVersionState GetPeerVersionState(const char *nodeName, int32 nodePort,
 											TimestampTz now);
+static bool RechecksEnabled(void);
 static bool RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now);
 static void ForgetNodeVersionsOfDatabase(void);
 static void PruneStaleNodeVersions(List *activeNodeList);
@@ -215,8 +239,11 @@ citus_version_num(PG_FUNCTION_ARGS)
  * is served from the node-local shared-memory map, so there is no fan-out. It
  * returns NULL when the version of any active primary is not known, e.g. while
  * a peer is unreachable or runs a Citus version that cannot report its version
- * through citus_internal.exchange_node_version(), and on hot standbys while
- * rechecks are disabled.
+ * through citus_internal.exchange_node_version(), on hot standbys while
+ * rechecks are disabled, and while citus.enable_cluster_version_tracking is
+ * off. It also returns NULL on connections whose queries go to secondary
+ * nodes, or that belong to another cluster, see
+ * CitusMinimumClusterVersionNum().
  */
 Datum
 citus_minimum_cluster_version(PG_FUNCTION_ARGS)
@@ -236,12 +263,16 @@ citus_minimum_cluster_version(PG_FUNCTION_ARGS)
 
 /*
  * citus_internal_exchange_node_version is the internal UDF a node's maintenance
- * daemon calls on each peer to announce its own loaded version. The receiver
- * records the sender's version in its map and returns its own loaded version, so
- * a single round-trip syncs both directions. The sender is recorded under its
- * endpoint in the receiver's pg_dist_node. A sender the receiver cannot find
- * there (node ID 0, or metadata not synced yet) is not recorded; the receiver's
- * own daemon contacts it once it appears in the metadata.
+ * daemon calls on each peer to announce its own loaded version. It returns the
+ * loaded version of the receiver, which the sender records, since it looked it
+ * up at the receiver's endpoint itself.
+ *
+ * The receiver does not record the announced version, though, but only checks
+ * it against the version it has for the endpoint that its pg_dist_node lists
+ * for the sender's node ID, see CheckAnnouncedNodeCitusVersion(). A sender the
+ * receiver cannot find there (node ID 0, or metadata not synced yet) is
+ * ignored; the receiver's own daemon contacts it once it appears in the
+ * metadata.
  */
 Datum
 citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
@@ -259,12 +290,76 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
 		WorkerNode *senderNode = LookupNodeByNodeId(senderNodeId);
 		if (senderNode != NULL)
 		{
-			SetNodeCitusVersion(senderNode->workerName, senderNode->workerPort,
-								senderVersion);
+			CheckAnnouncedNodeCitusVersion(senderNode->workerName,
+										   senderNode->workerPort, senderVersion);
 		}
 	}
 
 	PG_RETURN_INT32(CITUS_VERSION_NUM);
+}
+
+
+/*
+ * CheckAnnouncedNodeCitusVersion handles a version that a sender announced for
+ * the node at nodeName:nodePort, without recording it.
+ *
+ * The sender cannot prove that it is the server at that endpoint: it only
+ * announces the node ID that its own metadata gives it. A clone that
+ * citus_promote_clone_and_rebalance() promotes, for example, still has the
+ * group ID, and thus the node ID, of its primary until the promotion assigns
+ * it its own, so in the meantime it announces the primary's node ID with its
+ * own version, which can differ. Recording that would make this node report
+ * the clone's version for the primary, which could even be higher than the
+ * primary's.
+ *
+ * Instead, the announcement only tells whether the version this node has for
+ * the endpoint is still current:
+ * - If it equals the announced version, the entry is refreshed, so that this
+ *   node does not recheck a peer that just checked it.
+ * - If it differs, the entry is removed. The version is then unknown, so the
+ *   maintenance daemon looks it up at the endpoint itself in its next
+ *   iteration, which costs one more round-trip, and gets the version of
+ *   whichever server answers there. This is how peers learn the new version
+ *   of a node that restarted with another version, or of a standby that took
+ *   over the endpoint of its primary.
+ * - If there is no entry, nothing changes, since the daemon looks the version
+ *   up anyway.
+ *
+ * Refreshing an entry on an equal version cannot make it wrong even if the
+ * sender is not the server at the endpoint: the entry already has that version.
+ */
+static void
+CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
+							   int32 announcedVersion)
+{
+	if (NodeCitusVersionHash == NULL)
+	{
+		return;
+	}
+
+	NodeCitusVersionHashKey key;
+	InitNodeCitusVersionHashKey(&key, nodeName, nodePort);
+
+	TimestampTz now = GetCurrentTimestamp();
+
+	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+
+	bool found = false;
+	NodeCitusVersionEntry *entry =
+		hash_search(NodeCitusVersionHash, &key, HASH_FIND, &found);
+	if (found)
+	{
+		if (entry->citusVersion == announcedVersion)
+		{
+			entry->recordedAt = now;
+		}
+		else
+		{
+			hash_search(NodeCitusVersionHash, &key, HASH_REMOVE, NULL);
+		}
+	}
+
+	LWLockRelease(&ClusterVersionControl->lock);
 }
 
 
@@ -277,22 +372,45 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
  * covers the known nodes, so feature-gating callers should treat their
  * requirement as not satisfied.
  *
- * It only reads metadata and shared memory, so it also works where writes are
- * not allowed: in recovery, and with citus.use_secondary_nodes set to 'always'.
- * A hot standby shares the group, and thus the node ID, of its primary, but is
- * a different server. Therefore, in recovery no active primary is treated as
- * the local node; their versions are known only if the standby learned them,
- * which it does while rechecks are enabled.
+ * Only the versions of primaries are tracked, so allKnown is also set to false
+ * when the queries of the current connection go to secondary nodes
+ * (citus.use_secondary_nodes), or when the connection belongs to another
+ * cluster (citus.cluster_name), which does not see the primaries, e.g. on a
+ * follower cluster. The minimum of the primaries would not cover the nodes
+ * that the queries of such a connection reach.
+ *
+ * It only reads metadata and shared memory, so it also works in recovery,
+ * where writes are not allowed. A hot standby shares the group, and thus the
+ * node ID, of its primary, but is a different server. Therefore, in recovery
+ * no active primary is treated as the local node; their versions are known
+ * only if the standby learned them, which it does while rechecks are enabled.
+ * While citus.enable_cluster_version_tracking is off, the learned versions are
+ * not used either, since nothing keeps them current.
  */
 int32
 CitusMinimumClusterVersionNum(bool *allKnown)
 {
+	if (ReadFromSecondaries != USE_SECONDARY_NODES_NEVER ||
+		strncmp(CurrentCluster, WORKER_DEFAULT_CLUSTER, WORKER_LENGTH) != 0)
+	{
+		if (allKnown != NULL)
+		{
+			*allKnown = false;
+		}
+
+		return CITUS_VERSION_NUM;
+	}
+
 	bool inRecovery = RecoveryInProgress();
 	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
 	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
 
-	/* a standby cannot refresh what it learned without rechecks */
-	bool ignoreLearnedVersions = inRecovery && ClusterVersionRecheckInterval < 0;
+	/*
+	 * Nothing keeps the learned versions current while tracking is disabled,
+	 * and a standby cannot refresh what it learned without rechecks.
+	 */
+	bool ignoreLearnedVersions = !EnableClusterVersionTracking ||
+								 (inRecovery && !RechecksEnabled());
 
 	int32 minimumVersion = CITUS_VERSION_NUM;
 	bool everythingKnown = true;
@@ -403,7 +521,7 @@ AnnounceLocalCitusVersion(void)
 	 * Nobody announces to a standby, so it could never refresh what it learned
 	 * without rechecks.
 	 */
-	if (inRecovery && ClusterVersionRecheckInterval < 0)
+	if (inRecovery && !RechecksEnabled())
 	{
 		return;
 	}
@@ -414,11 +532,12 @@ AnnounceLocalCitusVersion(void)
 	PruneStaleNodeVersions(nodeList);
 
 	/*
-	 * Peers record us under our pg_dist_node entry. If we are not in the
-	 * metadata (e.g. a coordinator that was never added to it), announce node
-	 * ID 0: peers then skip recording us, but we still learn their versions. A
-	 * standby announces node ID 0 as well, since its pg_dist_node entry is its
-	 * primary's, and no primary is the local node.
+	 * Peers check our announcement against the version they have for our
+	 * pg_dist_node endpoint. If we are not in the metadata (e.g. a coordinator
+	 * that was never added to it), announce node ID 0: peers then ignore it,
+	 * but we still learn their versions. A standby announces node ID 0 as well,
+	 * since its pg_dist_node entry is its primary's, and no primary is the
+	 * local node.
 	 */
 	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
 	int32 announcedNodeId = localNodeId;
@@ -823,13 +942,26 @@ GetPeerVersionState(const char *nodeName, int32 nodePort, TimestampTz now)
 
 
 /*
+ * RechecksEnabled returns whether the daemon rechecks the versions of known
+ * peers. Like the other intervals of the maintenance daemon, a
+ * citus.cluster_version_recheck_interval of 0 disables them as -1 does, rather
+ * than rechecking on every iteration.
+ */
+static bool
+RechecksEnabled(void)
+{
+	return ClusterVersionRecheckInterval > 0;
+}
+
+
+/*
  * RecheckIsDue returns whether the version in the entry was recorded longer
  * than citus.cluster_version_recheck_interval, plus the entry's jitter, ago.
  */
 static bool
 RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now)
 {
-	if (ClusterVersionRecheckInterval < 0)
+	if (!RechecksEnabled())
 	{
 		return false;
 	}
@@ -910,6 +1042,40 @@ NodeCitusVersionHashCompare(const void *a, const void *b, Size keysize)
 	}
 
 	return 0;
+}
+
+
+/*
+ * StoreNodeCitusVersions adds a row for every entry of the map, of every
+ * database, to tupleStore: the OID of the database whose pg_dist_node lists
+ * the endpoint, the endpoint, its version and when the version was recorded.
+ */
+void
+StoreNodeCitusVersions(Tuplestorestate *tupleStore, TupleDesc tupleDescriptor)
+{
+	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
+
+	HASH_SEQ_STATUS status;
+	hash_seq_init(&status, NodeCitusVersionHash);
+
+	NodeCitusVersionEntry *entry = NULL;
+	while ((entry = (NodeCitusVersionEntry *) hash_seq_search(&status)) != NULL)
+	{
+		Datum values[NODE_CITUS_VERSION_COLUMNS];
+		bool isNulls[NODE_CITUS_VERSION_COLUMNS];
+
+		memset(isNulls, false, sizeof(isNulls));
+
+		values[0] = ObjectIdGetDatum(entry->key.databaseOid);
+		values[1] = PointerGetDatum(cstring_to_text(entry->key.hostname));
+		values[2] = Int32GetDatum(entry->key.port);
+		values[3] = Int32GetDatum(entry->citusVersion);
+		values[4] = TimestampTzGetDatum(entry->recordedAt);
+
+		tuplestore_putvalues(tupleStore, tupleDescriptor, values, isNulls);
+	}
+
+	LWLockRelease(&ClusterVersionControl->lock);
 }
 
 

@@ -3,6 +3,7 @@
 --   you're doing
 ALTER SYSTEM SET citus.distributed_deadlock_detection_factor TO -1;
 ALTER SYSTEM SET citus.recover_2pc_interval TO -1;
+ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
 SELECT pg_reload_conf();
 
 -- Add some helper functions for sending commands to mitmproxy

@@ -1,0 +1,329 @@
+"""Tests how hot standbys learn the loaded Citus versions of the primaries, and
+how nodes that become primaries announce their own version.
+
+citus_minimum_cluster_version() is answered from a node-local map that the
+maintenance daemons fill by calling citus_internal.exchange_node_version() on
+each other. A node records the versions that it gets back from its peers. It
+does not record the version that a peer announces, but if it differs from the
+one that it has for the endpoint that its pg_dist_node lists for the announced
+node ID, it looks the version up there again. The pg_regress test
+cluster_version covers the rest; these tests need standbys, promotions,
+restarts and changes of server settings.
+"""
+
+import time
+
+from common import Postgres, run
+
+VERSION_QUERY = "SELECT citus_minimum_cluster_version()"
+LOCAL_VERSION_QUERY = """
+    SELECT format('%s.%s.%s', citus_version_num() / 10000,
+                  citus_version_num() / 100 % 100, citus_version_num() % 100)
+"""
+STALE_VERSION = 140003
+STALE_VERSION_TEXT = "14.0.3"
+SECONDARIES_OPTIONS = "-c citus.use_secondary_nodes=always"
+OTHER_CLUSTER_OPTIONS = "-c citus.cluster_name=second"
+
+
+def wait_until(node, query, expected, params=None, timeout=60, **kwargs):
+    """Runs query on node until it returns expected
+
+    The maintenance daemons exchange versions every 2 seconds, so this waits
+    longer than poll_query_until.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        result = node.sql_value(query, params, allow_empty_result=True, **kwargs)
+        if result == expected:
+            return
+
+        assert time.monotonic() < deadline, f"{query} returned {result}"
+        time.sleep(0.1)
+
+
+def create_planting_function(node):
+    """Creates set_node_citus_version(), a test-only function that records a
+    version for an endpoint as if node had looked it up there"""
+    node.sql("""
+        CREATE FUNCTION set_node_citus_version(node_name text, node_port int,
+                                               citus_version int)
+            RETURNS void LANGUAGE C STRICT
+            AS 'citus', $$set_node_citus_version$$
+    """)
+
+
+def plant_version(node, peer, version):
+    """Makes node have version for the endpoint of peer"""
+    node.sql(
+        "SELECT set_node_citus_version(%s, %s, %s)", (peer.host, peer.port, version)
+    )
+
+
+def create_version_map_function(node):
+    """Creates node_version_map(), a test-only function that lists the version
+    map of node"""
+    node.sql("""
+        CREATE FUNCTION node_version_map(OUT database_oid oid, OUT node_name text,
+                                         OUT node_port int, OUT citus_version int,
+                                         OUT recorded_at timestamptz)
+            RETURNS SETOF record LANGUAGE C STRICT
+            AS 'citus', $$node_version_map$$
+    """)
+
+
+def set_recheck_interval(node, interval):
+    """Sets how often node rechecks the versions it knows, and waits until new
+    connections use the new interval"""
+    node.configure(f"citus.cluster_version_recheck_interval = {interval}")
+    node.reload()
+    wait_until(node, "SHOW citus.cluster_version_recheck_interval", interval)
+
+
+def disable_rechecks(node):
+    """Keeps node from rechecking the versions it knows"""
+    set_recheck_interval(node, "-1")
+
+
+def create_standby(primary, pgdata, settings=()):
+    """Creates a hot standby of primary in pgdata with the given settings, and
+    starts it"""
+    primary.nossl_access("replication", "trust")
+    primary.reload()
+    run(
+        f"pg_basebackup --pgdata {pgdata} --write-recovery-conf --wal-method stream"
+        " --checkpoint fast --no-sync --dbname"
+        f" 'host={primary.host} port={primary.port} user={primary.user} sslmode=disable'"
+    )
+
+    standby = Postgres(pgdata)
+    with standby.conf_path.open(mode="a") as pgconf:
+        for setting in settings:
+            pgconf.write(f"{setting}\n")
+
+    standby.start()
+    return standby
+
+
+def test_standby_learns_versions(cluster_factory, tmp_path):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    local_version_num = coord.sql_value("SELECT citus_version_num()")
+
+    # the standby copies the settings of the worker, so create it first
+    standby = create_standby(worker, tmp_path / "standby")
+    try:
+        wait_until(coord, VERSION_QUERY, local_version)
+        disable_rechecks(coord)
+        disable_rechecks(worker)
+        create_planting_function(coord)
+
+        # A standby only knows the node ID of its primary, so it announces node
+        # ID 0, which its peers ignore. Otherwise, the coordinator would look up
+        # the version of the worker again, which corrects this stale version.
+        plant_version(coord, worker, STALE_VERSION)
+        wait_until(standby, VERSION_QUERY, local_version)
+        assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
+        plant_version(coord, worker, local_version_num)
+
+        # Secondaries do not take part in the minimum, and their versions are
+        # not tracked. So a connection whose queries go to secondaries gets
+        # NULL, and so does a connection of another cluster, which does not see
+        # the primaries. Follower clusters use both settings.
+        coord.sql(
+            "SELECT citus_add_secondary_node(%s, %s, %s, %s, nodecluster => 'second')",
+            (standby.host, standby.port, worker.host, worker.port),
+        )
+        try:
+            assert coord.sql_value(VERSION_QUERY) == local_version
+            wait_until(
+                standby,
+                "SELECT count(*) FROM pg_dist_node WHERE noderole = 'secondary'",
+                1,
+            )
+            for options in (SECONDARIES_OPTIONS, OTHER_CLUSTER_OPTIONS):
+                assert standby.sql_value(VERSION_QUERY, options=options) is None
+        finally:
+            coord.sql("SELECT citus_remove_node(%s, %s)", (standby.host, standby.port))
+
+        # nobody announces themselves to a standby, so without rechecks it
+        # cannot keep what it learned current, and does not use it; 0 turns
+        # the rechecks off just like -1
+        for interval in ("-1", "0"):
+            set_recheck_interval(standby, interval)
+            assert standby.sql_value(VERSION_QUERY) is None
+        standby.sql("ALTER SYSTEM RESET citus.cluster_version_recheck_interval")
+        standby.reload()
+        wait_until(standby, VERSION_QUERY, local_version)
+    finally:
+        standby.cleanup()
+
+
+def test_promoted_standby_announces_itself(cluster_factory, tmp_path):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+
+    standby = create_standby(worker, tmp_path / "standby")
+    worker_stopped = False
+    try:
+        wait_until(coord, VERSION_QUERY, local_version)
+        disable_rechecks(coord)
+        create_planting_function(coord)
+
+        # the standby takes over the address of the worker, for which the
+        # coordinator has a stale version
+        worker.stop()
+        worker_stopped = True
+        standby.stop()
+        auto_conf = standby.pgdata / "postgresql.auto.conf"
+        auto_conf.write_text(
+            "".join(
+                line
+                for line in auto_conf.read_text().splitlines(keepends=True)
+                if not line.startswith("primary_conninfo")
+            )
+        )
+        plant_version(coord, worker, STALE_VERSION)
+        standby.port = worker.port
+        standby.start()
+
+        # in recovery, the standby announces node ID 0, which is ignored
+        wait_until(standby, VERSION_QUERY, local_version)
+        assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
+
+        # Once promoted, it forgets what it learned in recovery, so it exchanges
+        # versions with every peer, announcing the node ID of the worker. Its
+        # version differs from the stale one, so the coordinator looks up the
+        # version at the endpoint of the worker again.
+        standby.sql("SELECT pg_promote()")
+        wait_until(coord, VERSION_QUERY, local_version)
+
+        # a node that restarts starts with an empty map, so it announces itself
+        # to every peer too
+        standby.stop()
+        plant_version(coord, worker, STALE_VERSION)
+        worker.start()
+        worker_stopped = False
+        wait_until(coord, VERSION_QUERY, local_version)
+    finally:
+        standby.cleanup()
+        if worker_stopped:
+            worker.start()
+
+
+def test_promoted_clone_versions(cluster_factory, tmp_path):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    active_primaries_query = (
+        "SELECT count(*) FROM pg_dist_node WHERE isactive AND noderole = 'primary'"
+    )
+
+    # as the comment of citus_promote_clone_and_rebalance() recommends, keep the
+    # maintenance daemon of the clone from acting as the worker meanwhile
+    clone = create_standby(
+        worker,
+        tmp_path / "clone",
+        settings=[
+            "citus.recover_2pc_interval = -1",
+            "citus.defer_shard_delete_interval = -1",
+            "citus.background_task_queue_interval = -1",
+        ],
+    )
+    clone_registered = False
+    clone_promoted = False
+    try:
+        wait_until(coord, VERSION_QUERY, local_version)
+
+        # a registered clone is not an active primary, so it does not take part
+        # in the minimum
+        clone_node_id = coord.sql_value(
+            "SELECT citus_add_clone_node(%s, %s, %s, %s)",
+            (clone.host, clone.port, worker.host, worker.port),
+        )
+        clone_registered = True
+        assert coord.sql_value(VERSION_QUERY) == local_version
+
+        # Until the promotion gives the clone an identity of its own, the clone
+        # announces the node ID of the worker. The other nodes do not record
+        # announced versions, so they cannot take the version of the clone for
+        # the one of the worker, and once the clone is an active primary, they
+        # look its version up at its own endpoint.
+        coord.sql("SELECT citus_promote_clone_and_rebalance(%s)", (clone_node_id,))
+        clone_promoted = True
+        for node in (coord, worker, clone):
+            wait_until(node, active_primaries_query, 3)
+            wait_until(node, VERSION_QUERY, local_version)
+    finally:
+        if clone_promoted:
+            coord.sql("SELECT citus_remove_node(%s, %s)", (clone.host, clone.port))
+        elif clone_registered:
+            coord.sql(
+                "SELECT citus_remove_clone_node(%s, %s)", (clone.host, clone.port)
+            )
+        clone.cleanup()
+
+
+def test_tracking_can_be_turned_off(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    map_entries_query = """
+        SELECT count(*) FROM node_version_map()
+        WHERE database_oid = (SELECT oid FROM pg_database
+                              WHERE datname = current_database())
+    """
+    daemon_query = """
+        SELECT count(*) FROM pg_stat_activity
+        WHERE application_name = 'Citus Maintenance Daemon'
+          AND datname = current_database()
+    """
+
+    wait_until(coord, VERSION_QUERY, local_version)
+    create_version_map_function(coord)
+
+    # nothing keeps the versions learned before current while tracking is off,
+    # so they are not used
+    coord.configure("citus.enable_cluster_version_tracking = off")
+    coord.reload()
+    wait_until(coord, "SHOW citus.enable_cluster_version_tracking", "off")
+    assert coord.sql_value(VERSION_QUERY) is None
+
+    # the maintenance daemon does not call other nodes either, so after a
+    # restart, which empties the version map, it learns nothing
+    coord.restart()
+    wait_until(coord, daemon_query, 1)
+    time.sleep(3)  # longer than an iteration of the maintenance daemon
+    assert coord.sql_value(map_entries_query) == 0
+
+    # once tracking is back on, the daemon looks the versions up again
+    coord.sql("ALTER SYSTEM RESET citus.enable_cluster_version_tracking")
+    coord.reload()
+    wait_until(coord, VERSION_QUERY, local_version)
+
+
+def test_zero_recheck_interval_disables_rechecks(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+
+    # Wait until the worker knows the version of the coordinator too, so that
+    # it does not call the coordinator anymore. The coordinator would then
+    # look up the version of the worker again, which corrects the stale
+    # version below.
+    wait_until(coord, VERSION_QUERY, local_version)
+    wait_until(worker, VERSION_QUERY, local_version)
+    create_planting_function(coord)
+
+    # like for the other intervals of the maintenance daemon, 0 turns the
+    # rechecks off, instead of rechecking the peers on every iteration
+    set_recheck_interval(coord, "0")
+    plant_version(coord, worker, STALE_VERSION)
+    time.sleep(3)  # longer than an iteration of the maintenance daemon
+    assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT

@@ -54,6 +54,9 @@ The purpose of this document is to provide comprehensive technical documentation
 - [Logical decoding / CDC](#logical-decoding--cdc)
   - [CDC ordering](#cdc-ordering)
 - [Global PID](#global-pid)
+- [Cluster version tracking](#cluster-version-tracking)
+  - [Why announced versions are not recorded](#why-announced-versions-are-not-recorded)
+  - [Why connections that use secondary nodes get NULL](#why-connections-that-use-secondary-nodes-get-null)
 - [Function call delegation](#function-call-delegation)
 - [Query from any node](#query-from-any-node)
   - [Why didn’t we have dedicated Query Nodes and Data Nodes?](#why-didnt-we-have-dedicated-query-nodes-and-data-nodes)
@@ -2754,6 +2757,49 @@ SELECT * FROM citus_locks;
 The gpid is passed over internal connections via the application_name setting. This is one of the few settings that pgbouncer automatically propagates when reusing a server connection for a different client connection. Hence, gpids are robust to having pgbouncers in between nodes, but it means that internal sessions might switch between gpids.
 
 Additional details: Monitor distributed Postgres activity with citus_stat_activity & citus_lock_waits (citusdata.com)
+
+# Cluster version tracking
+
+`citus_minimum_cluster_version()` returns the lowest Citus version that the active primary nodes have loaded, so that code can check whether every node supports a feature before using it. It is answered from a map in the shared memory of each node, without contacting other nodes, and it returns NULL while the version of any active primary is not known. A non-NULL result therefore covers the whole cluster. Connections whose queries go to secondary nodes get NULL as well, as explained below. `citus_version_num()` returns the version of the local node as a number (major * 10000 + minor * 100 + patch).
+
+The map is keyed by the hostname and port under which `pg_dist_node` lists a node, and by the database, since each database has its own `pg_dist_node`. Keying by endpoint means that when `citus_update_node()` points a node ID at another server, the version of that server is unknown until it is looked up, rather than taken over from the old server.
+
+The maintenance daemon of each database fills the map (see `AnnounceLocalCitusVersion()` in `operations/cluster_version.c`). On every iteration, it compares the map with the active primaries in `pg_dist_node`, and calls `citus_internal.exchange_node_version(node_id, version)` on every peer that has no version in the map. The call announces the node ID and version of the caller, and returns the version of the peer, which the caller records. A peer has no version in the map after it is added, after its endpoint changes, after the caller restarts, after the peer announced another version, or after an earlier call to it failed; failed calls are retried with a backoff from 5 seconds up to a minute. Since this compares state, the daemon does not depend on invalidation messages, which it would miss.
+
+A node only learns about peers that its own `pg_dist_node` lists, and a different server can start answering at an endpoint without restarting. Therefore, the daemon also rechecks the version of every peer once it is older than `citus.cluster_version_recheck_interval` (10 minutes by default), plus a random delay of up to a quarter of it. These calls borrow an idle connection that the daemon already has to the peer, such as the one of distributed deadlock detection, and otherwise open a connection that is closed right after the call.
+
+Setting `citus.cluster_version_recheck_interval` to 0 or -1 turns the rechecks off (see `RechecksEnabled()`). 0 could instead have meant rechecking on every iteration of the daemon, but for the other intervals of the maintenance daemon, such as `citus.recover_2pc_interval` and `citus.defer_shard_delete_interval`, 0 means off as well, so that is what someone who sets 0 expects. Rechecking on every iteration would also call up to 16 peers every few seconds in each database.
+
+Hot standbys learn the versions of the primaries while rechecks are enabled, and announce node ID 0, which peers ignore. A standby that gets promoted forgets what it learned, so that it calls every peer again.
+
+`citus.enable_cluster_version_tracking` (on by default) turns the tracking off. The maintenance daemon then does not call other nodes for it, and since nothing keeps the versions that it learned before current, `citus_minimum_cluster_version()` returns NULL while there are other primaries. The node still answers the calls of other nodes, so that their tracking keeps working. Turning the rechecks off is not the same: the daemon then still calls the peers whose version it does not know, for example after a node is added.
+
+The test harness turns the tracking off for isolation tests (in `pg_regress_multi.pl`) and failure tests (in `failure_test_helpers.sql`), like the other maintenance daemon tasks that connect to other nodes. These tests check exactly what their own sessions see or do, so a call that the daemon happens to make at the same time could make them fail at random: it could show up in the list of running queries that an isolation test prints, or the proxy of a failure test could break the call of the daemon instead of the connection of the test. The tracking does not need to be turned off on a clone before `citus_promote_clone_and_rebalance()`, unlike some other daemon tasks, since peers do not record the versions that nodes announce, as described next.
+
+## Why announced versions are not recorded
+
+A node does not record the version that a peer announces, but only the versions that it gets back from the peers it calls. The announced version is only compared with the version that the node has for the endpoint that its `pg_dist_node` lists for the announced node ID (see `CheckAnnouncedNodeCitusVersion()`):
+
+* If the versions are equal, the node notes that its version is still current, so that it does not recheck a peer that just checked it.
+* If they differ, the node forgets its version, and its maintenance daemon calls the endpoint in the next iteration to look the version up.
+* If the node has no version for the endpoint, it does nothing, since its daemon calls the endpoint anyway.
+
+The reason is that a caller cannot prove which server it is: it announces the node ID that its own metadata gives it, and this can be the node ID of another server. `citus_promote_clone_and_rebalance()` promotes a clone, a physical copy of a worker, to become an additional primary. Right after `pg_promote()`, and until the promotion assigns the clone its own group ID, the clone still has the group ID, and thus the node ID, of the worker. If its maintenance daemon calls its peers in that time, it announces the node ID of the worker together with its own version. The clone can run another Citus version than the worker: the maintenance daemon runs as long as the loaded library has the major version of the installed extension and a minor version within one of it. If the peers recorded the announced version, they would report the version of the clone for the worker until their next recheck of the worker, which could make `citus_minimum_cluster_version()` return a version that the worker does not have.
+
+A version that a node looks up itself cannot be attributed to the wrong server, since whichever server answers at an endpoint is the one that the endpoint refers to. Not recording announced versions costs an extra call when a peer announces a new version, for example after it restarted with another version, and a short time in which the peers return NULL. When nodes start, each node of a pair calls the other, instead of one call informing both, which for a cluster of 32 nodes means 992 calls instead of 496.
+
+## Why connections that use secondary nodes get NULL
+
+The nodes that the distributed queries of a connection go to depend on `citus.use_secondary_nodes` (see `NodeIsReadable()`). With `never`, the default, they go to the primaries. With `always`, they only go to secondary nodes, which are read-only copies (hot standbys) of the primaries, and writes to the workers are not allowed. A follower cluster is a complete set of such copies for read-only queries. Its nodes set `citus.use_secondary_nodes` to `always`, and `citus.cluster_name` to the name of the follower cluster. `citus.cluster_name` hides the nodes of all other clusters, and primaries are always in the `default` cluster, so a node of a follower cluster does not see any primary.
+
+Only the versions of the primaries are tracked. For a connection whose queries go to secondaries, the minimum of the primaries does not cover the nodes that its queries reach, and a connection of another cluster would compute the minimum over no nodes at all, that is, report its own version for the whole cluster. Either answer can be higher than the version of a node that runs its queries. Therefore, `citus_minimum_cluster_version()` returns NULL when `citus.use_secondary_nodes` is not `never`, or `citus.cluster_name` is not `default` (see `CitusMinimumClusterVersionNum()`). NULL makes code that checks for a feature use the code path that every version supports, which it keeps anyway for clusters that are being upgraded.
+
+The alternatives were:
+
+* Returning the minimum of the primaries. These are not the nodes that the queries of such a connection reach: if the primaries are upgraded before the secondaries, it reports a version that the secondaries do not have.
+* Tracking the versions of the secondaries too. The maintenance daemon could look them up like the ones of the primaries, since `citus_internal.exchange_node_version()` only reads, and thus also works on hot standbys. This is not done, since no feature needs to be used on secondaries so far. It can be added later without changing the exchange or the callers, which handle NULL already.
+
+Connections with the default settings still get the minimum of the primaries, including connections to a hot standby of the coordinator, whose queries go to the primaries too.
 
 # Function call delegation
 
