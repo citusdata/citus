@@ -16,9 +16,9 @@
  * citus_internal.exchange_node_version() on every peer that has no entry. The
  * call announces our version, and returns the peer's version, which we record.
  * A peer has no entry after it is added, after its endpoint changes, after
- * this node restarts (the map starts empty), after it announced a version that
- * differs from its entry, or after an earlier exchange with it failed; failed
- * exchanges are retried with a backoff. Since this compares state instead of
+ * this node restarts (the map starts empty), or after it announced a version
+ * that differs from its entry. A failed exchange changes nothing in the map,
+ * and is retried with a backoff. Since this compares state instead of
  * reacting to invalidation events, no change can be missed. A node's loaded
  * version only changes when it restarts, after which its empty map makes it
  * announce its new version to every peer in its pg_dist_node right away.
@@ -323,7 +323,9 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
  *   of a node that restarted with another version, or of a standby that took
  *   over the endpoint of its primary.
  * - If there is no entry, nothing changes, since the daemon looks the version
- *   up anyway.
+ *   up anyway. If earlier exchanges with the endpoint failed, e.g. while the
+ *   peer did not have citus_internal.exchange_node_version() yet, it only
+ *   does so after their retry delay of up to a minute.
  *
  * Refreshing an entry on an equal version cannot make it wrong even if the
  * sender is not the server at the endpoint: the entry already has that version.
