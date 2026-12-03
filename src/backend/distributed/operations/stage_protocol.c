@@ -57,7 +57,10 @@
 #include "distributed/reference_table_utils.h"
 #include "distributed/relation_access_tracking.h"
 #include "distributed/remote_commands.h"
+#include "distributed/remote_transaction.h"
 #include "distributed/resource_lock.h"
+#include "distributed/shard_cleaner.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/transaction_management.h"
 #include "distributed/version_compat.h"
 #include "distributed/worker_manager.h"
@@ -66,6 +69,8 @@
 
 /* Local functions forward declarations */
 static List * RelationShardListForShardCreate(ShardInterval *shardInterval);
+static List * WorkerCreateShardDDLCommands(Oid relationId, uint64 shardId,
+										   List *ddlCommandList);
 static bool WorkerShardStats(ShardPlacement *placement, Oid relationId,
 							 const char *shardName, uint64 *shardSize);
 static void UpdateTableStatistics(Oid relationId);
@@ -322,8 +327,20 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 														includeSequenceDefaults,
 														includeIdentityDefaults,
 														creatingShellTableOnRemoteNode);
-	uint32 connectionFlag = FOR_DDL;
+	uint32 connectionFlag = FOR_DDL | OUTSIDE_TRANSACTION;
 	char *relationOwner = TableOwner(relationId);
+	char *shardName = ConstructQualifiedShardName(LoadShardInterval(shardId));
+
+	if (CleanupRecordForShardExists(shardName))
+	{
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE),
+						errmsg("cannot create shard %s while cleanup is pending",
+							   shardName),
+						errhint("Run CALL citus_cleanup_orphaned_resources() "
+								"before retrying.")));
+	}
+
+	RegisterOperationNeedingCleanup();
 
 	/* if we have enough nodes, add an extra placement attempt for backup */
 	if (workerNodeCount > replicationFactor)
@@ -359,13 +376,35 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 			continue;
 		}
 
-		List *commandList = WorkerCreateShardCommandList(relationId, shardId,
+		List *commandList = WorkerCreateShardDDLCommands(relationId, shardId,
 														 ddlCommandList);
 
-		ExecuteCriticalRemoteCommandList(connection, commandList);
+		MarkRemoteTransactionCritical(connection);
+		PG_TRY();
+		{
+			RemoteTransactionBegin(connection);
+			ExecuteTableDDLCommands(connection, commandList);
 
-		InsertShardPlacementRow(shardId, INVALID_PLACEMENT_ID, shardSize,
-								nodeGroupId);
+			/* Only claim cleanup for our own table, before it can commit. */
+			InsertCleanupRecordOutsideTransaction(CLEANUP_OBJECT_SHARD_PLACEMENT,
+												  shardName, nodeGroupId,
+												  CLEANUP_ON_FAILURE);
+			RemoteTransactionCommit(connection);
+			if (connection->remoteTransaction.transactionState != REMOTE_TRANS_COMMITTED)
+			{
+				MarkRemoteTransactionFailed(connection, true);
+			}
+		}
+		PG_CATCH();
+		{
+			/* Also roll back when the caller catches the error in a savepoint. */
+			CloseConnection(connection);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		ResetRemoteTransaction(connection);
+
+		InsertShardPlacementRow(shardId, INVALID_PLACEMENT_ID, shardSize, nodeGroupId);
 		placementsCreated++;
 
 		if (placementsCreated >= replicationFactor)
@@ -380,6 +419,8 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 		ereport(ERROR, (errmsg("could only create %u of %u of required shard replicas",
 							   placementsCreated, replicationFactor)));
 	}
+
+	FinalizeOperationNeedingCleanupOnSuccess("append shard creation");
 }
 
 
@@ -437,14 +478,14 @@ CreateShardsOnWorkers(Oid distributedRelationId, List *shardPlacements,
 		ShardInterval *shardInterval = LoadShardInterval(shardId);
 		List *relationShardList = RelationShardListForShardCreate(shardInterval);
 
-		List *commandList = WorkerCreateShardCommandList(distributedRelationId,
+		List *commandList = WorkerCreateShardDDLCommands(distributedRelationId,
 														 shardId, ddlCommandList);
 
 		Task *task = CitusMakeNode(Task);
 		task->jobId = INVALID_JOB_ID;
 		task->taskId = taskId++;
 		task->taskType = DDL_TASK;
-		SetTaskQueryStringList(task, commandList);
+		SetTaskTableDDLCommands(task, commandList);
 
 		task->replicationModel = REPLICATION_MODEL_INVALID;
 		task->dependentTaskList = NIL;
@@ -585,6 +626,17 @@ List *
 WorkerCreateShardCommandList(Oid relationId, uint64 shardId,
 							 List *ddlCommandList)
 {
+	return GetTableDDLCommandList(WorkerCreateShardDDLCommands(relationId, shardId,
+															   ddlCommandList));
+}
+
+
+/*
+ * WorkerCreateShardDDLCommands retains ACL actions for the executor.
+ */
+static List *
+WorkerCreateShardDDLCommands(Oid relationId, uint64 shardId, List *ddlCommandList)
+{
 	List *commandList = NIL;
 	Oid schemaId = get_rel_namespace(relationId);
 	char *schemaName = get_namespace_name(schemaId);
@@ -593,17 +645,19 @@ WorkerCreateShardCommandList(Oid relationId, uint64 shardId,
 	foreach_declared_ptr(ddlCommand, ddlCommandList)
 	{
 		Assert(CitusIsA(ddlCommand, TableDDLCommand));
-		char *applyDDLCommand = GetShardedTableDDLCommand(ddlCommand, shardId,
-														  schemaName);
+		TableDDLCommand *applyDDLCommand = ShardTableDDLCommand(ddlCommand, shardId,
+																schemaName);
 		commandList = lappend(commandList, applyDDLCommand);
 	}
 
 	ShardInterval *shardInterval = LoadShardInterval(shardId);
 
-	commandList = list_concat(
-		commandList,
-		CopyShardForeignConstraintCommandList(shardInterval)
-		);
+	List *foreignKeys = CopyShardForeignConstraintCommandList(shardInterval);
+	char *foreignKey = NULL;
+	foreach_declared_ptr(foreignKey, foreignKeys)
+	{
+		commandList = lappend(commandList, makeTableDDLCommandString(foreignKey));
+	}
 
 	/*
 	 * If the shard is created for a partition, send the command to create the
@@ -613,7 +667,8 @@ WorkerCreateShardCommandList(Oid relationId, uint64 shardId,
 	{
 		char *attachPartitionCommand = GenerateAttachShardPartitionCommand(shardInterval);
 
-		commandList = lappend(commandList, attachPartitionCommand);
+		commandList = lappend(commandList, makeTableDDLCommandString(
+								  attachPartitionCommand));
 	}
 
 	return commandList;

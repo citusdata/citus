@@ -66,6 +66,7 @@
 #include "distributed/replication_origin_session_utils.h"
 #include "distributed/shard_utils.h"
 #include "distributed/shared_library_init.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/tenant_schema_metadata.h"
 #include "distributed/worker_protocol.h"
 #include "distributed/worker_transaction.h"
@@ -878,12 +879,9 @@ ConvertTableInternal(TableConversionState *con)
 	{
 		Assert(CitusIsA(tableCreationCommand, TableDDLCommand));
 
-		char *tableCreationSql = GetTableDDLCommand(tableCreationCommand);
-		Node *parseTree = ParseTreeNode(tableCreationSql);
-
-		RelayEventExtendNames(parseTree, con->schemaName, con->hashOfName);
-		ProcessUtilityParseTree(parseTree, tableCreationSql, PROCESS_UTILITY_QUERY,
-								NULL, None_Receiver, NULL);
+		TableDDLCommand *command = ShardTableDDLCommand(
+			tableCreationCommand, con->hashOfName, con->schemaName);
+		ExecuteTableDDLCommandLocally(command);
 	}
 
 	/* set columnar options */

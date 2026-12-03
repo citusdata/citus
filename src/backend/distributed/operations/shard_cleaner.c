@@ -1238,20 +1238,29 @@ TryDropIndexOutsideTransaction(char *qualifiedIndexName, char *nodeName, int nod
 }
 
 
+/*
+ * CleanupRecordForShardExists checks all operations and placements, including
+ * records whose physical shard is already absent.
+ */
+bool
+CleanupRecordForShardExists(char *shardName)
+{
+	return GetCleanupRecordByNameAndType(shardName, CLEANUP_OBJECT_SHARD_PLACEMENT) !=
+		   NULL;
+}
+
+
 void
 ErrorIfCleanupRecordForShardExists(char *shardName)
 {
-	CleanupRecord *record =
-		GetCleanupRecordByNameAndType(shardName, CLEANUP_OBJECT_SHARD_PLACEMENT);
-
-	if (record == NULL)
+	if (!CleanupRecordForShardExists(shardName))
 	{
 		return;
 	}
 
 	ereport(ERROR, (errmsg("shard move failed as the orphaned shard %s leftover "
 						   "from the previous move could not be cleaned up",
-						   record->objectName)));
+						   shardName)));
 }
 
 

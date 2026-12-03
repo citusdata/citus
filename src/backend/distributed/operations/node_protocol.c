@@ -165,6 +165,23 @@ master_get_table_ddl_events(PG_FUNCTION_ARGS)
 															   includeSequenceDefaults,
 															   includeIdentityDefaults,
 															   creatingShellTableOnRemoteNode);
+		List *exportCommands = NIL;
+		TableDDLCommand *command = NULL;
+		foreach_declared_ptr(command, tableDDLEventList)
+		{
+			if (command->type == TABLE_DDL_COMMAND_ACL)
+			{
+				exportCommands = list_concat(exportCommands,
+											 GetTableAclCommandsForExport(
+												 command->acl, TableOwnerOid(relationId)))
+				;
+			}
+			else
+			{
+				exportCommands = lappend(exportCommands, command);
+			}
+		}
+		tableDDLEventList = exportCommands;
 		tableDDLEventCell = list_head(tableDDLEventList);
 		ListCellAndListWrapper *wrapper = palloc0(sizeof(ListCellAndListWrapper));
 		wrapper->list = tableDDLEventList;
@@ -812,23 +829,15 @@ GetPreLoadTableCreationCommands(Oid relationId,
 		}
 	}
 
-	List *tableACLList = pg_get_table_grants(relationId);
-	if (tableACLList != NIL)
-	{
-		char *tableACLCommand = NULL;
-		foreach_declared_ptr(tableACLCommand, tableACLList)
-		{
-			tableDDLEventList = lappend(tableDDLEventList,
-										makeTableDDLCommandString(tableACLCommand));
-		}
-	}
-
+	/* ALTER OWNER rewrites ACL grantors; restore ACLs only after setting the owner. */
 	char *tableOwnerDef = TableOwnerResetCommand(relationId);
 	if (tableOwnerDef != NULL)
 	{
 		tableDDLEventList = lappend(tableDDLEventList, makeTableDDLCommandString(
 										tableOwnerDef));
 	}
+
+	tableDDLEventList = list_concat(tableDDLEventList, pg_get_table_grants(relationId));
 
 	List *tableRowLevelSecurityCommands = GetTableRowLevelSecurityCommands(relationId);
 	tableDDLEventList = list_concat(tableDDLEventList, tableRowLevelSecurityCommands);
@@ -1449,6 +1458,100 @@ makeTableDDLCommandString(char *commandStr)
 
 
 /*
+ * makeTableDDLCommandAcl retains an ACL action until its execution context is known.
+ */
+TableDDLCommand *
+makeTableDDLCommandAcl(TableAclCommand *acl)
+{
+	TableDDLCommand *command = CitusMakeNode(TableDDLCommand);
+	command->type = TABLE_DDL_COMMAND_ACL;
+	command->acl = acl;
+	return command;
+}
+
+
+/*
+ * ShardTableDDLCommand resolves a reconstruction command without erasing ACL actions.
+ */
+TableDDLCommand *
+ShardTableDDLCommand(TableDDLCommand *command, uint64 shardId, char *schemaName)
+{
+	if (command->type == TABLE_DDL_COMMAND_ACL)
+	{
+		TableAclCommand *acl = palloc(sizeof(TableAclCommand));
+		*acl = *command->acl;
+		acl->shardId = shardId;
+		return makeTableDDLCommandAcl(acl);
+	}
+
+	return makeTableDDLCommandString(GetShardedTableDDLCommand(command, shardId,
+															   schemaName));
+}
+
+
+/*
+ * ShardTableDDLCommandList resolves commands while retaining typed ACL actions.
+ */
+List *
+ShardTableDDLCommandList(List *commands, uint64 shardId)
+{
+	List *result = NIL;
+	TableDDLCommand *command = NULL;
+	foreach_declared_ptr(command, commands)
+	{
+		result = lappend(result, ShardTableDDLCommand(command, shardId, NULL));
+	}
+	return result;
+}
+
+
+/*
+ * GetTableDDLCommandList renders reconstruction actions for SQL-only callers.
+ */
+List *
+GetTableDDLCommandList(List *commands)
+{
+	List *strings = NIL;
+	TableDDLCommand *command = NULL;
+	foreach_declared_ptr(command, commands)
+	{
+		strings = lappend(strings, GetTableDDLCommand(command));
+	}
+	return strings;
+}
+
+
+/*
+ * CopyTableDDLCommandList copies reconstruction actions used by executor tasks.
+ */
+List *
+CopyTableDDLCommandList(List *commands)
+{
+	List *result = NIL;
+	TableDDLCommand *command = NULL;
+	foreach_declared_ptr(command, commands)
+	{
+		if (command->type == TABLE_DDL_COMMAND_ACL)
+		{
+			TableAclCommand *acl = palloc(sizeof(TableAclCommand));
+			*acl = *command->acl;
+			acl->relationName = pstrdup(acl->relationName);
+			acl->attributeName = acl->attributeName == NULL ? NULL :
+								 pstrdup(acl->attributeName);
+			acl->acl = pstrdup(acl->acl);
+			result = lappend(result, makeTableDDLCommandAcl(acl));
+		}
+		else
+		{
+			result = lappend(result, makeTableDDLCommandString(
+								 pstrdup(GetTableDDLCommand(command))));
+		}
+	}
+	return result;
+}
+
+
+/*
  * makeTableDDLCommandString creates an implementation of TableDDLCommand that creates the
  * final sql command based on function pointers being passed.
  */
@@ -1531,6 +1634,11 @@ GetShardedTableDDLCommand(TableDDLCommand *command, uint64 shardId, char *schema
 {
 	switch (command->type)
 	{
+		case TABLE_DDL_COMMAND_ACL:
+		{
+			return GetTableAclCommandSQL(command->acl, shardId);
+		}
+
 		case TABLE_DDL_COMMAND_STRING:
 		{
 			return GetShardedTableDDLCommandString(command, shardId, schemaName);
@@ -1556,6 +1664,11 @@ GetTableDDLCommand(TableDDLCommand *command)
 {
 	switch (command->type)
 	{
+		case TABLE_DDL_COMMAND_ACL:
+		{
+			return GetTableAclCommandSQL(command->acl, command->acl->shardId);
+		}
+
 		case TABLE_DDL_COMMAND_STRING:
 		{
 			return GetTableDDLCommandString(command);

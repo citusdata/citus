@@ -34,6 +34,7 @@
 #include "distributed/pg_dist_transaction.h"
 #include "distributed/remote_commands.h"
 #include "distributed/resource_lock.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/transaction_recovery.h"
 #include "distributed/worker_manager.h"
 #include "distributed/worker_transaction.h"
@@ -52,7 +53,8 @@ static void SendCommandToWorkersParamsInternal(TargetWorkerSet targetWorkerSet,
 											   const char *command, const char *user,
 											   int parameterCount,
 											   const Oid *parameterTypes,
-											   const char *const *parameterValues);
+											   const char *const *parameterValues,
+											   TableAclCommand *aclCommand);
 static void ErrorIfAnyMetadataNodeOutOfSync(List *metadataNodeList);
 
 
@@ -266,7 +268,8 @@ SendCommandToRemoteMetadataNodesParams(const char *command,
 	ErrorIfAnyMetadataNodeOutOfSync(workerNodeList);
 
 	SendCommandToWorkersParamsInternal(REMOTE_METADATA_NODES, command, user,
-									   parameterCount, parameterTypes, parameterValues);
+									   parameterCount, parameterTypes, parameterValues,
+									   NULL);
 }
 
 
@@ -289,7 +292,8 @@ SendCommandToRemoteWorkersWithMetadataParams(const char *command,
 
 	SendCommandToWorkersParamsInternal(REMOTE_NON_COORDINATOR_METADATA_NODES, command,
 									   user,
-									   parameterCount, parameterTypes, parameterValues);
+									   parameterCount, parameterTypes, parameterValues,
+									   NULL);
 }
 
 
@@ -310,7 +314,30 @@ SendCommandToCoordinatorParams(const char *command,
 	ErrorIfAnyMetadataNodeOutOfSync(workerNodeList);
 
 	SendCommandToWorkersParamsInternal(ONLY_COORDINATOR_NODE, command, user,
-									   parameterCount, parameterTypes, parameterValues);
+									   parameterCount, parameterTypes, parameterValues,
+									   NULL);
+}
+
+
+/*
+ * SendTableDDLCommandToMetadataNodes preserves ACL actions until the receiving
+ * metadata connections have been selected.
+ */
+void
+SendTableDDLCommandToMetadataNodes(TargetWorkerSet targetWorkerSet,
+								   TableDDLCommand *command)
+{
+	Assert(targetWorkerSet == REMOTE_NON_COORDINATOR_METADATA_NODES ||
+		   targetWorkerSet == REMOTE_METADATA_NODES ||
+		   targetWorkerSet == ONLY_COORDINATOR_NODE);
+	List *workerNodeList = TargetWorkerSetNodeList(METADATA_NODES, RowShareLock);
+	ErrorIfAnyMetadataNodeOutOfSync(workerNodeList);
+
+	TableAclCommand *aclCommand = command->type == TABLE_DDL_COMMAND_ACL ?
+								  command->acl : NULL;
+	const char *sql = aclCommand == NULL ? GetTableDDLCommand(command) : NULL;
+	SendCommandToWorkersParamsInternal(targetWorkerSet, sql, CurrentUserName(),
+									   0, NULL, NULL, aclCommand);
 }
 
 
@@ -457,7 +484,7 @@ SendCommandToMetadataWorkersParams(const char *command,
 
 	SendCommandToWorkersParamsInternal(NON_COORDINATOR_METADATA_NODES, command, user,
 									   parameterCount, parameterTypes,
-									   parameterValues);
+									   parameterValues, NULL);
 }
 
 
@@ -473,7 +500,8 @@ static void
 SendCommandToWorkersParamsInternal(TargetWorkerSet targetWorkerSet, const char *command,
 								   const char *user, int parameterCount,
 								   const Oid *parameterTypes,
-								   const char *const *parameterValues)
+								   const char *const *parameterValues,
+								   TableAclCommand *aclCommand)
 {
 	List *connectionList = NIL;
 	List *workerNodeList = TargetWorkerSetNodeList(targetWorkerSet, RowShareLock);
@@ -513,7 +541,9 @@ SendCommandToWorkersParamsInternal(TargetWorkerSet targetWorkerSet, const char *
 	MultiConnection *connection = NULL;
 	foreach_declared_ptr(connection, connectionList)
 	{
-		int querySent = SendRemoteCommandParams(connection, command, parameterCount,
+		const char *query = aclCommand == NULL ? command :
+							PrepareRemoteTableAcl(connection, aclCommand);
+		int querySent = SendRemoteCommandParams(connection, query, parameterCount,
 												parameterTypes, parameterValues, false);
 		if (querySent == 0)
 		{
@@ -576,6 +606,25 @@ SendCommandListToWorkerOutsideTransaction(const char *nodeName, int32 nodePort,
 
 
 /*
+ * SendTableDDLCommandsToWorkerOutsideTransaction reconstructs a table in one
+ * independently committing transaction, including any ACL handoffs.
+ */
+void
+SendTableDDLCommandsToWorkerOutsideTransaction(const char *nodeName, int32 nodePort,
+											   const char *nodeUser, List *commands)
+{
+	MultiConnection *connection = GetNodeUserDatabaseConnection(
+		FORCE_NEW_CONNECTION, nodeName, nodePort, nodeUser, NULL);
+	MarkRemoteTransactionCritical(connection);
+	RemoteTransactionBegin(connection);
+	ExecuteTableDDLCommands(connection, commands);
+	RemoteTransactionCommit(connection);
+	ResetRemoteTransaction(connection);
+	CloseConnection(connection);
+}
+
+
+/*
  * SendCommandListToWorkerOutsideTransactionWithConnection sends the command list
  * over the specified connection. This opens a new transaction on the
  * connection, thus it's important that no transaction is currently open.
@@ -599,6 +648,10 @@ SendCommandListToWorkerOutsideTransactionWithConnection(MultiConnection *workerC
 	}
 
 	RemoteTransactionCommit(workerConnection);
+	if (workerConnection->remoteTransaction.transactionState != REMOTE_TRANS_COMMITTED)
+	{
+		MarkRemoteTransactionFailed(workerConnection, true);
+	}
 	ResetRemoteTransaction(workerConnection);
 }
 

@@ -33,6 +33,7 @@
 #include "distributed/citus_nodefuncs.h"
 #include "distributed/citus_ruleutils.h"
 #include "distributed/combine_query_planner.h"
+#include "distributed/coordinator_protocol.h"
 #include "distributed/deparse_shard_query.h"
 #include "distributed/insert_select_planner.h"
 #include "distributed/listutils.h"
@@ -703,6 +704,19 @@ SetTaskQueryStringList(Task *task, List *queryStringList)
 }
 
 
+/*
+ * SetTaskTableDDLCommands preserves ACL actions until a worker connection is selected.
+ */
+void
+SetTaskTableDDLCommands(Task *task, List *commands)
+{
+	Assert(commands != NIL);
+	task->taskQuery.queryType = TASK_QUERY_TABLE_DDL;
+	task->taskQuery.data.tableDDLCommands = commands;
+	task->queryCount = list_length(commands);
+}
+
+
 void
 SetTaskQueryPlan(Task *task, Query *query, PlannedStmt *localPlan)
 {
@@ -773,6 +787,11 @@ TaskQueryStringAtIndex(Task *task, int index)
 	Assert(index < task->queryCount);
 
 	int taskQueryType = GetTaskQueryType(task);
+	if (taskQueryType == TASK_QUERY_TABLE_DDL)
+	{
+		return GetTableDDLCommand(list_nth(task->taskQuery.data.tableDDLCommands, index));
+	}
+
 	if (taskQueryType == TASK_QUERY_TEXT_LIST)
 	{
 		return list_nth(task->taskQuery.data.queryStringList, index);
@@ -820,7 +839,12 @@ char *
 TaskQueryString(Task *task)
 {
 	int taskQueryType = GetTaskQueryType(task);
-	if (taskQueryType == TASK_QUERY_NULL)
+	if (taskQueryType == TASK_QUERY_TABLE_DDL)
+	{
+		return StringJoin(GetTableDDLCommandList(task->taskQuery.data.tableDDLCommands),
+						  ';');
+	}
+	else if (taskQueryType == TASK_QUERY_NULL)
 	{
 		if (task->jobQueryForPrepare != NULL)
 		{

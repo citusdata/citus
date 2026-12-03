@@ -15,6 +15,7 @@
 #include "storage/lockdefs.h"
 
 #include "distributed/connection_management.h"
+#include "distributed/coordinator_protocol.h"
 #include "distributed/worker_manager.h"
 
 
@@ -118,6 +119,8 @@ extern void SendCommandToRemoteNodesWithMetadata(const char *command);
 extern void SendCommandToRemoteWorkersWithMetadata(const char *command);
 extern void SendCommandToCoordinatorViaSuperUser(const char *command);
 extern void SendCommandToCoordinator(const char *command);
+extern void SendTableDDLCommandToMetadataNodes(TargetWorkerSet targetWorkerSet,
+											   TableDDLCommand *command);
 extern void SendCommandToRemoteNodesWithMetadataViaSuperUser(const char *command);
 extern void SendCommandListToRemoteNodesWithMetadata(List *commands);
 extern void SendBareCommandListToRemoteMetadataNodes(List *commandList);
@@ -127,6 +130,10 @@ extern void SendCommandListToWorkerOutsideTransaction(const char *nodeName,
 													  int32 nodePort,
 													  const char *nodeUser,
 													  List *commandList);
+extern void SendTableDDLCommandsToWorkerOutsideTransaction(const char *nodeName,
+														   int32 nodePort,
+														   const char *nodeUser,
+														   List *commands);
 extern void SendCommandListToWorkerOutsideTransactionWithConnection(MultiConnection *
 																	workerConnection,
 																	List *commandList);

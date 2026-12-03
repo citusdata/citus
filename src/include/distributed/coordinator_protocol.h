@@ -82,7 +82,16 @@ typedef enum TableDDLCommandType
 {
 	TABLE_DDL_COMMAND_STRING,
 	TABLE_DDL_COMMAND_FUNCTION,
+	TABLE_DDL_COMMAND_ACL,
 } TableDDLCommandType;
+
+typedef struct TableAclCommand
+{
+	char *relationName;
+	char *attributeName;
+	char *acl;
+	uint64 shardId;
+} TableAclCommand;
 
 
 /*
@@ -170,6 +179,7 @@ struct TableDDLCommand
 		 * sql ddl command string representing the ddl command.
 		 */
 		char *commandStr;
+		TableAclCommand *acl;
 
 		/*
 		 * function is used when type is set to TABLE_DDL_COMMAND_FUNCTION. It contains
@@ -199,6 +209,12 @@ typedef struct ColumnarTableDDLContext
 
 /* make functions for TableDDLCommand */
 extern TableDDLCommand * makeTableDDLCommandString(char *commandStr);
+extern TableDDLCommand * makeTableDDLCommandAcl(TableAclCommand *acl);
+extern TableDDLCommand * ShardTableDDLCommand(TableDDLCommand *command, uint64 shardId,
+											  char *schemaName);
+extern List * CopyTableDDLCommandList(List *commands);
+extern List * ShardTableDDLCommandList(List *commands, uint64 shardId);
+extern char * GetTableAclCommandSQL(TableAclCommand *command, uint64 shardId);
 extern TableDDLCommand * makeTableDDLCommandFunction(TableDDLFunction function,
 													 TableDDLShardedFunction
 													 shardedFunction,
@@ -208,6 +224,7 @@ extern char * GetShardedTableDDLCommand(TableDDLCommand *command, uint64 shardId
 										char *schemaName);
 extern char * GetShardedTableDDLCommandColumnar(uint64 shardId, void *context);
 extern char * GetTableDDLCommand(TableDDLCommand *command);
+extern List * GetTableDDLCommandList(List *commands);
 extern TableDDLCommand * ColumnarGetCustomTableOptionsDDL(char *schemaName,
 														  char *relationName,
 														  ColumnarOptions options);

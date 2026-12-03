@@ -43,6 +43,7 @@
 #include "distributed/shardinterval_utils.h"
 #include "distributed/shardsplit_logical_replication.h"
 #include "distributed/shared_library_init.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/utils/array_type.h"
 #include "distributed/utils/distribution_column_map.h"
 #include "distributed/worker_manager.h"
@@ -738,7 +739,7 @@ CreateSplitShardsForShardGroup(List *shardGroupSplitIntervalListList,
 				false, /* includeSequenceDefaults */
 				false, /* includeIdentityDefaults */
 				NULL /* auto add columnar options for cstore tables */);
-			splitShardCreationCommandList = WorkerApplyShardDDLCommandList(
+			splitShardCreationCommandList = ShardTableDDLCommandList(
 				splitShardCreationCommandList,
 				shardInterval->shardId);
 
@@ -1032,8 +1033,11 @@ CreateObjectOnPlacement(List *objectCreationCommandList,
 									  workerPlacementNode->workerName,
 									  workerPlacementNode->workerPort,
 									  NULL, NULL);
-	SendCommandListToWorkerOutsideTransactionWithConnection(connection,
-															objectCreationCommandList);
+	MarkRemoteTransactionCritical(connection);
+	RemoteTransactionBegin(connection);
+	ExecuteTableDDLCommands(connection, objectCreationCommandList);
+	RemoteTransactionCommit(connection);
+	ResetRemoteTransaction(connection);
 }
 
 
@@ -1805,7 +1809,7 @@ CreateDummyShardsForShardGroup(HTAB *mapOfPlacementToDummyShardList,
 				false, /* includeSequenceDefaults */
 				false, /* includeIdentityDefaults */
 				NULL /* auto add columnar options for cstore tables */);
-			splitShardCreationCommandList = WorkerApplyShardDDLCommandList(
+			splitShardCreationCommandList = ShardTableDDLCommandList(
 				splitShardCreationCommandList,
 				shardInterval->shardId);
 
@@ -1868,7 +1872,7 @@ CreateDummyShardsForShardGroup(HTAB *mapOfPlacementToDummyShardList,
 				false, /* includeSequenceDefaults */
 				false, /* includeIdentityDefaults */
 				NULL /* auto add columnar options for cstore tables */);
-			splitShardCreationCommandList = WorkerApplyShardDDLCommandList(
+			splitShardCreationCommandList = ShardTableDDLCommandList(
 				splitShardCreationCommandList,
 				shardInterval->shardId);
 
