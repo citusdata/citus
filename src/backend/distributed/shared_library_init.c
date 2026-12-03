@@ -1209,7 +1209,7 @@ RegisterCitusConfigVariables(void)
 					 "rechecks the version of each known node this often, "
 					 "which bounds how long a version can stay stale. Hot "
 					 "standbys only learn versions while rechecks are enabled. "
-					 "Use -1 to disable."),
+					 "Use 0 or -1 to disable."),
 		&ClusterVersionRecheckInterval,
 		10 * MS_PER_MINUTE, -1, 7 * MS_PER_DAY,
 		PGC_SIGHUP,
@@ -1444,6 +1444,22 @@ RegisterCitusConfigVariables(void)
 		PGC_USERSET,
 		GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		"citus.enable_cluster_version_tracking",
+		gettext_noop("Enables tracking the loaded Citus version of the other nodes."),
+		gettext_noop("The maintenance daemon looks up the loaded Citus version of "
+					 "the other nodes, so that citus_minimum_cluster_version() "
+					 "can be answered without contacting them. When disabled, "
+					 "the daemon does not contact other nodes for this, and "
+					 "citus_minimum_cluster_version() returns NULL while there "
+					 "are other primary nodes."),
+		&EnableClusterVersionTracking,
+		true,
+		PGC_SIGHUP,
+		GUC_STANDARD,
+		NULL, NULL, NULL);
+
 	DefineCustomBoolVariable(
 		"citus.enable_cost_based_connection_establishment",
 		gettext_noop("When enabled the connection establishment times "

@@ -14,6 +14,9 @@
 
 #include "postgres.h"
 
+#include "access/tupdesc.h"
+#include "utils/tuplestore.h"
+
 /* shared memory management, called from _PG_init / citus_shmem_request */
 extern size_t ClusterVersionShmemSize(void);
 extern void InitializeClusterVersionShmem(void);
@@ -32,15 +35,27 @@ extern void SetNodeCitusVersion(const char *nodeName, int32 nodePort,
  * the active primary nodes, derived from the shared-memory map; the local node
  * always contributes its own compiled version. If allKnown is not NULL it is set
  * to false when the version of some active primary is not known for its current
- * endpoint (e.g. on a hot standby while rechecks are disabled), in which case
- * callers that gate features should treat their requirement as not satisfied.
+ * endpoint (e.g. on a hot standby while rechecks are disabled), or when the
+ * queries of the connection go to secondary nodes or to another cluster, in
+ * which case callers that gate features should treat their requirement as not
+ * satisfied.
  */
 extern int32 CitusMinimumClusterVersionNum(bool *allKnown);
 
 /* maintenance daemon entry point, called on every iteration */
 extern void AnnounceLocalCitusVersion(void);
 
-/* GUC: time between rechecks of the version of a known peer in ms, -1 disables */
+/*
+ * StoreNodeCitusVersions adds a row for every entry of the map, of every
+ * database, to tupleStore. Tests use it to inspect the map.
+ */
+extern void StoreNodeCitusVersions(Tuplestorestate *tupleStore,
+								   TupleDesc tupleDescriptor);
+
+/* GUC: ms between rechecks of the version of a known peer, 0 or -1 disables */
 extern int ClusterVersionRecheckInterval;
+
+/* GUC: whether the maintenance daemon tracks the Citus versions of other nodes */
+extern bool EnableClusterVersionTracking;
 
 #endif /* CLUSTER_VERSION_H */
