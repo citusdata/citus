@@ -84,7 +84,7 @@ def create_version_map_function(node):
 def set_recheck_interval(node, interval):
     """Sets how often node rechecks the versions it knows, and waits until new
     connections use the new interval"""
-    node.configure(f"citus.cluster_version_recheck_interval = {interval}")
+    node.configure(f"citus.cluster_version_recheck_interval = '{interval}'")
     node.reload()
     wait_until(node, "SHOW citus.cluster_version_recheck_interval", interval)
 
@@ -409,7 +409,8 @@ def rename_exchange_function(node, old_name, new_name):
         )
 
 
-def test_peer_without_exchange_function(cluster_factory):
+@pytest.mark.parametrize("lookup", ["announcement", "recheck"])
+def test_peer_without_exchange_function(cluster_factory, lookup):
     cluster = cluster_factory(1)
     coord = cluster.coordinator
     worker = cluster.workers[0]
@@ -418,23 +419,38 @@ def test_peer_without_exchange_function(cluster_factory):
         "SELECT nodeid FROM pg_dist_node WHERE nodeport = %s", (worker.port,)
     )
     wait_until(coord, VERSION_QUERY, local_version)
+    if lookup == "recheck":
+        # Keep the worker from calling the coordinator: an announcement would
+        # make the coordinator look up the version of the worker again, rather
+        # than recheck it.
+        wait_until(worker, VERSION_QUERY, local_version)
+        disable_rechecks(worker)
+        create_planting_function(coord)
 
-    # A peer that runs an older Citus version does not have the exchange
-    # function. Calling it there would log an error on every attempt, so the
-    # coordinator checks first whether a peer whose version it does not know
-    # has the function.
+    # A peer that runs an older Citus version, e.g. during an upgrade or after
+    # a rollback, does not have the exchange function. Calling it there would
+    # log an error on every attempt, so the coordinator checks first whether
+    # the peer has the function.
     rename_exchange_function(worker, "exchange_node_version", "hidden_exchange")
     try:
         worker.configure("log_statement = 'all'")
         worker.reload()
         wait_until(worker, "SHOW log_statement", "all")
         with worker.log_handle() as log:
-            # an announcement of another version makes the coordinator look up
-            # the version of the worker again
-            coord.sql(
-                "SELECT citus_internal.exchange_node_version(%s::int, %s::int)",
-                (worker_id, STALE_VERSION),
-            )
+            if lookup == "announcement":
+                # an announcement of another version makes the coordinator
+                # look up the version of the worker again
+                coord.sql(
+                    "SELECT citus_internal.exchange_node_version(%s::int, %s::int)",
+                    (worker_id, STALE_VERSION),
+                )
+            else:
+                # A recheck of a peer that lost the function, e.g. because it
+                # was rolled back to an older Citus version, forgets the version
+                # known before, which can be higher than the one the peer runs
+                # now. A planted version shows whether the coordinator keeps it.
+                plant_version(coord, worker, STALE_VERSION)
+                set_recheck_interval(coord, "1s")
 
             # wait for the first attempt and the retry 5 seconds later
             worker_log = ""
@@ -457,3 +473,26 @@ def test_peer_without_exchange_function(cluster_factory):
 
     # once the worker has the function, a retry learns its version
     wait_until(coord, VERSION_QUERY, local_version)
+
+
+def test_unreachable_peer_keeps_its_version(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    wait_until(coord, VERSION_QUERY, local_version)
+
+    # A recheck that cannot reach a peer, e.g. while it restarts, keeps the
+    # version known before: queries cannot reach the peer either, and once it
+    # is back, a retry checks it. The version of the worker is older than a
+    # second, so the coordinator rechecks it in the next iteration of its
+    # maintenance daemon, and retries 5 seconds later.
+    worker.stop()
+    try:
+        set_recheck_interval(coord, "1s")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            assert coord.sql_value(VERSION_QUERY) == local_version
+            time.sleep(0.2)
+    finally:
+        worker.start()
