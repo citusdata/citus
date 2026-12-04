@@ -1,3 +1,57 @@
+### citus v15.0.0 (December 4, 2026) ###
+
+* Adds support for PostgreSQL 19, including distributed `EXPLAIN IO`
+  (#8753, #8870, #8807)
+
+* Drops PostgreSQL 16 support; supports PostgreSQL 17, 18 and 19 (#8757)
+
+* Adds opt-in `citus.enable_prepared_statement_caching` to reuse prepared
+  statement plans on worker connections for single-shard fast-path
+  queries (#8825)
+
+* Adds `force_logical_auto_identity` shard transfer mode for non-blocking
+  moves of tables without a replica identity, temporarily using
+  `REPLICA IDENTITY FULL` (#8828)
+
+* Enables parallel transfer of colocated shards by default in
+  `citus_rebalance_start()` and raises background task concurrency
+  defaults to eight tasks overall and four per node (#8980)
+
+* Supports distributed aggregation for aggregates with an `internal`
+  transition state and serialization functions (#8505)
+
+* Uses a buffer access strategy for large columnar scans to reduce
+  shared-buffer cache pollution (#8896)
+
+* Fixes incorrect results from nested recurring outer joins (#8842)
+
+* Rejects shard moves after data modifications in the same transaction
+  (#9005)
+
+* Reports unsupported `ALTER CONSTRAINT` operations explicitly (#8808)
+
+The following highlights were also shipped in Citus 14.x releases:
+
+* Supports schema-based sharding DDL from any node and adds cluster-change
+  blocking UDFs for consistent snapshot backups (14.1; #8541, #8543)
+
+* Supports statistics on expressions and avoids unnecessary coordinated
+  transactions for single-statement, single-shard procedure calls
+  (14.0.1 and 14.2; #8501, #8512, #8566)
+
+* Adds sorted-merge execution for multi-shard `ORDER BY`, batched row
+  fetching, and opt-in per-shard OR-clause arm pruning
+  (14.3; #8529, #8584, #5195, #8642)
+
+* Speeds up extension upgrades with many distributed objects and
+  parallelizes cluster node health checks (14.3; #8890, #8935)
+
+* Fixes clone promotion consistency and a use-after-free during orphaned
+  resource cleanup (14.4; #8984, #9044)
+
+* Preserves historical Citus and columnar SQL upgrade and downgrade paths
+  (14.4; #9036, #9049)
+
 ### citus v14.0.0 (February 9, 2026) ###
 
 * Drops PG15 support (#8372)
