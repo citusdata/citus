@@ -644,7 +644,11 @@ AnnounceLocalCitusVersion(void)
 			continue;
 		}
 
-		/* peers without a known version are never deferred */
+		/*
+		 * Only rechecks count against MAX_RECHECKS_PER_ITERATION: peers whose
+		 * version is not known yet are all called in this iteration, since the
+		 * functions return NULL until their versions are known.
+		 */
 		if (versionState == PEER_VERSION_RECHECK_DUE)
 		{
 			if (recheckCount >= MAX_RECHECKS_PER_ITERATION)
@@ -658,9 +662,10 @@ AnnounceLocalCitusVersion(void)
 		/*
 		 * A peer whose version is not known yet might run a Citus version
 		 * without the exchange function, so check first that it has it, rather
-		 * than log an error there; peers that are due for a recheck had it. A
-		 * version that does not fit into a full map is retried like a failed
-		 * exchange, rather than on every iteration.
+		 * than log an error there; peers that are due for a recheck had it. If
+		 * the version of the peer does not fit into a full map, it is not
+		 * recorded, and the peer is retried with the same delay as after a
+		 * failed exchange.
 		 */
 		bool checkFunctionFirst = versionState == PEER_VERSION_UNKNOWN;
 		int32 peerVersion = 0;
