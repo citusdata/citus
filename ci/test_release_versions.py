@@ -36,6 +36,12 @@ class ReleaseVersionsTest(unittest.TestCase):
         self.release("14.3.2", "14.3-1")
         self.assertEqual(check_release_versions(self.root), [])
 
+    def test_corrective_patch_aligns_sql_minor_with_empty_transitions(self):
+        self.release("14.4.1", "14.4-1")
+        for extension in EXTENSIONS:
+            self.transition(extension, "14.3-1", "14.4-1")
+        self.assertEqual(check_release_versions(self.root), [])
+
     def test_development_release_needs_matching_sql_version(self):
         self.release("15.0devel", "14.3-1")
         self.assertTrue(check_release_versions(self.root))
