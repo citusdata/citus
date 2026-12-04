@@ -12,7 +12,7 @@
  * unknown until its own version is learned instead of inheriting the old one.
  *
  * On every iteration, each database's maintenance daemon compares the map with
- * the active primary nodes in pg_dist_node, and calls
+ * the active nodes in pg_dist_node that this node reads from, and calls
  * citus_internal.exchange_node_version() on every peer that has no entry. The
  * call announces our version, and returns the peer's version, which we record.
  * A peer has no entry after it is added, after its endpoint changes, after
@@ -47,28 +47,32 @@
  * peer (deadlock detection keeps one to every node by default), and otherwise
  * use a connection that is closed right after the exchange.
  *
- * Hot standbys only learn the versions of the primaries, announcing node ID 0
- * so that peers ignore them rather than check them against the version of
- * their primary, and only while rechecks are enabled, since nobody announces
- * to a standby. A standby that gets promoted forgets what it learned, so that
- * it announces itself to every peer. The entries remember that they were
- * learned in recovery, so this also happens if the maintenance daemon restarts
- * right after the promotion.
+ * Hot standbys only learn the versions of the nodes that they read from,
+ * announcing node ID 0 so that peers ignore them rather than check them against
+ * the version of their primary, and only while rechecks are enabled, since
+ * nobody announces to a standby. A standby that gets promoted forgets what it
+ * learned, so that it announces itself to every peer. The entries remember that
+ * they were learned in recovery, so this also happens if the maintenance daemon
+ * restarts right after the promotion.
  *
  * citus_minimum_cluster_version() then derives the cluster-wide minimum from the
  * local map with no fan-out, as text, and citus_minimum_cluster_version_num()
  * as a number encoded like citus_version_num(), which compares correctly. They
- * return NULL while the version of any active primary is not known, so that a
- * non-NULL result covers the whole cluster.
- * Only the versions of primaries are tracked, so connections whose queries go
- * to secondary nodes, and connections of other clusters, such as follower
- * clusters, get NULL as well.
+ * cover the nodes that the queries of the connection read from: the
+ * primaries, or on the nodes of a follower cluster that serves as a read
+ * replica, which set citus.use_secondary_nodes to 'always' and
+ * citus.cluster_name in their configuration, the secondaries of that cluster.
+ * The daemon tracks the nodes that its server reads from, the same ones. They
+ * return NULL while the version of any of these nodes is not known, so that a
+ * non-NULL result covers all of them, and on connections that read from other
+ * nodes by setting citus.use_secondary_nodes or citus.cluster_name themselves.
  *
  * citus.enable_cluster_version_tracking turns the tracking off: the daemon
  * then does not contact other nodes for it, and both functions return NULL
- * while there are other primaries. The node still answers the
- * exchanges of its peers. The test harnesses turn it off for isolation and
- * failure tests, like the other daemon tasks that connect to other nodes.
+ * while there are other nodes that the queries read from. The node still
+ * answers the exchanges of its peers. The test harnesses turn it off for
+ * isolation and failure tests, like the other daemon tasks that connect to
+ * other nodes.
  *
  * Copyright (c) Citus Data, Inc.
  *
@@ -266,16 +270,15 @@ citus_version_num(PG_FUNCTION_ARGS)
 
 /*
  * citus_minimum_cluster_version returns the oldest (smallest) loaded Citus
- * version among the active primary nodes, formatted as "major.minor.patch". It
- * is served from the node-local shared-memory map, so there is no fan-out. It
- * returns NULL when the version of any active primary is not known, e.g. while
+ * version among the nodes that the queries of the connection read from (see
+ * CitusMinimumClusterVersionNum()), formatted as "major.minor.patch". It is
+ * served from the node-local shared-memory map, so there is no fan-out. It
+ * returns NULL when the version of any of these nodes is not known, e.g. while
  * a peer is unreachable or runs a Citus version that cannot report its version
  * through citus_internal.exchange_node_version(), on hot standbys while
  * rechecks are disabled, and while citus.enable_cluster_version_tracking is
- * off. It also returns NULL on connections whose queries go to secondary
- * nodes, or that belong to another cluster, see
- * CitusMinimumClusterVersionNum(). To compare versions, use
- * citus_minimum_cluster_version_num(): as text, 15.10.0 sorts before 15.9.0.
+ * off. To compare versions, use citus_minimum_cluster_version_num(): as text,
+ * 15.10.0 sorts before 15.9.0.
  */
 Datum
 citus_minimum_cluster_version(PG_FUNCTION_ARGS)
@@ -419,46 +422,36 @@ CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
 
 
 /*
- * CitusMinimumClusterVersionNum walks the active primary nodes and returns the
+ * CitusMinimumClusterVersionNum walks the active nodes that the queries of the
+ * current connection read from (see ActiveReadableNodeList()) and returns the
  * smallest loaded Citus version among them, reading remote versions from the
- * shared-memory map. The local node is answered from CITUS_VERSION_NUM. If
- * allKnown is not NULL, it is set to false when the version of any active
- * primary is not known for its current endpoint; the returned value then only
- * covers the known nodes, so feature-gating callers should treat their
- * requirement as not satisfied.
+ * shared-memory map. These are the primaries, or with citus.use_secondary_nodes
+ * set to 'always' the secondaries of citus.cluster_name, e.g. on the nodes of a
+ * follower cluster that serves as a read replica. The local node is answered
+ * from CITUS_VERSION_NUM. If allKnown is not NULL, it is set to false when the
+ * version of any of these nodes is not known for its current endpoint; the
+ * returned value then only covers the known nodes, so feature-gating callers
+ * should treat their requirement as not satisfied.
  *
- * Only the versions of primaries are tracked, so allKnown is also set to false
- * when the queries of the current connection go to secondary nodes
- * (citus.use_secondary_nodes), or when the connection belongs to another
- * cluster (citus.cluster_name), which does not see the primaries, e.g. on a
- * follower cluster. The minimum of the primaries would not cover the nodes
- * that the queries of such a connection reach.
+ * The maintenance daemon only tracks the nodes that its server reads from,
+ * which depend on the settings in the configuration of the server, so the
+ * versions of the nodes that a connection reads from with other settings are
+ * not known.
  *
  * It only reads metadata and shared memory, so it also works in recovery,
  * where writes are not allowed. A hot standby shares the group, and thus the
  * node ID, of its primary, but is a different server. Therefore, in recovery
- * no active primary is treated as the local node; their versions are known
- * only if the standby learned them, which it does while rechecks are enabled.
- * While citus.enable_cluster_version_tracking is off, the learned versions are
- * not used either, since nothing keeps them current.
+ * no node is treated as the local node; their versions are known only if the
+ * standby learned them, which it does while rechecks are enabled. While
+ * citus.enable_cluster_version_tracking is off, the learned versions are not
+ * used either, since nothing keeps them current.
  */
 int32
 CitusMinimumClusterVersionNum(bool *allKnown)
 {
-	if (ReadFromSecondaries != USE_SECONDARY_NODES_NEVER ||
-		strncmp(CurrentCluster, WORKER_DEFAULT_CLUSTER, WORKER_LENGTH) != 0)
-	{
-		if (allKnown != NULL)
-		{
-			*allKnown = false;
-		}
-
-		return CITUS_VERSION_NUM;
-	}
-
 	bool inRecovery = RecoveryInProgress();
 	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
-	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
+	List *nodeList = ActiveReadableNodeList();
 
 	/*
 	 * Nothing keeps the learned versions current while tracking is disabled,
@@ -567,17 +560,17 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion,
 
 /*
  * AnnounceLocalCitusVersion makes sure this database's part of the map has a
- * current entry for the endpoint of every active primary peer. The maintenance
- * daemon calls it on every iteration, so it is cheap when nothing changed:
- * peers whose entry is current are skipped without a round-trip. Every other
- * peer, i.e. one without an entry or one that is due for a recheck, is sent
- * this node's version and its reply is recorded. A failed exchange keeps the
- * version known before, if any, and is retried after a delay that doubles with
- * each failure, up to a minute. Peers are called one at a time, so a peer whose
- * connection attempts hang holds up the daemon for up to
- * citus.node_connection_timeout per attempt; the retry delay limits this to
- * about one attempt per minute for each such peer. Must run inside a
- * transaction.
+ * current entry for the endpoint of every active peer that this node reads from
+ * (see CitusMinimumClusterVersionNum()). The maintenance daemon calls it on
+ * every iteration, so it is cheap when nothing changed: peers whose entry is
+ * current are skipped without a round-trip. Every other peer, i.e. one without
+ * an entry or one that is due for a recheck, is sent this node's version and
+ * its reply is recorded. A failed exchange keeps the version known before, if
+ * any, and is retried after a delay that doubles with each failure, up to a
+ * minute. Peers are called one at a time, so a peer whose connection attempts
+ * hang holds up the daemon for up to citus.node_connection_timeout per attempt;
+ * the retry delay limits this to about one attempt per minute for each such
+ * peer. Must run inside a transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
@@ -606,9 +599,15 @@ AnnounceLocalCitusVersion(void)
 		return;
 	}
 
-	List *nodeList = ActivePrimaryNodeListWithoutWriteCheck(NoLock);
+	/*
+	 * Track the nodes that this node reads from: the primaries, or on a read
+	 * replica, whose configuration sets citus.use_secondary_nodes to 'always'
+	 * and citus.cluster_name, the secondaries of its cluster. Primaries thus
+	 * never call the nodes of a read replica.
+	 */
+	List *nodeList = ActiveReadableNodeList();
 
-	/* drop entries for endpoints that are no longer active primaries */
+	/* drop entries for endpoints that this node no longer reads from */
 	PruneStaleNodeVersions(nodeList);
 
 	/*
@@ -895,7 +894,7 @@ RecordFailedExchange(WorkerNode *peer, TimestampTz now)
 /*
  * PruneExchangeRetryState removes the retry state of peers whose version is
  * current now (e.g. because they announced themselves after a restart), or that
- * are no longer active primaries. A peer whose recheck failed is still known
+ * this node no longer reads from. A peer whose recheck failed is still known
  * but not current, so it keeps backing off.
  */
 static void
@@ -984,8 +983,8 @@ ForgetNodeVersionsLearnedInRecovery(void)
 
 
 /*
- * PruneStaleNodeVersions removes this database's entries for endpoints that are
- * no longer active primaries in pg_dist_node, e.g. after citus_remove_node(),
+ * PruneStaleNodeVersions removes this database's entries for endpoints that
+ * this node no longer reads from, e.g. after citus_remove_node(),
  * citus_disable_node() or citus_update_node(), as well as the entries of
  * databases that no longer exist. Readers ignore such entries, but pruning them
  * means an endpoint that is added back later is exchanged with again (its server
