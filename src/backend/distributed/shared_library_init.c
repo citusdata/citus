@@ -1207,9 +1207,10 @@ RegisterCitusConfigVariables(void)
 					 "announces another version after a restart. Announcements "
 					 "do not reach every node, e.g. a coordinator that is not "
 					 "in the metadata, so the daemon rechecks the version of "
-					 "each known node this often, which bounds how long a "
-					 "version can stay stale. Hot standbys only learn versions "
-					 "while rechecks are enabled. Use 0 or -1 to disable."),
+					 "each known node this often, which bounds how long the "
+					 "version of a node that can be reached can stay stale. "
+					 "Hot standbys only learn versions while rechecks are "
+					 "enabled. Use 0 or -1 to disable."),
 		&ClusterVersionRecheckInterval,
 		10 * MS_PER_MINUTE, -1, 7 * MS_PER_DAY,
 		PGC_SIGHUP,
