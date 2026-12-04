@@ -17,16 +17,20 @@
  * call announces our version, and returns the peer's version, which we record.
  * A peer has no entry after it is added, after its endpoint changes, after
  * this node restarts (the map starts empty), or after it announced a version
- * that differs from its entry. A failed exchange changes nothing in the map,
- * and is retried with a backoff. Since this compares state instead of
- * reacting to invalidation events, no change can be missed. A node's loaded
- * version only changes when it restarts, after which its empty map makes it
- * announce its new version to every peer in its pg_dist_node right away.
+ * that differs from its entry. A failed exchange is retried with a backoff.
+ * Since this compares state instead of reacting to invalidation events, no
+ * change can be missed. A node's loaded version only changes when it restarts,
+ * after which its empty map makes it announce its new version to every peer in
+ * its pg_dist_node right away.
  *
- * Before calling a peer that has no entry, the daemon checks that the peer has
- * the exchange function, since calling it on a peer that runs an older Citus
- * version, e.g. during an upgrade, would log an error there on every attempt.
- * Rechecks of known peers skip this, since those peers had the function.
+ * Before calling a peer, the daemon checks that the peer has the exchange
+ * function, since calling it on a peer that runs an older Citus version, e.g.
+ * during an upgrade or after a rollback, would log an error there on every
+ * attempt. A peer that answers without reporting its version, e.g. because it
+ * does not have the function, loses its entry, since the version known before
+ * can be higher than the one it runs now. A peer that cannot be reached keeps
+ * its entry: queries cannot reach it either, and a retry checks it once it is
+ * back.
  *
  * A node only records versions that it looked up at a peer's endpoint itself.
  * An announced version is not recorded, since another server can announce the
@@ -36,11 +40,13 @@
  *
  * Announcements cannot reach every node, though: a node that is not listed in
  * a peer's pg_dist_node (e.g. a coordinator that was never added to the
- * metadata) never hears from that peer, and a different server can start
- * answering at an address without restarting. Therefore, the daemon also
- * rechecks the version of every known peer once it is older than
- * citus.cluster_version_recheck_interval, which bounds how long a version can
- * stay stale. Since an announcement of an unchanged version refreshes the
+ * metadata) never hears from that peer; a node that restarts with a Citus
+ * version without the exchange function, e.g. after a rollback, cannot
+ * announce itself; and a different server can start answering at an address
+ * without restarting. Therefore, the daemon also rechecks the version of every
+ * known peer once it is older than citus.cluster_version_recheck_interval,
+ * which bounds how long the version of a peer that can be reached can stay
+ * stale. Since an announcement of an unchanged version refreshes the
  * receiver's entry, usually only one node of a pair rechecks the other.
  *
  * Exchanges borrow an idle connection that the daemon already holds to the
@@ -185,6 +191,21 @@ typedef enum PeerVersionState
 	PEER_VERSION_CURRENT
 } PeerVersionState;
 
+/* how an exchange of versions with a peer went */
+typedef enum ExchangeResult
+{
+	EXCHANGE_SUCCEEDED,
+
+	/* the peer could not be reached, e.g. because it is restarting */
+	EXCHANGE_PEER_UNREACHABLE,
+
+	/*
+	 * The peer answered, but did not report its version, e.g. because it runs
+	 * a Citus version without citus_internal.exchange_node_version().
+	 */
+	EXCHANGE_VERSION_NOT_REPORTED
+} ExchangeResult;
+
 /* control struct guarding the shared-memory map */
 typedef struct ClusterVersionControlData
 {
@@ -242,11 +263,13 @@ static PeerVersionState GetPeerVersionState(const char *nodeName, int32 nodePort
 static bool RechecksEnabled(void);
 static bool RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now);
 static void ForgetNodeVersionsLearnedInRecovery(void);
+static void ForgetNodeCitusVersion(const char *nodeName, int32 nodePort);
 static void PruneStaleNodeVersions(List *activeNodeList);
 static bool NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort);
-static bool ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
-										 bool checkFunctionFirst, int32 *peerVersion);
-static bool PeerHasExchangeFunction(MultiConnection *connection);
+static ExchangeResult ExchangeCitusVersionWithPeer(WorkerNode *peer,
+												   int32 announcedNodeId,
+												   int32 *peerVersion);
+static ExchangeResult FailedExchangeResult(MultiConnection *connection);
 static bool RunSingleIntCommand(MultiConnection *connection, const char *command,
 								int64 *value);
 static MultiConnection * BorrowIdleConnection(WorkerNode *peer);
@@ -565,12 +588,13 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion,
  * every iteration, so it is cheap when nothing changed: peers whose entry is
  * current are skipped without a round-trip. Every other peer, i.e. one without
  * an entry or one that is due for a recheck, is sent this node's version and
- * its reply is recorded. A failed exchange keeps the version known before, if
- * any, and is retried after a delay that doubles with each failure, up to a
- * minute. Peers are called one at a time, so a peer whose connection attempts
- * hang holds up the daemon for up to citus.node_connection_timeout per attempt;
- * the retry delay limits this to about one attempt per minute for each such
- * peer. Must run inside a transaction.
+ * its reply is recorded. A failed exchange is retried after a delay that
+ * doubles with each failure, up to a minute; whether the version known before
+ * is kept depends on how it failed, see below. Peers are called one at a time,
+ * so a peer whose connection attempts hang holds up the daemon for up to
+ * citus.node_connection_timeout per attempt; the retry delay limits this to
+ * about one attempt per minute for each such peer. Must run inside a
+ * transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
@@ -660,17 +684,24 @@ AnnounceLocalCitusVersion(void)
 		}
 
 		/*
-		 * A peer whose version is not known yet might run a Citus version
-		 * without the exchange function, so check first that it has it, rather
-		 * than log an error there; peers that are due for a recheck had it. If
-		 * the version of the peer does not fit into a full map, it is not
-		 * recorded, and the peer is retried with the same delay as after a
-		 * failed exchange.
+		 * A peer that answers without reporting its version might run a Citus
+		 * version without the exchange function, e.g. after a rollback, so the
+		 * version known before might be higher than the one it runs: forget it,
+		 * so that the functions return NULL until the version can be looked up
+		 * again. A peer that cannot be reached, e.g. while it restarts, keeps
+		 * its version, since queries cannot reach it either, and a retry checks
+		 * it once it is back. A version that does not fit into a full map is
+		 * not recorded. In all these cases, the peer is retried after a delay.
 		 */
-		bool checkFunctionFirst = versionState == PEER_VERSION_UNKNOWN;
 		int32 peerVersion = 0;
-		if (!ExchangeCitusVersionWithPeer(peer, announcedNodeId, checkFunctionFirst,
-										  &peerVersion) ||
+		ExchangeResult exchangeResult =
+			ExchangeCitusVersionWithPeer(peer, announcedNodeId, &peerVersion);
+		if (exchangeResult == EXCHANGE_VERSION_NOT_REPORTED)
+		{
+			ForgetNodeCitusVersion(peer->workerName, peer->workerPort);
+		}
+
+		if (exchangeResult != EXCHANGE_SUCCEEDED ||
 			!SetNodeCitusVersion(peer->workerName, peer->workerPort, peerVersion,
 								 inRecovery))
 		{
@@ -685,17 +716,19 @@ AnnounceLocalCitusVersion(void)
 
 /*
  * ExchangeCitusVersionWithPeer runs citus_internal.exchange_node_version() on the
- * peer, telling it our node ID and version and receiving its version.
- * Best-effort: returns false (without raising) if the exchange failed. Failures
- * are expected while a peer restarts, or before it runs a Citus version that
- * has the exchange function, so they are only logged at DEBUG1. If
- * checkFunctionFirst, it first checks that the peer has the function, so that a
- * peer that runs an older Citus version does not log an error for every
- * attempt.
+ * peer, telling it our node ID and version and receiving its version in
+ * *peerVersion, and returns how that went. It does not raise: failures are
+ * expected while a peer restarts, or while it runs a Citus version without the
+ * exchange function, so they are only logged at DEBUG1.
+ *
+ * It first checks that the peer has the function, since calling a function that
+ * does not exist logs an error on the peer, which would happen on every
+ * attempt. This also applies to rechecks of peers that had the function: a peer
+ * that is rolled back to an older Citus version loses it.
  */
-static bool
+static ExchangeResult
 ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
-							 bool checkFunctionFirst, int32 *peerVersion)
+							 int32 *peerVersion)
 {
 	/*
 	 * Borrow an idle connection that the daemon already holds to the peer,
@@ -713,22 +746,39 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 									   peer->workerPort);
 	}
 
-	bool exchanged = false;
+	ExchangeResult result = EXCHANGE_PEER_UNREACHABLE;
+	int64 functionExists = 0;
+	int64 version = 0;
 
 	if (connection->pgConn == NULL ||
 		PQstatus(connection->pgConn) != CONNECTION_OK)
 	{
 		ReportConnectionError(connection, DEBUG1);
 	}
-	else if (!checkFunctionFirst || PeerHasExchangeFunction(connection))
+	else if (!RunSingleIntCommand(connection, EXCHANGE_FUNCTION_EXISTS_COMMAND,
+								  &functionExists))
+	{
+		result = FailedExchangeResult(connection);
+	}
+	else if (functionExists != 1)
+	{
+		ereport(DEBUG1, (errmsg("node %s:%d does not have "
+								"citus_internal.exchange_node_version()",
+								peer->workerName, peer->workerPort)));
+		result = EXCHANGE_VERSION_NOT_REPORTED;
+	}
+	else
 	{
 		char *command = psprintf(EXCHANGE_NODE_VERSION_COMMAND, announcedNodeId,
 								 CITUS_VERSION_NUM);
-		int64 version = 0;
 		if (RunSingleIntCommand(connection, command, &version))
 		{
 			*peerVersion = (int32) version;
-			exchanged = true;
+			result = EXCHANGE_SUCCEEDED;
+		}
+		else
+		{
+			result = FailedExchangeResult(connection);
 		}
 	}
 
@@ -741,35 +791,27 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 		CloseConnection(connection);
 	}
 
-	return exchanged;
+	return result;
 }
 
 
 /*
- * PeerHasExchangeFunction returns whether the peer at the other end of the
- * connection has citus_internal.exchange_node_version(). A peer that runs an
- * older Citus version does not, and calling the function there would log an
- * error on the peer.
+ * FailedExchangeResult tells why a command of an exchange over the connection
+ * failed: if the connection broke, the peer could not be reached, e.g. because
+ * it is restarting. Otherwise, the peer answered with an error, e.g. because
+ * the exchange function was dropped, or because its loaded Citus version does
+ * not match the version of its extension, so it did not report its version.
  */
-static bool
-PeerHasExchangeFunction(MultiConnection *connection)
+static ExchangeResult
+FailedExchangeResult(MultiConnection *connection)
 {
-	int64 functionExists = 0;
-	if (!RunSingleIntCommand(connection, EXCHANGE_FUNCTION_EXISTS_COMMAND,
-							 &functionExists))
+	if (connection->pgConn == NULL ||
+		PQstatus(connection->pgConn) != CONNECTION_OK)
 	{
-		return false;
+		return EXCHANGE_PEER_UNREACHABLE;
 	}
 
-	if (functionExists != 1)
-	{
-		ereport(DEBUG1, (errmsg("node %s:%d does not have "
-								"citus_internal.exchange_node_version() yet",
-								connection->hostname, connection->port)));
-		return false;
-	}
-
-	return true;
+	return EXCHANGE_VERSION_NOT_REPORTED;
 }
 
 
@@ -899,8 +941,8 @@ RecordFailedExchange(WorkerNode *peer, TimestampTz now)
 /*
  * PruneExchangeRetryState removes the retry state of peers whose version is
  * current now (e.g. because they announced themselves after a restart), or that
- * this node no longer reads from. A peer whose recheck failed is still known
- * but not current, so it keeps backing off.
+ * this node no longer reads from. A peer whose exchange failed is not current,
+ * whether it kept its version or not, so it keeps backing off.
  */
 static void
 PruneExchangeRetryState(List *activeNodeList, TimestampTz now)
@@ -984,6 +1026,27 @@ ForgetNodeVersionsLearnedInRecovery(void)
 		hash_destroy(PeerExchangeRetryHash);
 		PeerExchangeRetryHash = NULL;
 	}
+}
+
+
+/*
+ * ForgetNodeCitusVersion removes the version of the node at nodeName:nodePort
+ * from the current database's part of the map, if it has one.
+ */
+static void
+ForgetNodeCitusVersion(const char *nodeName, int32 nodePort)
+{
+	if (NodeCitusVersionHash == NULL)
+	{
+		return;
+	}
+
+	NodeCitusVersionHashKey key;
+	InitNodeCitusVersionHashKey(&key, nodeName, nodePort);
+
+	LWLockAcquire(&ClusterVersionControl->lock, LW_EXCLUSIVE);
+	hash_search(NodeCitusVersionHash, &key, HASH_REMOVE, NULL);
+	LWLockRelease(&ClusterVersionControl->lock);
 }
 
 
