@@ -1,3 +1,8 @@
+### citus v14.4.1 (December 4, 2026) ###
+
+* Aligns the Citus and columnar SQL extension versions with the 14.4 release
+  line; the version transitions do not change catalog definitions
+
 ### citus v14.4.0 (December 1, 2026) ###
 
 * Restricts the `citus_use_authinfo` subscription option to superusers
