@@ -141,6 +141,7 @@ typedef struct Job
 	bool subqueryPushdown;
 	bool requiresCoordinatorEvaluation; /* only applies to modify jobs */
 	bool deferredPruning;
+	int distributionKeyParamId;
 	Const *partitionKeyValue;
 
 	/* for local shard queries, we may save the local plan here */
@@ -153,6 +154,16 @@ typedef struct Job
 	 */
 	bool parametersInJobQueryResolved;
 	uint32 colocationId; /* common colocation group ID of the relations */
+
+	/*
+	 * Cached copy of jobQuery with Param nodes ($1, $2, ...) still intact,
+	 * used for prepared statement caching. Populated lazily on first
+	 * execution and reused across subsequent executions to avoid a
+	 * per-execution copyObject(jobQuery). Allocated on originalDistributedPlan
+	 * and shared by fast-path execution jobs; deep-copied execution plans
+	 * get a NULL here.
+	 */
+	Query *savedJobQueryForCaching;
 } Job;
 
 
@@ -310,6 +321,12 @@ typedef struct Task
 	 * query.
 	 */
 	bool parametersInQueryStringResolved;
+
+	/* prepared statement cache key: plan ID from DistributedPlan */
+	uint64 preparedStatementPlanId;
+
+	/* pre-evaluation job query with Param nodes intact, for PQprepare on cache miss */
+	Query *jobQueryForPrepare;
 
 	/*
 	 * Destination of tuples generated as a result of executing this task. Can be
@@ -487,6 +504,21 @@ typedef struct DistributedPlan
 	 * of source rows to be repartitioned for colocation with the target.
 	 */
 	int sourceResultRepartitionColumnIndex;
+
+	/*
+	 * Disables tracking query stat counters if true.
+	 */
+	bool disableTrackingQueryCounters;
+
+	/*
+	 * Sorted merge: when true, the coordinator performs a k-way merge
+	 * of pre-sorted worker results instead of relying on an upper Sort node.
+	 * This is a plan-time decision — the executor reads only this flag,
+	 * never the GUC. The SortSupport metadata used by the coordinator merge
+	 * is built lazily at executor time from workerJob->jobQuery (see
+	 * CreatePerTaskDispatchDests in sorted_merge.c).
+	 */
+	bool useSortedMerge;
 } DistributedPlan;
 
 
@@ -578,6 +610,7 @@ typedef List *(*ReorderFunction)(List *);
 /* Config variable managed via guc.c */
 extern int TaskAssignmentPolicy;
 extern bool EnableUniqueJobIds;
+extern bool EnableOrClauseArmPruning;
 
 
 /* Function declarations for building physical plans and constructing queries */

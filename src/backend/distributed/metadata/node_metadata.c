@@ -50,6 +50,7 @@
 #include "distributed/multi_join_order.h"
 #include "distributed/multi_partitioning_utils.h"
 #include "distributed/multi_router_planner.h"
+#include "distributed/namespace_utils.h"
 #include "distributed/pg_dist_node.h"
 #include "distributed/pg_dist_node_metadata.h"
 #include "distributed/reference_table_utils.h"
@@ -58,6 +59,7 @@
 #include "distributed/shardinterval_utils.h"
 #include "distributed/shared_connection_stats.h"
 #include "distributed/string_utils.h"
+#include "distributed/tenant_schema_metadata.h"
 #include "distributed/transaction_recovery.h"
 #include "distributed/version_compat.h"
 #include "distributed/worker_manager.h"
@@ -108,7 +110,7 @@ static void InsertPlaceholderCoordinatorRecord(void);
 static void InsertNodeRow(int nodeid, char *nodename, int32 nodeport,
 						  NodeMetadata *nodeMetadata);
 static void DeleteNodeRow(char *nodename, int32 nodeport);
-static void BlockDistributedQueriesOnMetadataNodes(void);
+static char * LockPgDistNodeCommand(LOCKMODE lockMode);
 static WorkerNode * TupleToWorkerNode(Relation pgDistNode, TupleDesc tupleDescriptor,
 									  HeapTuple heapTuple);
 static bool NodeIsLocal(WorkerNode *worker);
@@ -186,7 +188,7 @@ PG_FUNCTION_INFO_V1(citus_remove_clone_node_with_nodeid);
  * sane defaults, e.g. nodeRack = WORKER_DEFAULT_RACK.
  */
 static NodeMetadata
-DefaultNodeMetadata()
+DefaultNodeMetadata(void)
 {
 	NodeMetadata nodeMetadata;
 
@@ -662,7 +664,7 @@ citus_disable_node(PG_FUNCTION_ARGS)
  * BlockDistributedQueriesOnMetadataNodes blocks all the modification queries on
  * all nodes. Hence, should be used with caution.
  */
-static void
+void
 BlockDistributedQueriesOnMetadataNodes(void)
 {
 	/* first, block on the coordinator */
@@ -680,8 +682,49 @@ BlockDistributedQueriesOnMetadataNodes(void)
 	/* only superuser can disable node */
 	Assert(superuser());
 
-	SendCommandToWorkersWithMetadata(
-		"LOCK TABLE pg_catalog.pg_dist_node IN EXCLUSIVE MODE;");
+	SendCommandToWorkersWithMetadata(LockPgDistNodeCommand(ExclusiveLock));
+}
+
+
+/*
+ * LockPgDistNodeOnCoordinatorViaSuperUser locks pg_dist_node on coordinator via
+ * superuser connection. This is mostly useful when we're on a worker and need
+ * to acquire a lock pg_dist_node on coordinator.
+ *
+ * Note that only superuser can lock pg_dist_node, so we always send the command
+ * using a superuser connection.
+ *
+ * Also note that we should not have acquired a stronger lock on pg_dist_node
+ * earlier in the transaction, and we should not acquire one later using a
+ * non-superuser connection, because that would lead to a self-deadlock.
+ *
+ * Today, none of the operations that can be initiated from a worker can
+ * directly acquire such a strong lock on pg_dist_node on the coordinator and
+ * cannot also cause the coordinator to acquire one internally. However, if
+ * in the future allowing a new feature from workers causes such an issue, then
+ * we might want to consider introducing a UDF that executes such a LOCK command
+ * by temporarily escalating privileges to superuser. However, in practice it
+ * would be difficult to safely restrict the usage of such a UDF, so for now we
+ * choose to rely on a superuser connection instead.
+ */
+void
+LockPgDistNodeOnCoordinatorViaSuperUser(LOCKMODE lockMode)
+{
+	SendCommandToCoordinatorViaSuperUser(LockPgDistNodeCommand(lockMode));
+}
+
+
+/*
+ * LockPgDistNodeCommand returns the command to acquire the lock on pg_dist_node
+ * with the given lock mode.
+ */
+static char *
+LockPgDistNodeCommand(LOCKMODE lockMode)
+{
+	StringInfo lockCommand = makeStringInfo();
+	appendStringInfo(lockCommand, "LOCK TABLE pg_catalog.pg_dist_node IN %s MODE;",
+					 LockModeToLockModeText(lockMode));
+	return lockCommand->data;
 }
 
 
@@ -2063,6 +2106,9 @@ EnsureParentSessionHasExclusiveLockOnPgDistNode(pid_t parentSessionPid)
 		ereport(ERROR, (errmsg("could not connect to SPI manager")));
 	}
 
+	/* Do not resolve operators through the caller's search path. */
+	int searchPathNestLevel = PushEmptySearchPath();
+
 	char *checkIfParentLockCommand = "SELECT pid FROM pg_locks WHERE "
 									 "pid = %d AND database = %d AND relation = %d AND "
 									 "mode = 'ExclusiveLock' AND granted = TRUE";
@@ -2078,6 +2124,8 @@ EnsureParentSessionHasExclusiveLockOnPgDistNode(pid_t parentSessionPid)
 	}
 
 	bool parentHasExclusiveLock = SPI_processed > 0;
+
+	PopEmptySearchPath(searchPathNestLevel);
 
 	SPI_finish();
 
@@ -2277,7 +2325,7 @@ FindNodeWithNodeId(int nodeId, bool missingOk)
  * FindCoordinatorNodeId returns the node id of the coordinator node
  */
 int
-FindCoordinatorNodeId()
+FindCoordinatorNodeId(void)
 {
 	bool includeNodesFromOtherClusters = false;
 	List *nodeList = ReadDistNode(includeNodesFromOtherClusters);
@@ -2306,6 +2354,17 @@ FindCoordinatorNodeId()
 List *
 ReadDistNode(bool includeNodesFromOtherClusters)
 {
+	return ReadDistNodeWithSnapshot(includeNodesFromOtherClusters, NULL);
+}
+
+
+/*
+ * ReadDistNodeWithSnapshot is like ReadDistNode, but reads pg_dist_node using
+ * the given snapshot, or a fresh one if snapshot is NULL.
+ */
+List *
+ReadDistNodeWithSnapshot(bool includeNodesFromOtherClusters, Snapshot snapshot)
+{
 	ScanKeyData scanKey[1];
 	int scanKeyCount = 0;
 	List *workerNodeList = NIL;
@@ -2314,7 +2373,7 @@ ReadDistNode(bool includeNodesFromOtherClusters)
 
 	SysScanDesc scanDescriptor = systable_beginscan(pgDistNode,
 													InvalidOid, false,
-													NULL, scanKeyCount, scanKey);
+													snapshot, scanKeyCount, scanKey);
 
 	TupleDesc tupleDescriptor = RelationGetDescr(pgDistNode);
 
@@ -2377,11 +2436,41 @@ RemoveNodeFromCluster(char *nodeName, int32 nodePort)
 		DeleteAllReplicatedTablePlacementsFromNodeGroup(workerNode->groupId,
 														localOnly);
 
+		/* reset local group id for the node to be removed */
+		char *updateLocalGroupIdCommand = LocalGroupIdUpdateCommand(0);
+		bool groupIdReset =
+			SendOptionalMetadataCommandListToWorkerInCoordinatedTransaction(
+				nodeName, nodePort, CurrentUserName(),
+				list_make1(updateLocalGroupIdCommand));
+
+		/*
+		 * A removed node keeps running as a standalone node with group ID 0.
+		 * Also delete its copy of pg_dist_node, in the same remote transaction.
+		 * Otherwise it can still reach the remaining nodes, and its transaction
+		 * recovery would treat the coordinator's citus_0_ prepared transactions
+		 * as its own.
+		 *
+		 * Skip this if the entry points at this node, for example the
+		 * coordinator's own entry. The coordinator still needs its node list.
+		 */
+		if (groupIdReset && !IsWorkerTheCurrentNode(workerNode))
+		{
+			SendOptionalMetadataCommandListToWorkerInCoordinatedTransaction(
+				nodeName, nodePort, CurrentUserName(), NodeMetadataDropCommands());
+		}
+
 		/*
 		 * Secondary nodes are read-only, never 2PC is used.
 		 * Hence, no items can be inserted to pg_dist_transaction
 		 * for secondary nodes.
+		 *
+		 * Transaction recovery also deletes rows from pg_dist_transaction, so
+		 * take its lock to avoid both deleting the same row, which fails with
+		 * "tuple concurrently deleted". Take it after the pg_dist_node lock,
+		 * which other node operations hold while they may remove nodes in the
+		 * same transaction. Recovery never waits on that lock.
 		 */
+		LockTransactionRecovery(ShareUpdateExclusiveLock);
 		DeleteWorkerTransactions(workerNode);
 	}
 
@@ -3080,7 +3169,7 @@ GetNodeByNodeId(int32 nodeId)
  * on an internal sequence created in initdb to generate unique identifiers.
  */
 int32
-GetNextGroupId()
+GetNextGroupId(void)
 {
 	text *sequenceName = cstring_to_text(GROUPID_SEQUENCE_NAME);
 	Oid sequenceId = ResolveRelationId(sequenceName, false);
@@ -3112,7 +3201,7 @@ GetNextGroupId()
  * on an internal sequence created in initdb to generate unique identifiers.
  */
 int
-GetNextNodeId()
+GetNextNodeId(void)
 {
 	text *sequenceName = cstring_to_text(NODEID_SEQUENCE_NAME);
 	Oid sequenceId = ResolveRelationId(sequenceName, false);
@@ -3166,6 +3255,25 @@ EnsurePropagationToCoordinator(void)
 	if (!IsCoordinator())
 	{
 		EnsureCoordinatorIsInMetadata();
+	}
+}
+
+
+/*
+ * EnsureCoordinatorUnlessTenantSchema ensures propagation to the the coordinator
+ * if the relation belongs to a tenant schema. Otherwise, it checks whether we're
+ * on the coordinator.
+ */
+void
+EnsureCoordinatorUnlessTenantSchema(Oid relationId)
+{
+	if (IsTenantSchema(get_rel_namespace(relationId)))
+	{
+		EnsurePropagationToCoordinator();
+	}
+	else
+	{
+		EnsureCoordinator();
 	}
 }
 

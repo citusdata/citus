@@ -21,6 +21,8 @@
 #include "utils/acl.h"
 #include "utils/rel.h"
 
+#include "pg_version_constants.h"
+
 #include "distributed/metadata_utility.h"
 
 
@@ -188,10 +190,17 @@ extern List * PreprocessClusterStmt(Node *node, const char *clusterCommand,
 /* common.c - forward declarations*/
 extern List * PostprocessCreateDistributedObjectFromCatalogStmt(Node *stmt,
 																const char *queryString);
-extern List * PreprocessAlterDistributedObjectStmt(Node *stmt, const char *queryString,
-												   ProcessUtilityContext
-												   processUtilityContext);
-extern List * PostprocessAlterDistributedObjectStmt(Node *stmt, const char *queryString);
+extern List * PreprocessAlterDistributedObjectStmtFromCoordinator(Node *stmt,
+																  const char *queryString,
+																  ProcessUtilityContext
+																  processUtilityContext);
+extern List * PreprocessAlterDistributedObjectStmtFromAnyNode(Node *stmt,
+															  const char *queryString,
+															  ProcessUtilityContext
+															  processUtilityContext);
+extern List * PostprocessAlterDistributedObjectStmtFromCoordinator(Node *stmt,
+																   const char *queryString
+																   );
 extern List * PreprocessDropDistributedObjectStmt(Node *node, const char *queryString,
 												  ProcessUtilityContext
 												  processUtilityContext);
@@ -483,6 +492,10 @@ extern List * PreprocessAlterPublicationStmt(Node *stmt, const char *queryString
 extern List * GetAlterPublicationDDLCommandsForTable(Oid relationId, bool isAdd);
 extern char * GetAlterPublicationTableDDLCommand(Oid publicationId, Oid relationId,
 												 bool isAdd);
+#if PG_VERSION_NUM >= PG_VERSION_19
+extern char * GetAlterPublicationExcludedTablesDDLCommand(Oid publicationId,
+														  bool includeLocalTables);
+#endif
 extern List * AlterPublicationOwnerStmtObjectAddress(Node *node, bool missingOk,
 													 bool isPostProcess);
 extern List * AlterPublicationStmtObjectAddress(Node *node, bool missingOk,
@@ -515,6 +528,7 @@ extern List * AlterRoleSetStmtObjectAddress(Node *node,
 											bool missing_ok, bool isPostprocess);
 extern List * PreprocessCreateRoleStmt(Node *stmt, const char *queryString,
 									   ProcessUtilityContext processUtilityContext);
+extern List * PostprocessCreateRoleStmt(Node *stmt, const char *queryString);
 extern List * PreprocessDropRoleStmt(Node *stmt, const char *queryString,
 									 ProcessUtilityContext processUtilityContext);
 extern List * PreprocessGrantRoleStmt(Node *stmt, const char *queryString,
@@ -666,7 +680,8 @@ extern Oid GetSequenceOid(Oid relationId, AttrNumber attnum);
 extern bool ConstrTypeUsesIndex(ConstrType constrType);
 extern bool ConstrTypeCitusCanDefaultName(ConstrType constrType);
 extern char * GetAlterColumnWithNextvalDefaultCmd(Oid sequenceOid, Oid relationId,
-												  char *colname, bool missingTableOk);
+												  char *colname, bool missingTableOk,
+												  bool forceUseNextVal);
 
 extern void ErrorIfTableHasIdentityColumn(Oid relationId);
 extern void ConvertNewTableIfNecessary(Node *createStmt);

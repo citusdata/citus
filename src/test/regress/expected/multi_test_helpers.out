@@ -192,9 +192,9 @@ RETURNS jsonb AS $func$
     EXECUTE format(
       $$
       SELECT jsonb_agg(to_jsonb(q1.*) ORDER BY q1.constraint_names) AS fkeys_with_different_config FROM (
-        SELECT array_agg(constraint_name ORDER BY constraint_oid) AS constraint_names,
-               array_agg(referencing_table::regclass::text ORDER BY constraint_oid) AS referencing_tables,
-               array_agg(referenced_table::regclass::text ORDER BY constraint_oid) AS referenced_tables,
+        SELECT array_agg(constraint_name ORDER BY constraint_name) AS constraint_names,
+               array_agg(referencing_table::regclass::text ORDER BY constraint_name) AS referencing_tables,
+               array_agg(referenced_table::regclass::text ORDER BY constraint_name) AS referenced_tables,
                referencing_columns, referenced_columns, deferable, deferred, on_update, on_delete, match_type, referencing_columns_set_null_or_default
         FROM (
           SELECT
@@ -239,8 +239,8 @@ RETURNS jsonb AS $func$
     EXECUTE format(
       $$
       SELECT jsonb_agg(to_jsonb(q1.*) ORDER BY q1.indexnames) AS index_defs FROM (
-        SELECT array_agg(indexname ORDER BY indexrelid) AS indexnames,
-               array_agg(indexdef ORDER BY indexrelid) AS indexdefs
+        SELECT array_agg(indexname ORDER BY indexrelid::regclass::text) AS indexnames,
+               array_agg(indexdef ORDER BY indexrelid::regclass::text) AS indexdefs
         FROM pg_indexes
         JOIN pg_index
         ON (indexrelid = (schemaname || '.' || indexname)::regclass)
@@ -266,7 +266,7 @@ RETURNS jsonb AS $func$
         SELECT column_name, column_default::text, generation_expression::text
         FROM information_schema.columns
         WHERE table_schema = '%1$s' AND table_name = '%2$s' AND
-              column_default IS NOT NULL OR generation_expression IS NOT NULL
+              (column_default IS NOT NULL OR generation_expression IS NOT NULL)
       ) q1
       $$,
       schemaname, tablename) INTO result;
@@ -282,7 +282,7 @@ RETURNS jsonb AS $func$
       $$
       SELECT to_jsonb(q2.*) FROM (
         SELECT relnames, jsonb_agg(to_jsonb(q1.*) - 'relnames' ORDER BY q1.column_name) AS column_attrs FROM (
-          SELECT array_agg(attrelid::regclass::text ORDER BY attrelid) AS relnames,
+          SELECT array_agg(attrelid::regclass::text ORDER BY attrelid::regclass::text) AS relnames,
                  attname AS column_name, typname AS type_name, collname AS collation_name, attcompression AS compression_method, attnotnull AS not_null
           FROM pg_attribute pa
           LEFT JOIN pg_type pt ON (pa.atttypid = pt.oid)
@@ -641,85 +641,6 @@ BEGIN
     END LOOP;
 END;
 $func$ LANGUAGE plpgsql;
-CREATE or REPLACE FUNCTION initplan_references_to_pg17(text) returns text AS $$
-DECLARE
-  expr_parts text[];
-  initplan_refs text[];
-  n_initplan_refs int = 0;
-  i int := 1;
-  rv text := '';
-  expr_part text;
-BEGIN
-  -- Split the line on each $x; there must be at least one
-  -- For example 'foo = $0 and bar < $1' is split to: [ 'foo =', 'bar <' ]
-  expr_parts := regexp_split_to_array($1, '\$\d+');
-
-  -- Construct the PG17 formatted names in the given text
-  -- for example 'foo = $0 and bar < $1' yields [ '(InitPlan1).col1', '(InitPlan2).col1' ]
-  initplan_refs := ARRAY(select '(InitPlan ' || substr(x[1],2)::int + 1  || ').col1' from regexp_matches($1, '\$\d', 'g')  x);
-  n_initplan_refs := array_length(initplan_refs, 1);
-
-  -- Combine expression parts with PG17 formatted names
-  FOREACH expr_part IN ARRAY expr_parts
-  LOOP
-    rv := rv || expr_part;
-    -- There should be more expr parts than init plan refs so
-    -- check init plan refs boundary each time
-    IF i <= n_initplan_refs THEN
-      rv := rv || initplan_refs[i];
-    END IF;
-    i := i + 1;
-  END LOOP;
-  RETURN rv;
-END;
-$$ LANGUAGE plpgsql;
--- This function formats EXPLAIN output to conform to how PG17 EXPLAIN shows
--- scalar subquery outputs if the pg version is less than 17 (*). When 17
--- becomes the minimum supported pgversion this function can be retired.
---
--- (*) https://git.postgresql.org/gitweb/?p=postgresql.git;a=commitdiff;h=fd0398fcb
-CREATE OR REPLACE FUNCTION explain_with_pg17_initplan_format(explain_command text, out query_plan text)
-RETURNS SETOF TEXT AS $$
-DECLARE
-  pgversion int = 0;
-BEGIN
-  pgversion = substring(version(), '\d+')::int ;
-  FOR query_plan IN execute explain_command LOOP
-    IF pgversion < 17 THEN
-      -- Two types of format changes are needed:
-      -- 1) 'Init Plan 1 (returns $0)' becomes just 'Init Plan 1'
-      -- 2) 'foo = $0' becomes 'foo = (InitPlan 1).col1'
-      IF query_plan ~ 'InitPlan \d \(returns' THEN
-    	  query_plan = regexp_replace(query_plan, '\(returns \$\d\)', '', 'g');
-      ELSIF query_plan ~ '\$\d' THEN
-        -- This line contains at least one InitPlan reference
-        -- Replace it to have PG17 style InitPlan references
-	      query_plan = public.initplan_references_to_pg17(query_plan);
-      END IF;
-    END IF;
-    RETURN NEXT;
-  END LOOP;
-END; $$ language plpgsql;
--- This function formats EXPLAIN output to conform to how pg <= 16 EXPLAIN
--- shows ANY <subquery> in an expression the pg version >= 17. When 17 is
--- the minimum supported pgversion this function can be retired. The commit
--- that changed how ANY <subquery> exrpressions appear in EXPLAIN is:
--- https://git.postgresql.org/gitweb/?p=postgresql.git;a=commitdiff;h=fd0398fcb
-CREATE OR REPLACE FUNCTION explain_with_pg16_subplan_format(explain_command text, out query_plan text)
-RETURNS SETOF TEXT AS $$
-DECLARE
-  pgversion int = 0;
-BEGIN
-  pgversion = substring(version(), '\d+')::int ;
-  FOR query_plan IN execute explain_command LOOP
-    IF pgversion >= 17 THEN
-      IF query_plan ~ 'SubPlan \d+\).col' THEN
-    	  query_plan = regexp_replace(query_plan, '\(ANY \(\w+ = \(SubPlan (\d+)\).col1\)\)', '(SubPlan \1)', 'g');
-      END IF;
-    END IF;
-    RETURN NEXT;
-  END LOOP;
-END; $$ language plpgsql;
 -- To produce stable regression test output, it's usually necessary to
 -- ignore details such as exact costs or row counts.  These filter
 -- functions replace changeable output details with fixed strings.

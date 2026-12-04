@@ -98,7 +98,7 @@ double DistributedDeadlockDetectionTimeoutFactor = 2.0;
 int Recover2PCInterval = 60000;
 int DeferShardDeleteInterval = 15000;
 int BackgroundTaskQueueCheckInterval = 5000;
-int MaxBackgroundTaskExecutors = 1;
+int MaxBackgroundTaskExecutors = 8;
 char *MainDb = "";
 
 /* config variables for metadata sync timeout */
@@ -609,7 +609,21 @@ CitusMaintenanceDaemonMain(Datum main_arg)
 				 */
 				lastRecoveryTime = GetCurrentTimestamp();
 
-				recoveredTransactionCount = RecoverTwoPhaseCommits();
+				/*
+				 * Another session holding the recovery lock is either running
+				 * recovery or, like citus_remove_node(), deleting recovery
+				 * records until it commits. Retry at the next interval instead
+				 * of blocking deadlock detection and the other daemon tasks.
+				 */
+				if (ConditionalLockTransactionRecovery(ShareUpdateExclusiveLock))
+				{
+					recoveredTransactionCount = RecoverTwoPhaseCommits();
+				}
+				else
+				{
+					ereport(DEBUG1, (errmsg("could not lock transaction recovery, "
+											"skipping 2PC recovery")));
+				}
 			}
 
 			CommitTransactionCommand();
@@ -925,9 +939,10 @@ MaintenanceDaemonShmemInit(void)
 
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
+	Size maintenanceDaemonControlSize = sizeof(MaintenanceDaemonControlData);
 	MaintenanceDaemonControl =
 		(MaintenanceDaemonControlData *) ShmemInitStruct("Citus Maintenance Daemon",
-														 MaintenanceDaemonShmemSize(),
+														 maintenanceDaemonControlSize,
 														 &alreadyInitialized);
 
 	/*
@@ -936,10 +951,9 @@ MaintenanceDaemonShmemInit(void)
 	 */
 	if (!alreadyInitialized)
 	{
-		MaintenanceDaemonControl->trancheId = LWLockNewTrancheId();
 		MaintenanceDaemonControl->lockTrancheName = "Citus Maintenance Daemon";
-		LWLockRegisterTranche(MaintenanceDaemonControl->trancheId,
-							  MaintenanceDaemonControl->lockTrancheName);
+		MaintenanceDaemonControl->trancheId =
+			LWLockNewTrancheIdCompat(MaintenanceDaemonControl->lockTrancheName);
 
 		LWLockInitialize(&MaintenanceDaemonControl->lock,
 						 MaintenanceDaemonControl->trancheId);

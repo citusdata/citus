@@ -48,7 +48,8 @@ typedef enum AdvisoryLocktagClass
 	ADV_LOCKTAG_CLASS_CITUS_REBALANCE_PLACEMENT_COLOCATION = 13,
 	ADV_LOCKTAG_CLASS_CITUS_BACKGROUND_TASK = 14,
 	ADV_LOCKTAG_CLASS_CITUS_GLOBAL_DDL_SERIALIZATION = 15,
-	ADV_LOCKTAG_CLASS_CITUS_SHARD_MOVE = 16
+	ADV_LOCKTAG_CLASS_CITUS_SHARD_MOVE = 16,
+	ADV_LOCKTAG_CLASS_CITUS_SHARD_TRANSFER_NODE = 17
 } AdvisoryLocktagClass;
 
 /* CitusOperations has constants for citus operations */
@@ -115,6 +116,16 @@ typedef enum CitusOperations
 							 (uint32) (colocationOrTableId), \
 							 ADV_LOCKTAG_CLASS_CITUS_REBALANCE_PLACEMENT_COLOCATION)
 
+/* reuse advisory lock, but with different, unused field 4 (17)
+ * Also it has the database hardcoded to MyDatabaseId, to ensure the locks
+ * are local to each database */
+#define SET_LOCKTAG_SHARD_TRANSFER_NODE(tag, groupId) \
+		SET_LOCKTAG_ADVISORY(tag, \
+							 MyDatabaseId, \
+							 (uint32) 0, \
+							 (uint32) (groupId), \
+							 ADV_LOCKTAG_CLASS_CITUS_SHARD_TRANSFER_NODE)
+
 
 /* advisory lock for citus operations, also it has the database hardcoded to MyDatabaseId,
  * to ensure the locks are local to each database */
@@ -170,7 +181,7 @@ IsNodeWideObjectClass(ObjectClass objectClass)
 	 * If new object classes are added and none of them are node-wide, then update
 	 * this assertion check based on latest supported major Postgres version.
 	 */
-	StaticAssertStmt(PG_MAJORVERSION_NUM <= 18,
+	StaticAssertStmt(PG_MAJORVERSION_NUM <= 19,
 					 "better to check if any of newly added ObjectClass'es are node-wide")
 	;
 
@@ -234,6 +245,7 @@ enum DistLockConfigs
 
 /* Lock shard/relation metadata for safe modifications */
 extern void LockShardDistributionMetadata(int64 shardId, LOCKMODE lockMode);
+extern void SetLocktagForShardDistributionMetadata(int64 shardId, LOCKTAG *tag);
 extern void EnsureShardOwner(uint64 shardId, bool missingOk);
 extern void LockShardListMetadataOnWorkers(LOCKMODE lockmode, List *shardIntervalList);
 extern void BlockWritesToShardList(List *shardList);
@@ -248,14 +260,17 @@ extern void LockShardResource(uint64 shardId, LOCKMODE lockmode);
 /* Lock a co-location group */
 extern void LockColocationId(int colocationId, LOCKMODE lockMode);
 extern void UnlockColocationId(int colocationId, LOCKMODE lockMode);
+extern char * LockColocationIdCommand(int colocationId, LOCKMODE lockMode);
 
 /* Lock multiple shards for safe modification */
 extern void LockShardListMetadata(List *shardIntervalList, LOCKMODE lockMode);
 extern void LockShardListMetadataOnWorkers(LOCKMODE lockmode, List *shardIntervalList);
 extern void LockShardsInPlacementListMetadata(List *shardPlacementList,
 											  LOCKMODE lockMode);
+extern LOCKMODE IntToLockMode(int mode);
 
 extern void LockTransactionRecovery(LOCKMODE lockMode);
+extern bool ConditionalLockTransactionRecovery(LOCKMODE lockMode);
 
 extern void SerializeNonCommutativeWrites(List *shardIntervalList, LOCKMODE lockMode);
 extern void LockRelationShardResources(List *relationShardList, LOCKMODE lockMode);

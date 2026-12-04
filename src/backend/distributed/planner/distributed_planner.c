@@ -15,7 +15,9 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 
+#include "access/attmap.h"
 #include "access/htup_details.h"
+#include "access/table.h"
 #include "access/xact.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
@@ -32,10 +34,12 @@
 #include "parser/parse_relation.h"
 #include "parser/parse_type.h"
 #include "parser/parsetree.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -50,6 +54,7 @@
 #include "distributed/commands.h"
 #include "distributed/coordinator_protocol.h"
 #include "distributed/cte_inline.h"
+#include "distributed/deparse_shard_query.h"
 #include "distributed/distributed_planner.h"
 #include "distributed/function_call_delegation.h"
 #include "distributed/insert_select_planner.h"
@@ -81,9 +86,39 @@ static uint64 NextPlanId = 1;
 /* keep track of planner call stack levels */
 int PlannerLevel = 0;
 
+static void PostPGPlanNormalization(Query *originalQuery, Query *query);
+
+#if PG_VERSION_NUM >= PG_VERSION_16
+typedef struct RemovedOuterJoinContext
+{
+	Bitmapset *referencedIdentities;
+	List *rangeTableList;
+	Bitmapset *removedIdentities;
+} RemovedOuterJoinContext;
+
+static bool CollectReferencedRelationIdentities(Node *node, Bitmapset **identities);
+static bool ReplaceRemovedOuterJoinRelations(Node *node,
+											 RemovedOuterJoinContext *context);
+static Bitmapset * RemovedOuterJoinRelationIndexes(Node *node, Query *query,
+												   RemovedOuterJoinContext *context,
+												   bool nullable);
+static bool ReplaceRemovedOuterJoinRelationCopies(Node *node,
+												  Bitmapset *removedIdentities);
+static void ConvertRemovedOuterJoinRelation(Query *query, Index rteIndex);
+#if PG_VERSION_NUM >= PG_VERSION_19
+static Node * RemapRemovedOuterJoinVar(const Var *var,
+									   replace_rte_variables_context *context);
+#else
+static Node * RemapRemovedOuterJoinVar(Var *var,
+									   replace_rte_variables_context *context);
+#endif
+static void RemapRemovedOuterJoinColumns(Node *node, Query *query, Index rteIndex,
+										 AttrMap *attributeMap);
+#endif
+
 static bool ListContainsDistributedTableRTE(List *rangeTableList,
 											bool *maybeHasForeignDistributedTable);
-static bool PlanContainsDistributedSubPlanRTE(List *subPlanList);
+static bool PlanContainsDistributedSubPlanRTE(DistributedPlanningContext *planContext);
 static PlannedStmt * CreateDistributedPlannedStmt(DistributedPlanningContext *
 												  planContext);
 static PlannedStmt * InlineCtesAndCreateDistributedPlannedStmt(uint64 planId,
@@ -94,7 +129,8 @@ static PlannedStmt * TryCreateDistributedPlannedStmt(PlannedStmt *localPlan,
 													 Query *query, ParamListInfo
 													 boundParams,
 													 PlannerRestrictionContext *
-													 plannerRestrictionContext);
+													 plannerRestrictionContext,
+													 int cursorOptions);
 static DeferredErrorMessage * DeferErrorIfPartitionTableNotSingleReplicated(Oid
 																			relationId);
 
@@ -109,6 +145,7 @@ static PlannedStmt * FinalizeNonRouterPlan(PlannedStmt *localPlan,
 static PlannedStmt * FinalizeRouterPlan(PlannedStmt *localPlan, CustomScan *customScan);
 static AppendRelInfo * FindTargetAppendRelInfo(PlannerInfo *root, int relationRteIndex);
 static List * makeTargetListFromCustomScanList(List *custom_scan_tlist);
+static void DisableTrackingQueryCountersForPlanTree(struct Plan *planTree);
 static List * makeCustomScanTargetlistFromExistingTargetList(List *existingTargetlist);
 static int32 BlessRecordExpressionList(List *exprs);
 static void CheckNodeIsDumpable(Node *node);
@@ -133,8 +170,7 @@ static void PopPlannerRestrictionContext(void);
 static void ResetPlannerRestrictionContext(PlannerRestrictionContext *
 										   plannerRestrictionContext);
 static PlannedStmt * PlanFastPathDistributedStmt(DistributedPlanningContext *planContext);
-static PlannedStmt * PlanDistributedStmt(DistributedPlanningContext *planContext,
-										 int rteIdCounter);
+static PlannedStmt * PlanDistributedStmt(DistributedPlanningContext *planContext);
 static RTEListProperties * GetRTEListProperties(List *rangeTableList);
 static List * TranslatedVars(PlannerInfo *root, int relationIndex);
 static void WarnIfListHasForeignDistributedTable(List *rangeTableList);
@@ -155,7 +191,12 @@ PlannedStmt *
 distributed_planner(Query *parse,
 					const char *query_string,
 					int cursorOptions,
+#if PG_VERSION_NUM >= PG_VERSION_19
+					ParamListInfo boundParams,
+					struct ExplainState *es)
+#else
 					ParamListInfo boundParams)
+#endif
 {
 	bool needsDistributedPlanning = false;
 	bool fastPathRouterQuery = false;
@@ -276,6 +317,25 @@ distributed_planner(Query *parse,
 			planContext.plan = standard_planner(planContext.query, NULL,
 												planContext.cursorOptions,
 												planContext.boundParams);
+#if PG_VERSION_NUM >= PG_VERSION_19
+
+			/* PG19 join removal edits the jointree that Citus plans below. */
+			if (needsDistributedPlanning &&
+				list_length(UsedTableEntryList(planContext.query)) < list_length(
+					UsedTableEntryList(planContext.originalQuery)))
+			{
+				planContext.query->jointree =
+					copyObject(planContext.originalQuery->jointree);
+			}
+#endif
+			if (needsDistributedPlanning)
+			{
+				/* PostgreSQL may have inlined additional relation RTEs. */
+				AssignRTEIdentities(ExtractRangeTableEntryList(planContext.query),
+									rteIdCounter);
+				PostPGPlanNormalization(planContext.originalQuery, planContext.query);
+			}
+
 #if PG_VERSION_NUM >= PG_VERSION_18
 			if (needsDistributedPlanning)
 			{
@@ -292,7 +352,7 @@ distributed_planner(Query *parse,
 
 			if (needsDistributedPlanning)
 			{
-				result = PlanDistributedStmt(&planContext, rteIdCounter);
+				result = PlanDistributedStmt(&planContext);
 			}
 			else if ((result = TryToDelegateFunctionCall(&planContext)) == NULL)
 			{
@@ -435,8 +495,9 @@ ListContainsDistributedTableRTE(List *rangeTableList,
 
 
 /*
- * PlanContainsDistributedSubPlanRTE checks whether any of the subplans in the given
- * subPlanList is a Read Intermediate Result function scan.
+ * PlanContainsDistributedSubPlanRTE checks whether any of the subplans in the
+ * plan context's PlannedStmt->subplans list is a Read Intermediate Result
+ * function scan.
  *
  * It is used by the check after standard_planner() to determine whether the plan
  * still requires distributed planning; in addition to checking the range table for
@@ -445,13 +506,25 @@ ListContainsDistributedTableRTE(List *rangeTableList,
  * that distributed planning is required.
  */
 static bool
-PlanContainsDistributedSubPlanRTE(List *subPlanList)
+PlanContainsDistributedSubPlanRTE(DistributedPlanningContext *planContext)
 {
+	/*
+	 * We iterate over planContext->plan->subplans, which is PostgreSQL's
+	 * PlannedStmt->subplans list. PostgreSQL's setrefs.c (set_plan_references)
+	 * resolves AlternativeSubPlan nodes by picking one alternative and setting
+	 * the discarded subplan entries to NULL. We must therefore skip NULL entries.
+	 */
+	List *subPlanList = planContext->plan->subplans;
 	ListCell *subPlanCell = NULL;
 
 	foreach(subPlanCell, subPlanList)
 	{
 		Node *planRoot = (Node *) lfirst(subPlanCell);
+
+		if (planRoot == NULL)
+		{
+			continue;
+		}
 
 		if (!IsA(planRoot, FunctionScan))
 		{
@@ -726,13 +799,9 @@ PlanFastPathDistributedStmt(DistributedPlanningContext *planContext)
  * planner.
  */
 static PlannedStmt *
-PlanDistributedStmt(DistributedPlanningContext *planContext,
-					int rteIdCounter)
+PlanDistributedStmt(DistributedPlanningContext *planContext)
 {
-	/* may've inlined new relation rtes */
 	List *rangeTableList = ExtractRangeTableEntryList(planContext->query);
-	rteIdCounter = AssignRTEIdentities(rangeTableList, rteIdCounter);
-
 
 	PlannedStmt *result = CreateDistributedPlannedStmt(planContext);
 
@@ -852,7 +921,8 @@ CreateDistributedPlannedStmt(DistributedPlanningContext *planContext)
 	distributedPlan->planId = planId;
 
 	/* create final plan by combining local plan with distributed plan */
-	resultPlan = FinalizePlan(planContext->plan, distributedPlan);
+	resultPlan = FinalizePlan(planContext->plan, distributedPlan,
+							  planContext->cursorOptions);
 
 	/*
 	 * As explained above, force planning costs to be unrealistically high if
@@ -901,7 +971,9 @@ InlineCtesAndCreateDistributedPlannedStmt(uint64 planId,
 														  planContext->query,
 														  planContext->boundParams,
 														  planContext->
-														  plannerRestrictionContext);
+														  plannerRestrictionContext,
+														  planContext->
+														  cursorOptions);
 
 	return result;
 }
@@ -917,7 +989,8 @@ static PlannedStmt *
 TryCreateDistributedPlannedStmt(PlannedStmt *localPlan,
 								Query *originalQuery,
 								Query *query, ParamListInfo boundParams,
-								PlannerRestrictionContext *plannerRestrictionContext)
+								PlannerRestrictionContext *plannerRestrictionContext,
+								int cursorOptions)
 {
 	MemoryContext savedContext = CurrentMemoryContext;
 	PlannedStmt *result = NULL;
@@ -929,6 +1002,7 @@ TryCreateDistributedPlannedStmt(PlannedStmt *localPlan,
 	planContext->originalQuery = originalQuery;
 	planContext->query = query;
 	planContext->plannerRestrictionContext = plannerRestrictionContext;
+	planContext->cursorOptions = cursorOptions;
 
 
 	PG_TRY();
@@ -1207,6 +1281,8 @@ CreateDistributedPlan(uint64 planId, bool allowRecursivePlanning, Query *origina
 
 		standard_planner(newQuery, NULL, 0, boundParams);
 
+		PostPGPlanNormalization(originalQuery, newQuery);
+
 		/* overwrite the old transformed query with the new transformed query */
 		*query = *newQuery;
 
@@ -1425,9 +1501,7 @@ GetDistributedPlan(CustomScan *customScan)
 
 	CheckNodeCopyAndSerialization(node);
 
-	DistributedPlan *distributedPlan = (DistributedPlan *) node;
-
-	return distributedPlan;
+	return (DistributedPlan *) node;
 }
 
 
@@ -1436,7 +1510,8 @@ GetDistributedPlan(CustomScan *customScan)
  * which can be run by the PostgreSQL executor.
  */
 PlannedStmt *
-FinalizePlan(PlannedStmt *localPlan, DistributedPlan *distributedPlan)
+FinalizePlan(PlannedStmt *localPlan, DistributedPlan *distributedPlan,
+			 int cursorOptions)
 {
 	PlannedStmt *finalPlan = NULL;
 	CustomScan *customScan = makeNode(CustomScan);
@@ -1455,6 +1530,12 @@ FinalizePlan(PlannedStmt *localPlan, DistributedPlan *distributedPlan)
 		case MULTI_EXECUTOR_ADAPTIVE:
 		{
 			customScan->methods = &AdaptiveExecutorCustomScanMethods;
+			break;
+		}
+
+		case MULTI_EXECUTOR_SORTED_MERGE:
+		{
+			customScan->methods = &SortedMergeCustomScanMethods;
 			break;
 		}
 
@@ -1497,8 +1578,8 @@ FinalizePlan(PlannedStmt *localPlan, DistributedPlan *distributedPlan)
 
 	customScan->custom_private = list_make1(distributedPlanData);
 
-	/* necessary to avoid extra Result node in PG15 */
-	customScan->flags = CUSTOMPATH_SUPPORT_BACKWARD_SCAN | CUSTOMPATH_SUPPORT_PROJECTION;
+	/* CUSTOMPATH_SUPPORT_PROJECTION avoids an extra Result node in PG15+ */
+	customScan->flags = CUSTOMPATH_SUPPORT_PROJECTION;
 
 	/*
 	 * Fast path queries cannot have any subplans by definition, so skip
@@ -1523,6 +1604,21 @@ FinalizePlan(PlannedStmt *localPlan, DistributedPlan *distributedPlan)
 	else
 	{
 		finalPlan = FinalizeRouterPlan(localPlan, customScan);
+	}
+
+	/*
+	 * For SCROLL cursors, wrap the plan in a Material node so that backward
+	 * scan works correctly with batched execution. PG's standard_planner()
+	 * already added a Material node, but Citus discarded the entire plan tree
+	 * above and replaced it with a CustomScan. Re-apply it here.
+	 *
+	 * Material is lazy (non-blocking): it fetches one tuple at a time from the
+	 * child and appends it to its own tuplestore, so batching is preserved.
+	 */
+	if ((cursorOptions & CURSOR_OPT_SCROLL) &&
+		!ExecSupportsBackwardScan(finalPlan->planTree))
+	{
+		finalPlan->planTree = materialize_finished_plan(finalPlan->planTree);
 	}
 
 	return finalPlan;
@@ -1699,6 +1795,64 @@ makeTargetListFromCustomScanList(List *custom_scan_tlist)
 		resno++;
 	}
 	return targetList;
+}
+
+
+/*
+ * DisableTrackingQueryCountersForPlannedStmt takes a PlannedStmt and
+ * disables tracking query counters for the distributed parts of the plan.
+ */
+void
+DisableTrackingQueryCountersForPlannedStmt(PlannedStmt *plannedStmt)
+{
+	DisableTrackingQueryCountersForPlanTree(plannedStmt->planTree);
+}
+
+
+/*
+ * DisableTrackingQueryCountersForPlanTree takes a plan tree and
+ * disables tracking query counters for it if it's a distributed plan
+ * and its distributed children recursively.
+ *
+ * Note that today none of the callers provide a plan tree with subplans
+ * at any level, so we throw an error if we find any subplans to avoid
+ * unnecessary implementation.
+ */
+static void
+DisableTrackingQueryCountersForPlanTree(struct Plan *planTree)
+{
+	/* we don't expect very deep plan trees but let's be on the safe side */
+	CHECK_FOR_INTERRUPTS();
+	check_stack_depth();
+
+	if (planTree == NULL)
+	{
+		return;
+	}
+
+	DisableTrackingQueryCountersForPlanTree(planTree->lefttree);
+	DisableTrackingQueryCountersForPlanTree(planTree->righttree);
+
+	if (!IsCitusCustomScan(planTree))
+	{
+		return;
+	}
+
+	DistributedPlan *distPlan = GetDistributedPlan((CustomScan *) planTree);
+	distPlan->disableTrackingQueryCounters = true;
+
+	if (distPlan->selectPlanForModifyViaCoordinatorOrRepartition)
+	{
+		DisableTrackingQueryCountersForPlanTree(distPlan->
+												selectPlanForModifyViaCoordinatorOrRepartition
+												->planTree);
+	}
+
+	if (list_length(distPlan->subPlanList) > 0 ||
+		list_length(distPlan->usedSubPlanNodeList) > 0)
+	{
+		ereport(ERROR, (errmsg("unexpected subplans in distributed plan")));
+	}
 }
 
 
@@ -2202,6 +2356,27 @@ multi_get_relation_info_hook(PlannerInfo *root, Oid relationObjectId, bool inhpa
 }
 
 
+#if PG_VERSION_NUM >= PG_VERSION_19
+
+/*
+ * multi_build_simple_rel_hook is the PG19 replacement for the removed
+ * get_relation_info_hook. It runs at the end of build_simple_rel() with the
+ * RelOptInfo (indexlist included) already populated, and delegates to
+ * multi_get_relation_info_hook to keep the partitioned-index filtering
+ * behaviour identical across versions.
+ */
+void
+multi_build_simple_rel_hook(PlannerInfo *root, RelOptInfo *rel,
+							RangeTblEntry *rte)
+{
+	/* the delegate ignores these args; it re-derives the RTE from rel->relid */
+	multi_get_relation_info_hook(root, InvalidOid, false, rel);
+}
+
+
+#endif
+
+
 /*
  * TranslatedVars deep copies the translated vars for the given relation index
  * if there is any append rel list.
@@ -2551,6 +2726,8 @@ CreateAndPushPlannerRestrictionContext(DistributedPlanningContext *planContext,
 			fastPathRestrictionContext->distributionKeyValue;
 		plannersFastPathCtx->distributionKeyHasParam =
 			fastPathRestrictionContext->distributionKeyHasParam;
+		plannersFastPathCtx->distributionKeyParamId =
+			fastPathRestrictionContext->distributionKeyParamId;
 		plannersFastPathCtx->delayFastPathPlanning =
 			fastPathRestrictionContext->delayFastPathPlanning;
 	}
@@ -2894,13 +3071,11 @@ CheckPostPlanDistribution(DistributedPlanningContext *planContext, bool
 		Node *origQuals = origQuery->jointree->quals;
 		Node *plannedQuals = plannedQuery->jointree->quals;
 
-		#if PG_VERSION_NUM >= PG_VERSION_17
 		if (IsMergeQuery(origQuery))
 		{
 			origQuals = origQuery->mergeJoinCondition;
 			plannedQuals = plannedQuery->mergeJoinCondition;
 		}
-		#endif
 
 		/*
 		 * If the WHERE quals have been eliminated by the Postgres planner, possibly
@@ -2916,7 +3091,7 @@ CheckPostPlanDistribution(DistributedPlanningContext *planContext, bool
 			/* ..or a distributed subplan */
 			planHasDistribution = planHasDistribution ||
 								  PlanContainsDistributedSubPlanRTE(
-				planContext->plan->subplans);
+				planContext);
 
 			/*
 			 * The plan has a distributed relation, so we know for sure that
@@ -2971,6 +3146,327 @@ DisableSelfJoinElimination(void)
 					  (superuser() ? PGC_SUSET : PGC_USERSET), PGC_S_SESSION,
 					  GUC_ACTION_LOCAL, true, 0, false);
 	return NestLevel;
+}
+
+
+#endif
+
+
+/*
+ * Reconcile the original query with PostgreSQL's join removal before resuming
+ * distributed planning. Relations introduced by PostgreSQL must have identities.
+ */
+static void
+PostPGPlanNormalization(Query *originalQuery, Query *query)
+{
+#if PG_VERSION_NUM >= PG_VERSION_16
+	if (originalQuery->commandType == CMD_SELECT)
+	{
+		RemovedOuterJoinContext context = { 0 };
+		context.rangeTableList = ExtractRangeTableEntryList(query);
+		CollectReferencedRelationIdentities((Node *) query,
+											&context.referencedIdentities);
+		ReplaceRemovedOuterJoinRelations((Node *) originalQuery, &context);
+		if (!bms_is_empty(context.removedIdentities))
+		{
+			ReplaceRemovedOuterJoinRelationCopies((Node *) query,
+												  context.removedIdentities);
+		}
+	}
+#endif
+}
+
+
+#if PG_VERSION_NUM >= PG_VERSION_16
+static bool
+CollectReferencedRelationIdentities(Node *node, Bitmapset **identities)
+{
+	if (node == NULL)
+	{
+		return false;
+	}
+
+	if (IsA(node, Query))
+	{
+		Query *query = (Query *) node;
+		List *indexes = NIL;
+		ExtractRangeTableIndexWalker((Node *) query->jointree, &indexes);
+
+		ListCell *cell = NULL;
+		foreach(cell, indexes)
+		{
+			RangeTblEntry *rte = rt_fetch(lfirst_int(cell), query->rtable);
+			if (rte->rtekind == RTE_RELATION)
+			{
+				*identities = bms_add_member(*identities, GetRTEIdentity(rte));
+			}
+		}
+
+		return query_tree_walker(query, CollectReferencedRelationIdentities,
+								 identities, 0);
+	}
+
+	return expression_tree_walker(node, CollectReferencedRelationIdentities, identities);
+}
+
+
+static bool
+ReplaceRemovedOuterJoinRelations(Node *node, RemovedOuterJoinContext *context)
+{
+	if (node == NULL)
+	{
+		return false;
+	}
+
+	if (IsA(node, Query))
+	{
+		Query *query = (Query *) node;
+		Bitmapset *rteIndexes = RemovedOuterJoinRelationIndexes((Node *) query->jointree,
+																query, context, false);
+		int rteIndex = -1;
+		while ((rteIndex = bms_next_member(rteIndexes, rteIndex)) >= 0)
+		{
+			ConvertRemovedOuterJoinRelation(query, rteIndex);
+		}
+		bms_free(rteIndexes);
+		return query_tree_walker(query, ReplaceRemovedOuterJoinRelations, context, 0);
+	}
+
+	return expression_tree_walker(node, ReplaceRemovedOuterJoinRelations, context);
+}
+
+
+/*
+ * PostgreSQL 16.16 can remove outer joins from the transformed jointree.
+ * The original tree is still used for deparsing and recursive planning. Keep
+ * its join structure and aliases, but replace eliminated distributed relations
+ * with empty subqueries so later planning cannot reintroduce them.
+ */
+static Bitmapset *
+RemovedOuterJoinRelationIndexes(Node *node, Query *query,
+								RemovedOuterJoinContext *context, bool nullable)
+{
+	Bitmapset *rteIndexes = NULL;
+	if (IsA(node, RangeTblRef) && nullable)
+	{
+		Index rteIndex = ((RangeTblRef *) node)->rtindex;
+		RangeTblEntry *rte = rt_fetch(rteIndex, query->rtable);
+		if (rte->rtekind == RTE_RELATION &&
+			IsCitusTableType(rte->relid, DISTRIBUTED_TABLE) &&
+			!bms_is_member(GetRTEIdentity(rte), context->referencedIdentities))
+		{
+			int identity = GetRTEIdentity(rte);
+			RangeTblEntry *transformedRte = NULL;
+
+			/* A missing relation may have been recursively planned, not eliminated. */
+			foreach_declared_ptr(transformedRte, context->rangeTableList)
+			{
+				if (transformedRte->rtekind == RTE_RELATION &&
+					GetRTEIdentity(transformedRte) == identity)
+				{
+					context->removedIdentities = bms_add_member(
+						context->removedIdentities, identity);
+					return bms_make_singleton(rteIndex);
+				}
+			}
+		}
+	}
+	else if (IsA(node, FromExpr))
+	{
+		Node *child = NULL;
+		foreach_declared_ptr(child, ((FromExpr *) node)->fromlist)
+		{
+			rteIndexes = bms_join(rteIndexes,
+								  RemovedOuterJoinRelationIndexes(child, query, context,
+																  nullable));
+		}
+	}
+	else if (IsA(node, JoinExpr))
+	{
+		JoinExpr *join = (JoinExpr *) node;
+
+		/*
+		 * A whole joined subtree can be on the nullable side of an outer join.
+		 * PostgreSQL can reduce a FULL join to LEFT or RIGHT before removing
+		 * it, so either side of a FULL join may have been eliminated.
+		 */
+		bool leftNullable = nullable || join->jointype == JOIN_RIGHT ||
+							join->jointype == JOIN_FULL;
+		bool rightNullable = nullable || join->jointype == JOIN_LEFT ||
+							 join->jointype == JOIN_FULL;
+		rteIndexes = RemovedOuterJoinRelationIndexes(join->larg, query, context,
+													 leftNullable);
+		rteIndexes = bms_join(rteIndexes,
+							  RemovedOuterJoinRelationIndexes(join->rarg, query, context,
+															  rightNullable));
+	}
+	return rteIndexes;
+}
+
+
+/*
+ * Replace the corresponding relations in PostgreSQL's transformed query.
+ * Re-fetch RTEs by index because reference remapping can copy the query.
+ */
+static bool
+ReplaceRemovedOuterJoinRelationCopies(Node *node, Bitmapset *removedIdentities)
+{
+	if (node == NULL)
+	{
+		return false;
+	}
+
+	if (IsA(node, Query))
+	{
+		Query *query = (Query *) node;
+		for (Index rteIndex = 1; rteIndex <= list_length(query->rtable); rteIndex++)
+		{
+			RangeTblEntry *rte = rt_fetch(rteIndex, query->rtable);
+			if (rte->rtekind == RTE_RELATION &&
+				bms_is_member(GetRTEIdentity(rte), removedIdentities))
+			{
+				ConvertRemovedOuterJoinRelation(query, rteIndex);
+			}
+		}
+		return query_tree_walker(query, ReplaceRemovedOuterJoinRelationCopies,
+								 removedIdentities, 0);
+	}
+
+	return expression_tree_walker(node, ReplaceRemovedOuterJoinRelationCopies,
+								  removedIdentities);
+}
+
+
+/*
+ * Construct a dense empty subquery and map physical attribute numbers to its
+ * output positions. Repair the containing query before replacing another RTE.
+ *
+ * Replacing a table with an empty subquery needs to remove dropped-column gaps;
+ * table attributes may occupy positions 2/3/4 while subquery outputs must be
+ * numbered 1/2/3. This function updates aliases, column references, and parent
+ * join mappings, preventing shifted names. Doing that repair here ensures that
+ * we produce a consistent query without having to modify PostgreSQL's versioned
+ * deparsers.
+ */
+static void
+ConvertRemovedOuterJoinRelation(Query *query, Index rteIndex)
+{
+	RangeTblEntry *rte = rt_fetch(rteIndex, query->rtable);
+	AttrMap *attributeMap = make_attrmap(list_length(rte->eref->colnames));
+	Relation relation = table_open(rte->relid, NoLock);
+	TupleDesc tupleDescriptor = RelationGetDescr(relation);
+	List *columnNames = NIL;
+
+	Assert(attributeMap->maplen <= tupleDescriptor->natts);
+	for (int attributeIndex = 0; attributeIndex < attributeMap->maplen; attributeIndex++)
+	{
+		if (!TupleDescAttr(tupleDescriptor, attributeIndex)->attisdropped)
+		{
+			columnNames = lappend(columnNames,
+								  list_nth(rte->eref->colnames, attributeIndex));
+			attributeMap->attnums[attributeIndex] = list_length(columnNames);
+		}
+	}
+	table_close(relation, NoLock);
+
+	ConvertRteToSubqueryWithEmptyResult(rte);
+
+	/* A stored query need not include subsequently added table columns. */
+	rte->subquery->targetList = list_truncate(rte->subquery->targetList,
+											  list_length(columnNames));
+	int resno = 0;
+	TargetEntry *targetEntry = NULL;
+	foreach_declared_ptr(targetEntry, rte->subquery->targetList)
+	{
+		targetEntry->resno = ++resno;
+	}
+	rte->eref->colnames = columnNames;
+	rte->alias->colnames = copyObject(columnNames);
+
+	/*
+	 * Remap even without dropped-column gaps: whole-row and system-column
+	 * Vars must become NULL constants, since an empty subquery cannot supply them.
+	 */
+	Query *remappedQuery = (Query *) replace_rte_variables((Node *) query, rteIndex, 0,
+														   RemapRemovedOuterJoinVar,
+														   attributeMap, NULL);
+	*query = *remappedQuery;
+	RemapRemovedOuterJoinColumns((Node *) query->jointree, query, rteIndex, attributeMap);
+	free_attrmap(attributeMap);
+}
+
+
+static Node *
+#if PG_VERSION_NUM >= PG_VERSION_19
+RemapRemovedOuterJoinVar(const Var *var, replace_rte_variables_context *context)
+#else
+RemapRemovedOuterJoinVar(Var * var, replace_rte_variables_context * context)
+#endif
+{
+	AttrMap *attributeMap = context->callback_arg;
+
+	/* An empty relation cannot supply a whole row or a system column. */
+	if (var->varattno <= 0)
+	{
+		return (Node *) makeNullConst(var->vartype, var->vartypmod, var->varcollid);
+	}
+
+	if (var->varattno > attributeMap->maplen ||
+		attributeMap->attnums[var->varattno - 1] == 0)
+	{
+		elog(ERROR, "unexpected attribute number %d in removed outer join relation",
+			 var->varattno);
+	}
+
+	Var *mappedVar = (Var *) copyObject(var);
+	mappedVar->varattno = attributeMap->attnums[var->varattno - 1];
+	if (mappedVar->varnosyn == var->varno)
+	{
+		mappedVar->varattnosyn = mappedVar->varattno;
+	}
+	return (Node *) mappedVar;
+}
+
+
+static void
+RemapRemovedOuterJoinColumns(Node *node, Query *query, Index rteIndex,
+							 AttrMap *attributeMap)
+{
+	if (IsA(node, FromExpr))
+	{
+		Node *child = NULL;
+		foreach_declared_ptr(child, ((FromExpr *) node)->fromlist)
+		{
+			RemapRemovedOuterJoinColumns(child, query, rteIndex, attributeMap);
+		}
+	}
+	else if (IsA(node, JoinExpr))
+	{
+		JoinExpr *join = (JoinExpr *) node;
+		List *columnNumbers = NIL;
+		if (IsA(join->larg, RangeTblRef) &&
+			((RangeTblRef *) join->larg)->rtindex == rteIndex)
+		{
+			RangeTblEntry *joinRte = rt_fetch(join->rtindex, query->rtable);
+			columnNumbers = joinRte->joinleftcols;
+		}
+		else if (IsA(join->rarg, RangeTblRef) &&
+				 ((RangeTblRef *) join->rarg)->rtindex == rteIndex)
+		{
+			RangeTblEntry *joinRte = rt_fetch(join->rtindex, query->rtable);
+			columnNumbers = joinRte->joinrightcols;
+		}
+
+		ListCell *cell = NULL;
+		foreach(cell, columnNumbers)
+		{
+			int attributeNumber = lfirst_int(cell);
+			Assert(attributeNumber > 0 && attributeNumber <= attributeMap->maplen);
+			lfirst_int(cell) = attributeMap->attnums[attributeNumber - 1];
+		}
+		RemapRemovedOuterJoinColumns(join->larg, query, rteIndex, attributeMap);
+		RemapRemovedOuterJoinColumns(join->rarg, query, rteIndex, attributeMap);
+	}
 }
 
 

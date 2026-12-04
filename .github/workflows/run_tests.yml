@@ -1,4 +1,6 @@
 name: Run Tests
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 on:
   workflow_call:
     inputs:
@@ -30,6 +32,10 @@ on:
         required: false
         type: string
         default: ""
+      n_1_mode:
+        required: false
+        type: string
+        default: ""
     secrets:
       codecov_token:
         required: false
@@ -42,7 +48,7 @@ jobs:
       matrix:
         pg_version: ${{ fromJson(inputs.pg_versions) }}
         make: ${{ fromJson(inputs.make_targets) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
       image: "${{ inputs.image_name }}:${{ matrix.pg_version.full }}${{ inputs.image_suffix }}"
       options: >-
@@ -51,17 +57,20 @@ jobs:
         --cap-add=SYS_NICE
         --security-opt seccomp=unconfined
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: "./.github/actions/setup_extension"
+      - name: Fix PostgreSQL library permissions for symlink setup
+        if: ${{ inputs.citus_libdir != '' }}
+        run: chmod -R a+w /usr/lib/postgresql/${{ matrix.pg_version.major }}/lib/
       - name: Run Test
-        run: CITUSVERSION=${{ inputs.citus_version }} CITUSLIBDIR=${{ inputs.citus_libdir }} gosu circleci make -C src/test/${{ inputs.suite }} ${{ matrix.make }}
+        run: CITUSVERSION=${{ inputs.citus_version }} CITUSLIBDIR=${{ inputs.citus_libdir }} N_1_MODE=${{ inputs.n_1_mode }} gosu circleci make -C src/test/${{ inputs.suite }} ${{ matrix.make }}
         timeout-minutes: 20
       - uses: "./.github/actions/save_logs_and_results"
         if: always()
         with:
-          folder: ${{ matrix.pg_version.major }}_${{ matrix.make }}${{ inputs.citus_version && format('_{0}', inputs.citus_version) || '' }}${{ inputs.citus_libdir_label && format('_{0}', inputs.citus_libdir_label) || '' }}
+          folder: ${{ matrix.pg_version.major }}_${{ matrix.make }}${{ inputs.citus_version && format('_{0}', inputs.citus_version) || '' }}${{ inputs.citus_libdir_label && format('_{0}', inputs.citus_libdir_label) || '' }}${{ inputs.n_1_mode && format('_{0}', inputs.n_1_mode) || '' }}
       - uses: "./.github/actions/upload_coverage"
         if: always()
         with:
-          flags: ${{ env.PG_MAJOR }}_${{ inputs.suite }}_${{ matrix.make }}
+          flags: ${{ env.PG_MAJOR }}_${{ inputs.suite }}_${{ matrix.make }}${{ inputs.citus_version && format('_{0}', inputs.citus_version) || '' }}${{ inputs.citus_libdir_label && format('_{0}', inputs.citus_libdir_label) || '' }}${{ inputs.n_1_mode && format('_{0}', inputs.n_1_mode) || '' }}
           codecov_token: ${{ secrets.codecov_token }}

@@ -766,7 +766,7 @@ SELECT distribution_argument_index, colocationid, force_delegation FROM pg_catal
 
 
 -- Show that causing circular dependency via functions and default values are not allowed
-CREATE TABLE table_1_for_circ_dep(id int);
+CREATE TABLE table_1_for_circ_dep(id int, col_2 int);
 select create_distributed_table('table_1_for_circ_dep','id');
 
 CREATE OR REPLACE FUNCTION func_1_for_circ_dep(col_1 table_1_for_circ_dep)
@@ -789,8 +789,11 @@ return 1;
 END;
 $$;
 
--- It should error out due to circular dependency
-ALTER TABLE table_1_for_circ_dep ADD COLUMN col_2 int default func_2_for_circ_dep(NULL::table_2_for_circ_dep);
+-- It should error out due to circular dependency. Set the default on an existing
+-- column: PostgreSQL 17.12/18.7/19rc2 reject ADD COLUMN here before Citus can
+-- detect the cycle, because table_2_for_circ_dep's default uses this row type
+-- (CVE-2026-6460).
+ALTER TABLE table_1_for_circ_dep ALTER COLUMN col_2 SET DEFAULT func_2_for_circ_dep(NULL::table_2_for_circ_dep);
 
 
 -- Show that causing circular dependency via functions and constraints are not allowed
@@ -860,6 +863,16 @@ CREATE FUNCTION func_with_support_2(int, int) RETURNS bool
   AS $$int4eq$$;
 
 ALTER FUNCTION func_with_support_2(int, int) SUPPORT generate_series_int8_support;
+
+-- user-defined support functions must resolve on the workers too, even when the
+-- name is not schema qualified or needs quoting
+CREATE FUNCTION my_support(internal) RETURNS internal
+  LANGUAGE internal STRICT AS $$generate_series_int8_support$$;
+ALTER FUNCTION func_with_support_2(int, int) SUPPORT my_support;
+CREATE FUNCTION "Support Func"(internal) RETURNS internal
+  LANGUAGE internal STRICT AS $$generate_series_int8_support$$;
+ALTER FUNCTION func_with_support(int, int) SUPPORT "Support Func";
+SELECT result FROM run_command_on_workers($$SELECT string_agg(prosupport::regproc::text, ', ' ORDER BY proname) FROM pg_proc WHERE proname IN ('func_with_support', 'func_with_support_2')$$);
 
 RESET search_path;
 SET client_min_messages TO WARNING;

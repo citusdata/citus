@@ -14,6 +14,7 @@
 #include "utils/datum.h"
 
 #include "distributed/citus_nodefuncs.h"
+#include "distributed/citus_safe_lib.h"
 #include "distributed/listutils.h"
 #include "distributed/multi_server_executor.h"
 
@@ -98,9 +99,12 @@ copyJobInfo(Job *newnode, Job *from)
 	COPY_SCALAR_FIELD(subqueryPushdown);
 	COPY_SCALAR_FIELD(requiresCoordinatorEvaluation);
 	COPY_SCALAR_FIELD(deferredPruning);
+	COPY_SCALAR_FIELD(distributionKeyParamId);
 	COPY_NODE_FIELD(partitionKeyValue);
 	COPY_NODE_FIELD(localPlannedStatements);
 	COPY_SCALAR_FIELD(parametersInJobQueryResolved);
+	COPY_SCALAR_FIELD(colocationId);
+	COPY_NODE_FIELD(savedJobQueryForCaching);
 }
 
 
@@ -139,6 +143,9 @@ CopyNodeDistributedPlan(COPYFUNC_ARGS)
 	COPY_NODE_FIELD(planningError);
 
 	COPY_SCALAR_FIELD(sourceResultRepartitionColumnIndex);
+	COPY_SCALAR_FIELD(disableTrackingQueryCounters);
+
+	COPY_SCALAR_FIELD(useSortedMerge);
 }
 
 
@@ -355,6 +362,8 @@ CopyNodeTask(COPYFUNC_ARGS)
 	COPY_NODE_FIELD(rowValuesLists);
 	COPY_SCALAR_FIELD(partiallyLocalOrRemote);
 	COPY_SCALAR_FIELD(parametersInQueryStringResolved);
+	COPY_SCALAR_FIELD(preparedStatementPlanId);
+	COPY_NODE_FIELD(jobQueryForPrepare);
 	COPY_SCALAR_FIELD(tupleDest);
 	COPY_SCALAR_FIELD(queryCount);
 	COPY_SCALAR_FIELD(totalReceivedTupleData);
@@ -363,6 +372,8 @@ CopyNodeTask(COPYFUNC_ARGS)
 	COPY_SCALAR_FIELD(fetchedExplainAnalyzeExecutionDuration);
 	COPY_SCALAR_FIELD(isLocalTableModification);
 	COPY_SCALAR_FIELD(cannotBeExecutedInTransaction);
+	COPY_NODE_FIELD(partitionKeyValue);
+	COPY_SCALAR_FIELD(colocationId);
 }
 
 

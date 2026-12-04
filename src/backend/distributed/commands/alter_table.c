@@ -1354,23 +1354,24 @@ CreateTableConversion(TableConversionParameters *params)
 	}
 
 
+	Oid relam = relation->rd_rel->relam;
 	relation_close(relation, NoLock);
 	con->distributionKey =
 		BuildDistributionKeyFromColumnName(con->relationId, con->distributionColumn,
-										   NoLock);
+										   NoLock, false);
 
 	con->originalAccessMethod = NULL;
 	if (!PartitionedTable(con->relationId) && !IsForeignTable(con->relationId))
 	{
 		HeapTuple amTuple = SearchSysCache1(AMOID, ObjectIdGetDatum(
-												relation->rd_rel->relam));
+												relam));
 		if (!HeapTupleIsValid(amTuple))
 		{
 			ereport(ERROR, (errmsg("cache lookup failed for access method %d",
-								   relation->rd_rel->relam)));
+								   relam)));
 		}
 		Form_pg_am amForm = (Form_pg_am) GETSTRUCT(amTuple);
-		con->originalAccessMethod = NameStr(amForm->amname);
+		con->originalAccessMethod = pstrdup(NameStr(amForm->amname));
 		ReleaseSysCache(amTuple);
 	}
 
@@ -1525,7 +1526,9 @@ CreateCitusTableLike(TableConversionState *con)
 				.colocateWithTableName = quote_qualified_identifier(con->schemaName,
 																	con->relationName)
 			};
-			CreateSingleShardTable(con->newRelationId, colocationParam);
+			bool allowFromWorkers = false;
+			CreateSingleShardTable(con->newRelationId, colocationParam,
+								   allowFromWorkers);
 		}
 		else
 		{
@@ -2277,11 +2280,16 @@ ExecuteQueryViaSPI(char *query, int SPIOK)
 		ereport(ERROR, (errmsg("could not connect to SPI manager")));
 	}
 
+	/* Do not resolve operators through the caller's search path. */
+	int searchPathNestLevel = PushEmptySearchPath();
+
 	spiResult = SPI_execute(query, false, 0);
 	if (spiResult != SPIOK)
 	{
 		ereport(ERROR, (errmsg("could not run SPI query")));
 	}
+
+	PopEmptySearchPath(searchPathNestLevel);
 
 	spiResult = SPI_finish();
 	if (spiResult != SPI_OK_FINISH)

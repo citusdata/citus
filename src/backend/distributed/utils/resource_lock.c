@@ -26,6 +26,7 @@
 #include "utils/lsyscache.h"
 #include "utils/varlena.h"
 
+#include "distributed/argutils.h"
 #include "distributed/colocation_utils.h"
 #include "distributed/commands.h"
 #include "distributed/coordinator_protocol.h"
@@ -90,24 +91,23 @@ typedef struct LockRelationRecord
 
 
 /* local function forward declarations */
-static LOCKMODE IntToLockMode(int mode);
 static void LockReferencedReferenceShardResources(uint64 shardId, LOCKMODE lockMode);
 static bool AnyTableReplicated(List *shardIntervalList,
 							   List **replicatedShardIntervalList);
 static void LockShardListResources(List *shardIntervalList, LOCKMODE lockMode);
 static void LockShardListResourcesOnFirstWorker(LOCKMODE lockmode,
 												List *shardIntervalList);
-static bool IsFirstWorkerNode();
+static bool IsFirstWorkerNode(void);
 static void CitusRangeVarCallbackForLockTable(const RangeVar *rangeVar, Oid relationId,
 											  Oid oldRelationId, void *arg);
 static AclResult CitusLockTableAclCheck(Oid relationId, LOCKMODE lockmode, Oid userId);
-static void SetLocktagForShardDistributionMetadata(int64 shardId, LOCKTAG *tag);
 
 
 /* exports for SQL callable functions */
 PG_FUNCTION_INFO_V1(lock_shard_metadata);
 PG_FUNCTION_INFO_V1(lock_shard_resources);
 PG_FUNCTION_INFO_V1(lock_relation_if_exists);
+PG_FUNCTION_INFO_V1(citus_internal_lock_colocation_id);
 
 /* Config variable managed via guc.c */
 bool EnableAcquiringUnsafeLockFromWorkers = false;
@@ -267,6 +267,26 @@ lock_shard_resources(PG_FUNCTION_ARGS)
 
 
 /*
+ * citus_internal_lock_colocation_id calls LockColocationId.
+ */
+Datum
+citus_internal_lock_colocation_id(PG_FUNCTION_ARGS)
+{
+	CheckCitusVersion(ERROR);
+
+	PG_ENSURE_ARGNOTNULL(0, "colocation_id");
+	int32 colocationId = PG_GETARG_INT32(0);
+
+	PG_ENSURE_ARGNOTNULL(1, "lock_mode");
+	LOCKMODE lockMode = IntToLockMode(PG_GETARG_INT32(1));
+
+	LockColocationId(colocationId, lockMode);
+
+	PG_RETURN_VOID();
+}
+
+
+/*
  * LockShardListResourcesOnFirstWorker acquires the resource locks for the specified
  * shards on the first worker. Acquiring a lock with or without metadata does not
  * matter for us. So, worker does not have to be an MX node, acquiring the lock
@@ -348,7 +368,7 @@ LockShardListResourcesOnFirstWorker(LOCKMODE lockmode, List *shardIntervalList)
  * according to the host name and port number.
  */
 static bool
-IsFirstWorkerNode()
+IsFirstWorkerNode(void)
 {
 	List *workerNodeList = ActivePrimaryNonCoordinatorNodeList(NoLock);
 
@@ -405,7 +425,17 @@ LockShardListMetadataOnWorkers(LOCKMODE lockmode, List *shardIntervalList)
 
 	appendStringInfo(lockCommand, "])");
 
-	SendCommandToWorkersWithMetadata(lockCommand->data);
+	/*
+	 * Disable idle_in_transaction_session_timeout on metadata workers before
+	 * acquiring locks. In block_writes mode, these connections stay open for
+	 * the entire shard copy which can take hours for large shards. Without
+	 * this, the timeout would kill the connection and fail the move.
+	 * SET LOCAL scopes the change to this transaction only.
+	 */
+	List *commandList = list_make2(
+		"SET LOCAL idle_in_transaction_session_timeout = 0",
+		lockCommand->data);
+	SendCommandListToWorkersWithMetadata(commandList);
 }
 
 
@@ -413,7 +443,7 @@ LockShardListMetadataOnWorkers(LOCKMODE lockmode, List *shardIntervalList)
  * IntToLockMode verifies whether the specified integer is an accepted lock mode
  * and returns it as a LOCKMODE enum.
  */
-static LOCKMODE
+LOCKMODE
 IntToLockMode(int mode)
 {
 	if (mode == ExclusiveLock)
@@ -470,6 +500,19 @@ UnlockColocationId(int colocationId, LOCKMODE lockMode)
 
 
 /*
+ * LockColocationIdCommand returns a command to acquire a co-location id lock.
+ */
+char *
+LockColocationIdCommand(int colocationId, LOCKMODE lockMode)
+{
+	StringInfo lockCommand = makeStringInfo();
+	appendStringInfo(lockCommand, "SELECT citus_internal.lock_colocation_id(%d, %d)",
+					 colocationId, lockMode);
+	return lockCommand->data;
+}
+
+
+/*
  * LockShardDistributionMetadata returns after grabbing a lock for distribution
  * metadata related to the specified shard, blocking if required. Any locks
  * acquired using this method are released at transaction end.
@@ -486,7 +529,12 @@ LockShardDistributionMetadata(int64 shardId, LOCKMODE lockMode)
 }
 
 
-static void
+/*
+ * SetLocktagForShardDistributionMetadata sets the tag of the distribution
+ * metadata lock of the given shard. The colocated shards of hash-distributed
+ * and single-shard tables share one lock per shard index.
+ */
+void
 SetLocktagForShardDistributionMetadata(int64 shardId, LOCKTAG *tag)
 {
 	ShardInterval *shardInterval = LoadShardInterval(shardId);
@@ -640,6 +688,23 @@ LockTransactionRecovery(LOCKMODE lockmode)
 	SET_LOCKTAG_CITUS_OPERATION(tag, CITUS_TRANSACTION_RECOVERY);
 
 	(void) LockAcquire(&tag, lockmode, sessionLock, dontWait);
+}
+
+
+/*
+ * ConditionalLockTransactionRecovery tries to acquire the transaction recovery
+ * lock without waiting, and returns whether it succeeded.
+ */
+bool
+ConditionalLockTransactionRecovery(LOCKMODE lockmode)
+{
+	LOCKTAG tag;
+	const bool sessionLock = false;
+	const bool dontWait = true;
+
+	SET_LOCKTAG_CITUS_OPERATION(tag, CITUS_TRANSACTION_RECOVERY);
+
+	return LockAcquire(&tag, lockmode, sessionLock, dontWait) != LOCKACQUIRE_NOT_AVAIL;
 }
 
 
