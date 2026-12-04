@@ -1,4 +1,4 @@
-### citus v15.0.0 (Unreleased) ###
+### citus v15.0.0 (December 4, 2026) ###
 
 * Adds support for PostgreSQL 19, including distributed `EXPLAIN IO`
   (#8753, #8870, #8807)
