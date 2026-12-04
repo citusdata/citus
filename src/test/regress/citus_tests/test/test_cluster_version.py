@@ -103,7 +103,10 @@ def restart_maintenance_daemon(node):
           AND datname = current_database()
     """
     old_pid = node.sql_value(daemon_query)
-    node.sql("SELECT pg_terminate_backend(%s)", (old_pid,))
+
+    # psycopg passes a PID below 32768 as smallint, for which PostgreSQL's
+    # integer pg_terminate_backend() and the bigint one of Citus match equally
+    node.sql("SELECT pg_terminate_backend(%s::int)", (old_pid,))
     wait_until(node, f"SELECT EXISTS ({daemon_query} AND pid <> %s)", True, (old_pid,))
 
 
