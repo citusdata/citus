@@ -1,5 +1,6 @@
-"""Tests how hot standbys learn the loaded Citus versions of the primaries, and
-how nodes that become primaries announce their own version.
+"""Tests how hot standbys and read replicas learn the loaded Citus versions of
+the nodes that they read from, and how nodes that become primaries announce
+their own version.
 
 citus_minimum_cluster_version() is answered from a node-local map that the
 maintenance daemons fill by calling citus_internal.exchange_node_version() on
@@ -24,8 +25,14 @@ LOCAL_VERSION_QUERY = """
 """
 STALE_VERSION = 140003
 STALE_VERSION_TEXT = "14.0.3"
-SECONDARIES_OPTIONS = "-c citus.use_secondary_nodes=always"
-OTHER_CLUSTER_OPTIONS = "-c citus.cluster_name=second"
+
+# a read replica is a follower cluster, whose nodes read from the secondaries of
+# their cluster
+REPLICA_SETTINGS = (
+    "citus.use_secondary_nodes = 'always'",
+    "citus.cluster_name = 'replica'",
+)
+PRIMARIES_OPTIONS = "-c citus.use_secondary_nodes=never -c citus.cluster_name=default"
 
 
 def wait_until(node, query, expected, params=None, timeout=60, **kwargs):
@@ -143,26 +150,6 @@ def test_standby_learns_versions(cluster_factory, tmp_path):
         assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
         plant_version(coord, worker, local_version_num)
 
-        # Secondaries do not take part in the minimum, and their versions are
-        # not tracked. So a connection whose queries go to secondaries gets
-        # NULL, and so does a connection of another cluster, which does not see
-        # the primaries. Follower clusters use both settings.
-        coord.sql(
-            "SELECT citus_add_secondary_node(%s, %s, %s, %s, nodecluster => 'second')",
-            (standby.host, standby.port, worker.host, worker.port),
-        )
-        try:
-            assert coord.sql_value(VERSION_QUERY) == local_version
-            wait_until(
-                standby,
-                "SELECT count(*) FROM pg_dist_node WHERE noderole = 'secondary'",
-                1,
-            )
-            for options in (SECONDARIES_OPTIONS, OTHER_CLUSTER_OPTIONS):
-                assert standby.sql_value(VERSION_QUERY, options=options) is None
-        finally:
-            coord.sql("SELECT citus_remove_node(%s, %s)", (standby.host, standby.port))
-
         # nobody announces themselves to a standby, so without rechecks it
         # cannot keep what it learned current, and does not use it; 0 turns
         # the rechecks off just like -1
@@ -174,6 +161,58 @@ def test_standby_learns_versions(cluster_factory, tmp_path):
         wait_until(standby, VERSION_QUERY, local_version)
     finally:
         standby.cleanup()
+
+
+def test_read_replica_versions(cluster_factory, tmp_path):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    local_version_num = coord.sql_value("SELECT citus_version_num()")
+    wait_until(coord, VERSION_QUERY, local_version)
+    create_planting_function(coord)
+    create_version_map_function(coord)
+
+    # The read replica has a standby of every node. Its worker is a secondary
+    # of its cluster, and the configuration of its coordinator makes it read
+    # from the secondaries of that cluster.
+    worker_replica = create_standby(worker, tmp_path / "worker_replica")
+    coord.sql(
+        "SELECT citus_add_secondary_node(%s, %s, %s, %s, nodecluster => 'replica')",
+        (worker_replica.host, worker_replica.port, worker.host, worker.port),
+    )
+    coord_replica = None
+    try:
+        coord_replica = create_standby(
+            coord, tmp_path / "coord_replica", REPLICA_SETTINGS
+        )
+        coord_replica.schema = coord.schema
+
+        # the maintenance daemon of the replica's coordinator tracks the nodes
+        # that it reads from, so the minimum covers the replica's worker
+        wait_until(coord_replica, VERSION_QUERY, local_version)
+        plant_version(coord_replica, worker_replica, STALE_VERSION)
+        assert coord_replica.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
+        plant_version(coord_replica, worker_replica, local_version_num)
+
+        # a connection that reads from other nodes than the configuration of
+        # its server selects gets NULL, since their versions are not tracked
+        assert coord_replica.sql_value(VERSION_QUERY, options=PRIMARIES_OPTIONS) is None
+
+        # the primaries never call the nodes of the replica
+        replica_entries_query = (
+            "SELECT count(*) FROM node_version_map() WHERE node_port IN (%s, %s)"
+        )
+        replica_ports = (worker_replica.port, coord_replica.port)
+        assert coord.sql_value(replica_entries_query, replica_ports) == 0
+    finally:
+        if coord_replica is not None:
+            coord_replica.cleanup()
+        coord.sql(
+            "SELECT citus_remove_node(%s, %s)",
+            (worker_replica.host, worker_replica.port),
+        )
+        worker_replica.cleanup()
 
 
 @pytest.mark.parametrize("restart_daemon", [False, True])

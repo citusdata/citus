@@ -1453,7 +1453,7 @@ RegisterCitusConfigVariables(void)
 					 "can be answered without contacting them. When disabled, "
 					 "the daemon does not contact other nodes for this, and "
 					 "citus_minimum_cluster_version() returns NULL while there "
-					 "are other primary nodes."),
+					 "are other nodes that queries read from."),
 		&EnableClusterVersionTracking,
 		true,
 		PGC_SIGHUP,

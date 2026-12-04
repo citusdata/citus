@@ -33,13 +33,15 @@ extern bool SetNodeCitusVersion(const char *nodeName, int32 nodePort,
 
 /*
  * CitusMinimumClusterVersionNum returns the smallest loaded Citus version among
- * the active primary nodes, derived from the shared-memory map; the local node
+ * the active nodes that the queries of the connection read from (the
+ * primaries, or with citus.use_secondary_nodes set to 'always' the secondaries
+ * of citus.cluster_name), derived from the shared-memory map; the local node
  * always contributes its own compiled version. If allKnown is not NULL it is set
- * to false when the version of some active primary is not known for its current
- * endpoint (e.g. on a hot standby while rechecks are disabled), or when the
- * queries of the connection go to secondary nodes or to another cluster, in
- * which case callers that gate features should treat their requirement as not
- * satisfied.
+ * to false when the version of any of these nodes is not known for its current
+ * endpoint (e.g. on a hot standby while rechecks are disabled, or when the
+ * connection reads from other nodes than the settings of the server select),
+ * in which case callers that gate features should treat their requirement as
+ * not satisfied.
  */
 extern int32 CitusMinimumClusterVersionNum(bool *allKnown);
 
