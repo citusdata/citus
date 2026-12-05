@@ -289,6 +289,10 @@ DropOrphanedResourcesForCleanup(void)
 		char *resourceName = record->objectName;
 		WorkerNode *workerNode = LookupNodeForGroup(record->nodeGroupId);
 
+		/* Cleanup can rebuild the node cache, invalidating workerNode. */
+		char *workerName = pstrdup(workerNode->workerName);
+		int workerPort = workerNode->workerPort;
+
 		/*
 		 * Now that we have the lock, check if record exists.
 		 * The operation could have completed successfully just after we called
@@ -300,22 +304,22 @@ DropOrphanedResourcesForCleanup(void)
 		}
 
 		if (TryDropResourceByCleanupRecordOutsideTransaction(record,
-															 workerNode->workerName,
-															 workerNode->workerPort))
+															 workerName,
+															 workerPort))
 		{
 			if (record->policy == CLEANUP_DEFERRED_ON_SUCCESS)
 			{
 				ereport(LOG, (errmsg("deferred drop of orphaned resource %s on %s:%d "
 									 "completed",
 									 resourceName,
-									 workerNode->workerName, workerNode->workerPort)));
+									 workerName, workerPort)));
 			}
 			else
 			{
 				ereport(LOG, (errmsg("cleaned up orphaned resource %s on %s:%d which "
 									 "was left behind after a failed operation",
 									 resourceName,
-									 workerNode->workerName, workerNode->workerPort)));
+									 workerName, workerPort)));
 			}
 
 			/* delete the cleanup record */
@@ -504,6 +508,37 @@ InsertCleanupOnSuccessRecordInCurrentTransaction(CleanupObject objectType,
 
 	CommandCounterIncrement();
 	table_close(pgDistCleanup, NoLock);
+}
+
+
+/*
+ * InsertCleanupOnSuccessRecordCopiesForOtherOperations inserts a deferred
+ * cleanup record as part of the current transaction for the resource of each
+ * of the given cleanup records, but on the given node group. This is for a
+ * node group that started as a physical copy of the node group of the
+ * records, so it has copies of their resources.
+ *
+ * Records of the current operation are skipped, since they are not about what
+ * earlier operations left behind: copying the ones that a clone promotion adds
+ * for the shards that move to the clone, for example, would drop these shards
+ * from the clone.
+ */
+void
+InsertCleanupOnSuccessRecordCopiesForOtherOperations(List *cleanupRecordList,
+													 int nodeGroupId)
+{
+	CleanupRecord *record = NULL;
+	foreach_declared_ptr(record, cleanupRecordList)
+	{
+		if (record->operationId == CurrentOperationId)
+		{
+			continue;
+		}
+
+		InsertCleanupOnSuccessRecordInCurrentTransaction(record->objectType,
+														 record->objectName,
+														 nodeGroupId);
+	}
 }
 
 
@@ -1293,6 +1328,43 @@ ListCleanupRecords(void)
 													indexOK, NULL, scanKeyCount, NULL);
 
 	HeapTuple heapTuple = NULL;
+	while (HeapTupleIsValid(heapTuple = systable_getnext(scanDescriptor)))
+	{
+		CleanupRecord *record = TupleToCleanupRecord(heapTuple, tupleDescriptor);
+		recordList = lappend(recordList, record);
+	}
+
+	systable_endscan(scanDescriptor);
+	table_close(pgDistCleanup, NoLock);
+
+	return recordList;
+}
+
+
+/*
+ * ListCleanupRecordsForNodeGroup lists the current cleanup records of the
+ * resources on the given node group. The records are opaque outside of this
+ * file.
+ */
+List *
+ListCleanupRecordsForNodeGroup(int nodeGroupId)
+{
+	Relation pgDistCleanup = table_open(DistCleanupRelationId(), AccessShareLock);
+	TupleDesc tupleDescriptor = RelationGetDescr(pgDistCleanup);
+
+	ScanKeyData scanKey[1];
+	ScanKeyInit(&scanKey[0], Anum_pg_dist_cleanup_node_group_id, BTEqualStrategyNumber,
+				F_INT4EQ, Int32GetDatum(nodeGroupId));
+
+	int scanKeyCount = 1;
+	Oid scanIndexId = InvalidOid;
+	bool useIndex = false;
+	SysScanDesc scanDescriptor = systable_beginscan(pgDistCleanup, scanIndexId, useIndex,
+													NULL,
+													scanKeyCount, scanKey);
+
+	HeapTuple heapTuple = NULL;
+	List *recordList = NIL;
 	while (HeapTupleIsValid(heapTuple = systable_getnext(scanDescriptor)))
 	{
 		CleanupRecord *record = TupleToCleanupRecord(heapTuple, tupleDescriptor);

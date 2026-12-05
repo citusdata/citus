@@ -178,7 +178,7 @@ static uint32 HashPartitionCount(void);
 static Job * BuildJobTreeTaskList(Job *jobTree,
 								  PlannerRestrictionContext *plannerRestrictionContext);
 static bool IsInnerTableOfOuterJoin(RelationRestriction *relationRestriction,
-									Bitmapset *distributedTables,
+									List *relationRestrictionList,
 									bool *outerPartHasDistributedTable);
 static void ErrorIfUnsupportedShardDistribution(Query *query);
 static Task * QueryPushdownTaskCreate(Query *originalQuery, int shardIndex,
@@ -2276,7 +2276,7 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 	int minShardOffset = INT_MAX;
 	int prevShardCount = 0;
 	Bitmapset *taskRequiredForShardIndex = NULL;
-	Bitmapset *distributedTableIndex = NULL;
+	bool hasDistributedTable = false;
 
 	/* error if shards are not co-partitioned */
 	ErrorIfUnsupportedShardDistribution(query);
@@ -2293,10 +2293,7 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 	RelationRestriction *relationRestriction = NULL;
 	List *prunedShardList = NULL;
 
-	/* First loop, gather the indexes of distributed tables
-	 *  this is required to decide whether we can skip shards
-	 *  from inner tables of outer joins
-	 */
+	/* first check that distributed tables have the same shard count */
 	foreach_declared_ptr(relationRestriction,
 						 relationRestrictionContext->relationRestrictionList)
 	{
@@ -2319,14 +2316,13 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 		}
 		prevShardCount = cacheEntry->shardIntervalArrayLength;
 
-		distributedTableIndex = bms_add_member(distributedTableIndex,
-											   relationRestriction->index);
+		hasDistributedTable = true;
 	}
 
 	/* In the second loop, populate taskRequiredForShardIndex */
 	bool updateQualsForOuterJoin = false;
 	bool outerPartHasDistributedTable = false;
-	bool noDistTables = bms_is_empty(distributedTableIndex);
+	bool noDistTables = !hasDistributedTable;
 	bool hasRefOrSchemaShardedTable = false;
 	forboth_ptr(prunedShardList, prunedRelationShardList,
 				relationRestriction, relationRestrictionContext->relationRestrictionList)
@@ -2381,7 +2377,8 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 		 * the table is part of the non-outer side of the join and the outer side has a
 		 * distributed table.
 		 */
-		if (IsInnerTableOfOuterJoin(relationRestriction, distributedTableIndex,
+		if (IsInnerTableOfOuterJoin(relationRestriction,
+									relationRestrictionContext->relationRestrictionList,
 									&outerPartHasDistributedTable))
 		{
 			if (outerPartHasDistributedTable)
@@ -2485,11 +2482,11 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
  *   b) on the inner part of said join
  *
  *  The function also sets outerPartHasDistributedTable if the outer part
- *  of the corresponding join has a distributed table.
+ *  of the corresponding join has a distributed table in relationRestrictionList.
  */
 static bool
 IsInnerTableOfOuterJoin(RelationRestriction *relationRestriction,
-						Bitmapset *distributedTables,
+						List *relationRestrictionList,
 						bool *outerPartHasDistributedTable)
 {
 	RestrictInfo *joinInfo = NULL;
@@ -2510,10 +2507,25 @@ IsInnerTableOfOuterJoin(RelationRestriction *relationRestriction,
 									   joinInfo->outer_relids);
 		if (!isInOuter)
 		{
-			/* this table is joined in the inner part of an outer join */
-			/* set if the outer part has a distributed relation */
-			*outerPartHasDistributedTable = bms_overlap(joinInfo->outer_relids,
-														distributedTables);
+			/*
+			 * Range table indexes are local to each query level, so only look at
+			 * relations planned with this restriction's PlannerInfo. Use relation
+			 * restrictions rather than range table entries: a relation removed by
+			 * PostgreSQL's join removal can stay in outer_relids, but it has no
+			 * restriction and therefore contributes no shard tasks.
+			 */
+			*outerPartHasDistributedTable = false;
+			RelationRestriction *outerRestriction = NULL;
+			foreach_declared_ptr(outerRestriction, relationRestrictionList)
+			{
+				if (outerRestriction->plannerInfo == relationRestriction->plannerInfo &&
+					bms_is_member(outerRestriction->index, joinInfo->outer_relids) &&
+					IsTableWithDistKeyRTE((Node *) outerRestriction->rte))
+				{
+					*outerPartHasDistributedTable = true;
+					break;
+				}
+			}
 
 			/* this is an inner table of an outer join  */
 			return true;

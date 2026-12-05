@@ -131,3 +131,36 @@ test: multi_or_arm_pruning
 # check-multi-1-create-citus, which is not part of the N-1 test matrix.
 # ----------
 test: node_removal_transaction_recovery
+
+# ----------
+# insert_select_single_shard_table_8959 covers an INSERT ... SELECT crash
+# (#8959) fixed in 14.3; the N-1 (14.2-1) coordinator library still segfaults
+# or produces invalid worker SQL on these statements, so this cannot run under
+# the N-1 test matrix. Move back to multi_1_schedule at Citus 15.
+# ----------
+test: insert_select_single_shard_table_8959
+
+# ----------
+# update_subscript_fetch_8987 covers an UPDATE .. SET crash (#8987); the N-1
+# (14.2-1) coordinator library still segfaults on these statements, so this
+# cannot run under the N-1 test matrix. Move to multi_schedule, next to
+# subscripting_op, once the N-1 coordinator library has the fix.
+# ----------
+test: update_subscript_fetch_8987
+
+# ----------
+# insert_typmod_routing covers routing INSERTs by the distribution column
+# value after the column's typmod is applied. The N-1 coordinator library
+# routes a constant value before the typmod is applied, so this cannot run
+# under the N-1 test matrix. Move to multi_1_schedule once the N-1 library has
+# the fix.
+# ----------
+test: insert_typmod_routing
+
+# ----------
+# shard_move_after_modifications covers shard transfers after modifications in
+# the same transaction, which the N-1 (14.2-1) coordinator library lets through;
+# a move via logical replication then waits forever, so this cannot run under
+# the N-1 test matrix. Move back to operations_schedule at Citus 15.
+# ----------
+test: shard_move_after_modifications
