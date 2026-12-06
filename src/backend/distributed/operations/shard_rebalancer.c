@@ -2674,18 +2674,19 @@ ErrorIfRebalanceMovesUnloggedTablesLogically(List *placementUpdateList,
 		}
 
 		bool alreadyChecked = false;
-		if(colocationId == INVALID_COLOCATION_ID)
+		if (colocationId == INVALID_COLOCATION_ID)
 		{
 			/* Multiple unrelated tables can share the same colocationId which is INVALID_COLOCATION_ID. */
 			hash_search(seenRelationIds, &relationId, HASH_ENTER, &alreadyChecked);
-			if(!alreadyChecked){
+			if (!alreadyChecked)
+			{
 				ErrorIfUnloggedTableInLogicalTransfer(relationId);
 			}
 			continue;
 		}
 
 		hash_search(seenColocationIds, &colocationId, HASH_ENTER, &alreadyChecked);
-		if(alreadyChecked)
+		if (alreadyChecked)
 		{
 			continue;
 		}
