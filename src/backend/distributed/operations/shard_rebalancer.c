@@ -2659,6 +2659,9 @@ ErrorIfRebalanceMovesUnloggedTablesLogically(List *placementUpdateList,
 		Oid colocatedTableId = InvalidOid;
 		foreach_declared_oid(colocatedTableId, colocatedTableList)
 		{
+			if(get_rel_relkind(colocatedTableId) == RELKIND_PARTITIONED_TABLE){
+				continue;
+			}
 			if (get_rel_persistence(colocatedTableId) == RELPERSISTENCE_UNLOGGED)
 			{
 				ereport(ERROR,

@@ -37,3 +37,31 @@ SELECT count(*) AS rows FROM logged_table JOIN unlogged_table USING (id);
 SELECT public.wait_for_resource_cleanup();
 DROP TABLE unlogged_table, logged_table;
 DROP SCHEMA background_rebalance_unlogged;
+
+--Start with every shard on the first worker so the rebalance has work to do.
+DO $$
+BEGIN
+  IF current_setting('semver_version_num')::int < 180000 THEN
+    EXECUTE 'CREATE UNLOGGED TABLE partitioned_table (id int PRIMARY KEY)' PARTITION BY RANGE (id)';
+  ELSE
+    CREATE TABLE partitioned_table (id int PRIMARY KEY) PARTITION BY RANGE (id);
+  END IF;
+END;
+$$;
+
+CREATE TABLE logged_partition PARTITION OF partitioned_table
+    FOR VALUES FROM (1) TO (21);
+SELECT create_distributed_table('partitioned_table', 'id',
+    shard_count => 4, colocate_with => 'none');
+INSERT INTO partitioned_table SELECT generate_series(1, 20);
+
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'force_logical') AS logical_job_id \gset
+SELECT citus_job_wait(:logical_job_id);
+SELECT state FROM pg_dist_background_job WHERE job_id = :logical_job_id;
+SELECT count(*) AS moved_leaf_shards FROM citus_shards
+WHERE table_name = 'logged_partition'::regclass AND nodeport = :worker_2_port;
+SELECT count(*) AS rows FROM partitioned_table;
+
+SELECT public.wait_for_resource_cleanup();
+DROP TABLE partitioned_table;
