@@ -57,6 +57,7 @@ The purpose of this document is to provide comprehensive technical documentation
 - [Cluster version tracking](#cluster-version-tracking)
   - [Why announced versions are not recorded](#why-announced-versions-are-not-recorded)
   - [Read replicas and secondary nodes](#read-replicas-and-secondary-nodes)
+  - [Nodes that cannot be reached for a long time](#nodes-that-cannot-be-reached-for-a-long-time)
 - [Function call delegation](#function-call-delegation)
 - [Query from any node](#query-from-any-node)
   - [Why didn’t we have dedicated Query Nodes and Data Nodes?](#why-didnt-we-have-dedicated-query-nodes-and-data-nodes)
@@ -2778,7 +2779,7 @@ Setting `citus.cluster_version_recheck_interval` to 0 or -1 turns the rechecks o
 
 A peer might run an older Citus version, which does not have `citus_internal.exchange_node_version()`, for example while the cluster is being upgraded to the first version that has it, or after the peer was rolled back to an older version. Calling a function that does not exist fails, and the peer logs the failed call as an error, which would happen on every attempt of every node. Therefore, before every call, including rechecks of peers that had the function, the daemon checks with `to_regprocedure()` whether the function exists, which logs nothing. This takes two queries, since PostgreSQL looks up the functions of a query before it runs any part of it, so a single query cannot call a function only if it exists.
 
-A peer that does not have the function, or whose call fails while the connection stays up, answered without reporting its version. The daemon then forgets the version that it had for the peer, so that the functions return NULL until the version can be looked up again, and retries it like after a failed call. After a rollback, the version known before is higher than the one that the peer runs, and keeping it would let a feature check use a code path that the peer does not support. A call that cannot reach the peer at all, for example while it restarts, keeps the version known before instead: queries cannot reach the peer either, and once it is back, a retry checks it. This way, a node that restarts with the same version does not make the functions return NULL on the other nodes.
+A peer that does not have the function, or whose call fails while the connection stays up, answered without reporting its version. The daemon then forgets the version that it had for the peer, so that the functions return NULL until the version can be looked up again, and retries it like after a failed call. After a rollback, the version known before is higher than the one that the peer runs, and keeping it would let a feature check use a code path that the peer does not support. A call that cannot reach the peer at all, for example while it restarts, keeps the version known before instead: queries cannot reach the peer either, and once it is back, a retry checks it. This way, a node that restarts with the same version does not make the functions return NULL on the other nodes. The cost is a gap for a node whose Citus version goes down while it cannot be reached, see [Nodes that cannot be reached for a long time](#nodes-that-cannot-be-reached-for-a-long-time).
 
 Hot standbys learn the versions of the nodes that they read from while rechecks are enabled, and announce node ID 0, which peers ignore. A standby that gets promoted forgets what it learned, so that it calls every peer again. Each version remembers whether it was learned while the node was a standby, rather than the maintenance daemon remembering that it ran on a standby, so that this also happens if the daemon restarts right after the promotion.
 
@@ -2811,6 +2812,28 @@ The alternatives were:
 * Returning the minimum of the primaries on every connection. These are not the nodes that the queries of a connection that uses secondaries reach: if the primaries are upgraded before the secondaries, it reports a version that the secondaries do not have.
 * Returning NULL on every connection that uses secondaries. This is safe, but a feature that checks the minimum version could then never be used on a read replica, even after all of its nodes were upgraded.
 * Having every node track the secondaries of all clusters. This would not depend on where the settings are made, but the primaries and the nodes of every read replica would call the nodes of all other read replicas, which they might not be able to reach.
+
+## Nodes that cannot be reached for a long time
+
+A node keeps using the version that it knows for a peer that it cannot reach, no matter how long the peer stays unreachable. This leaves a gap when the Citus version of a node goes down while the other nodes cannot reach it. For example:
+
+* At 09:00, the coordinator looks up the version of a worker, which runs Citus 15.0.
+* At 09:05, the worker goes offline for maintenance, during which it is rolled back to Citus 14.0.
+* At 11:00, the worker is back.
+
+From 09:05 until up to about a minute after 11:00, the coordinator, like every other node that reads from the worker, still reports 15.0 as the minimum. Code that checks whether every node runs 15.0 gets yes, and could for example write data that the worker does not understand once it is back. The first retry after the worker is back finds that it does not have `citus_internal.exchange_node_version()`, and the coordinator forgets the version, so that the functions return NULL.
+
+Disabling the node for the maintenance avoids this, but cannot be relied on. `citus_disable_node()` makes the node inactive, so the maintenance daemons remove its version from the map, and after `citus_activate_node()`, its version is unknown until a daemon looks it up again. However, `citus_disable_node()` refuses to disable a node that has the only placement of a shard, which with the default `citus.shard_replication_factor` of 1 is the case for every worker that has shards of a distributed table. Citus does not require nodes to be disabled during maintenance either.
+
+The gap could be closed by letting versions expire: a node would stop using a version that it has not confirmed for longer than `citus.cluster_version_recheck_interval`, plus the random delay of up to a quarter of it, plus a margin, such as a minute. In the example above, the coordinator would then report NULL from about 09:13 until the worker is back and checked. This is not done, because:
+
+* The gap is rare. It needs a node that cannot be reached for longer than the recheck interval, and whose Citus version goes down in that time, while the other nodes keep the newer version.
+* Expiry has a cost in the common case. A node that cannot be reached for two hours, and comes back with the same version, would make the functions return NULL on every node for those two hours. Every feature that checks the minimum version would then fall back to its older code path in the whole cluster, during an incident that has nothing to do with versions. Without expiry, these features stay available.
+* Expiry needs a second timing rule, and its margin is hard to choose. A version must not expire before the daemon gets to its recheck, but the daemon rechecks at most 16 peers per iteration, so rechecking 1000 peers takes about 2 minutes with the default settings, and each connection attempt to a node that does not respond delays an iteration by up to `citus.node_connection_timeout`. With a margin that is too small, the functions would return NULL for nodes that can be reached and run the right version.
+* Expiry does not cover short outages. A node that restarts quickly with an older version is only noticed at its next recheck, which comes up to `citus.cluster_version_recheck_interval`, plus a quarter of it, after its version was last confirmed, with or without expiry.
+* Expiry would not make such a rollback safe either. Before the outage, the minimum already reported the newer version, so features that check it may already have written data that the older version does not understand.
+
+Expiry can still be added later, for example as a setting, or as an option for the callers of `CitusMinimumClusterVersionNum()` that need the stricter behavior. Nothing else would need to change, since every version in the map records when it was last confirmed.
 
 # Function call delegation
 
