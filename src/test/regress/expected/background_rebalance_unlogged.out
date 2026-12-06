@@ -1,6 +1,8 @@
 CREATE SCHEMA background_rebalance_unlogged;
 SET search_path TO background_rebalance_unlogged;
 SET citus.shard_replication_factor TO 1;
+-- Earlier tests may leave cleanup records for removed nodes.
+SELECT coalesce(max(record_id), 0) AS last_cleanup_record_id FROM pg_dist_cleanup \gset
 -- Start with all four colocated shard groups on the first worker.
 SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', false);
  citus_set_node_property
@@ -88,12 +90,15 @@ SELECT count(*) AS rows FROM logged_table JOIN unlogged_table USING (id);
    20
 (1 row)
 
-SELECT public.wait_for_resource_cleanup();
- wait_for_resource_cleanup
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
+ not_cleaned_up
 ---------------------------------------------------------------------
-
+              0
 (1 row)
 
+RESET client_min_messages;
 DROP TABLE unlogged_table, logged_table;
 -- PostgreSQL 17 allows an unlogged partitioned parent with logged leaves.
 SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', false);
@@ -157,12 +162,15 @@ SELECT count(*) AS rows FROM partitioned_table;
    20
 (1 row)
 
-SELECT public.wait_for_resource_cleanup();
- wait_for_resource_cleanup
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
+ not_cleaned_up
 ---------------------------------------------------------------------
-
+              0
 (1 row)
 
+RESET client_min_messages;
 DROP TABLE partitioned_table;
 -- Give worker 2 shards to receive and a reference table it still needs to copy.
 SELECT citus_remove_node('localhost', :worker_2_port);
@@ -241,11 +249,14 @@ SELECT EXISTS (
  t
 (1 row)
 
-SELECT public.wait_for_resource_cleanup();
- wait_for_resource_cleanup
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
+ not_cleaned_up
 ---------------------------------------------------------------------
-
+              0
 (1 row)
 
+RESET client_min_messages;
 DROP TABLE logged_move_source, unlogged_ref;
 DROP SCHEMA background_rebalance_unlogged;

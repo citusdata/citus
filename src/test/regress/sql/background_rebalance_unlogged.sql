@@ -2,6 +2,9 @@ CREATE SCHEMA background_rebalance_unlogged;
 SET search_path TO background_rebalance_unlogged;
 SET citus.shard_replication_factor TO 1;
 
+-- Earlier tests may leave cleanup records for removed nodes.
+SELECT coalesce(max(record_id), 0) AS last_cleanup_record_id FROM pg_dist_cleanup \gset
+
 -- Start with all four colocated shard groups on the first worker.
 SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', false);
 CREATE TABLE logged_table (id int PRIMARY KEY);
@@ -34,7 +37,10 @@ WHERE table_name IN ('logged_table'::regclass, 'unlogged_table'::regclass)
 GROUP BY table_name, second_worker ORDER BY table_name::text, second_worker;
 SELECT count(*) AS rows FROM logged_table JOIN unlogged_table USING (id);
 
-SELECT public.wait_for_resource_cleanup();
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
+RESET client_min_messages;
 DROP TABLE unlogged_table, logged_table;
 
 -- PostgreSQL 17 allows an unlogged partitioned parent with logged leaves.
@@ -64,7 +70,10 @@ SELECT count(*) AS moved_leaf_shards FROM citus_shards
 WHERE table_name = 'logged_partition'::regclass AND nodeport = :worker_2_port;
 SELECT count(*) AS rows FROM partitioned_table;
 
-SELECT public.wait_for_resource_cleanup();
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
+RESET client_min_messages;
 DROP TABLE partitioned_table;
 
 -- Give worker 2 shards to receive and a reference table it still needs to copy.
@@ -99,6 +108,9 @@ SELECT EXISTS (
     WHERE nodeport = :worker_2_port AND success AND result = '1'
 ) AS copied_to_worker;
 
-SELECT public.wait_for_resource_cleanup();
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
+RESET client_min_messages;
 DROP TABLE logged_move_source, unlogged_ref;
 DROP SCHEMA background_rebalance_unlogged;
