@@ -1622,8 +1622,6 @@ CitusExplainOneQuery(Query *query, int cursorOptions, IntoClause *into,
 		bufusage_start = pgBufferUsage;
 	}
 
-	INSTR_TIME_SET_CURRENT(planstart);
-
 	/*
 	 * We should not hide any objects while explaining some query to not break
 	 * postgres vanilla tests.
@@ -1639,6 +1637,7 @@ CitusExplainOneQuery(Query *query, int cursorOptions, IntoClause *into,
 	SetLocalHideCitusDependentObjectsDisabledWhenAlreadyEnabled();
 
 	/* plan the query */
+	INSTR_TIME_SET_CURRENT(planstart);
 	PlannedStmt *plan = pg_plan_query(query, NULL, cursorOptions, params);
 	INSTR_TIME_SET_CURRENT(planduration);
 	INSTR_TIME_SUBTRACT(planduration, planstart);
