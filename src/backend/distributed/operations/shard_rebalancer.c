@@ -2659,12 +2659,33 @@ ErrorIfRebalanceMovesUnloggedTablesLogically(List *placementUpdateList,
 		return;
 	}
 
+	HTAB *seenColocationIds = CreateSimpleHashSet(uint32);
+	HTAB *seenRelationIds = CreateSimpleHashSet(Oid);
+
 	PlacementUpdateEvent *move = NULL;
 	foreach_declared_ptr(move, placementUpdateList)
 	{
-		Oid relationId = RelationIdForShard(move->shardId);
+		uint32 colocationId = INVALID_COLOCATION_ID;
+		Oid relationId = RelationIdAndColocationIdForShard(move->shardId, &colocationId);
 
 		if (!CanUseLogicalReplication(relationId, shardTransferMode))
+		{
+			continue;
+		}
+
+		bool alreadyChecked = false;
+		if(colocationId == INVALID_COLOCATION_ID)
+		{
+			/* Multiple unrelated tables can share the same colocationId which is INVALID_COLOCATION_ID. */
+			hash_search(seenRelationIds, &relationId, HASH_ENTER, &alreadyChecked);
+			if(!alreadyChecked){
+				ErrorIfUnloggedTableInLogicalTransfer(relationId);
+			}
+			continue;
+		}
+
+		hash_search(seenColocationIds, &colocationId, HASH_ENTER, &alreadyChecked);
+		if(alreadyChecked)
 		{
 			continue;
 		}
@@ -2678,6 +2699,8 @@ ErrorIfRebalanceMovesUnloggedTablesLogically(List *placementUpdateList,
 
 		list_free(colocatedTableList);
 	}
+	hash_destroy(seenRelationIds);
+	hash_destroy(seenColocationIds);
 }
 
 
