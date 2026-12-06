@@ -95,4 +95,157 @@ SELECT public.wait_for_resource_cleanup();
 (1 row)
 
 DROP TABLE unlogged_table, logged_table;
+-- PostgreSQL 17 allows an unlogged partitioned parent with logged leaves.
+SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', false);
+ citus_set_node_property
+---------------------------------------------------------------------
+
+(1 row)
+
+DO $$
+BEGIN
+    IF current_setting('server_version_num')::int < 180000 THEN
+        EXECUTE 'CREATE UNLOGGED TABLE partitioned_table (id int PRIMARY KEY) PARTITION BY RANGE (id)';
+    ELSE
+        CREATE TABLE partitioned_table (id int PRIMARY KEY) PARTITION BY RANGE (id);
+    END IF;
+END;
+$$;
+CREATE TABLE logged_partition PARTITION OF partitioned_table
+    FOR VALUES FROM (1) TO (21);
+SELECT create_distributed_table('partitioned_table', 'id',
+    shard_count => 4, colocate_with => 'none');
+ create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+INSERT INTO partitioned_table SELECT generate_series(1, 20);
+SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', true);
+ citus_set_node_property
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'force_logical') AS logical_job_id \gset
+NOTICE:  Scheduled 2 moves as job xxx
+DETAIL:  Rebalance scheduled as background job
+HINT:  To monitor progress, run: SELECT * FROM citus_rebalance_status();
+SELECT citus_job_wait(:logical_job_id);
+ citus_job_wait
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT state FROM pg_dist_background_job WHERE job_id = :logical_job_id;
+  state
+---------------------------------------------------------------------
+ finished
+(1 row)
+
+SELECT count(*) AS moved_leaf_shards FROM citus_shards
+WHERE table_name = 'logged_partition'::regclass AND nodeport = :worker_2_port;
+ moved_leaf_shards
+---------------------------------------------------------------------
+                 2
+(1 row)
+
+SELECT count(*) AS rows FROM partitioned_table;
+ rows
+---------------------------------------------------------------------
+   20
+(1 row)
+
+SELECT public.wait_for_resource_cleanup();
+ wait_for_resource_cleanup
+---------------------------------------------------------------------
+
+(1 row)
+
+DROP TABLE partitioned_table;
+-- Give worker 2 shards to receive and a reference table it still needs to copy.
+SELECT citus_remove_node('localhost', :worker_2_port);
+ citus_remove_node
+---------------------------------------------------------------------
+
+(1 row)
+
+CREATE TABLE logged_move_source (id int PRIMARY KEY);
+SELECT create_distributed_table('logged_move_source', 'id',
+    shard_count => 4, colocate_with => 'none');
+ create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+CREATE UNLOGGED TABLE unlogged_ref (id int PRIMARY KEY);
+SELECT create_reference_table('unlogged_ref');
+ create_reference_table
+---------------------------------------------------------------------
+
+(1 row)
+
+INSERT INTO unlogged_ref VALUES (1);
+SET citus.replicate_reference_tables_on_activate TO off;
+SELECT 1 FROM citus_add_node('localhost', :worker_2_port);
+ ?column?
+---------------------------------------------------------------------
+        1
+(1 row)
+
+RESET citus.replicate_reference_tables_on_activate;
+SELECT NOT EXISTS (
+    SELECT FROM citus_shards
+    WHERE table_name = 'unlogged_ref'::regclass AND nodeport = :worker_2_port
+) AS reference_copy_missing;
+ reference_copy_missing
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT count(*) AS jobs_before FROM pg_dist_background_job \gset
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'auto', parallel_transfer_reference_tables => true);
+ERROR:  cannot move shards of unlogged table background_rebalance_unlogged.unlogged_ref using logical replication
+HINT:  Retry citus_rebalance_start() with shard_transfer_mode => 'block_writes' to block writes during shard copies.
+SELECT count(*) = :jobs_before AS no_job_created FROM pg_dist_background_job;
+ no_job_created
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'block_writes', parallel_transfer_reference_tables => true) AS reference_job_id \gset
+NOTICE:  Scheduled 2 moves as job xxx
+DETAIL:  Rebalance scheduled as background job
+HINT:  To monitor progress, run: SELECT * FROM citus_rebalance_status();
+SELECT citus_job_wait(:reference_job_id);
+ citus_job_wait
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT state FROM pg_dist_background_job WHERE job_id = :reference_job_id;
+  state
+---------------------------------------------------------------------
+ finished
+(1 row)
+
+SELECT EXISTS (
+    SELECT FROM run_command_on_placements('unlogged_ref', $$ SELECT id FROM %s $$)
+    WHERE nodeport = :worker_2_port AND success AND result = '1'
+) AS copied_to_worker;
+ copied_to_worker
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT public.wait_for_resource_cleanup();
+ wait_for_resource_cleanup
+---------------------------------------------------------------------
+
+(1 row)
+
+DROP TABLE logged_move_source, unlogged_ref;
 DROP SCHEMA background_rebalance_unlogged;
