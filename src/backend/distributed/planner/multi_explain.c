@@ -2149,7 +2149,6 @@ SplitString(const char *str, char delimiter, int maxLength)
 /* below are private functions copied from explain.c */
 
 
-/* *INDENT-OFF* */
 /*
  * PlanStateAnalyzeWalker Tree walker callback that visits each PlanState node in the
  * plan tree and extracts analyze statistics from CustomScanState tasks using
@@ -2164,6 +2163,7 @@ PlanStateAnalyzeWalker(PlanState *planState, void *ctx)
 }
 
 
+/* *INDENT-OFF* */
 /*
  * ExplainWorkerPlan produces explain output into es. If es->analyze, it also executes
  * the given plannedStmt and sends the results to dest. It puts total time to execute in
@@ -2385,7 +2385,10 @@ ExplainWorkerPlan(PlannedStmt *plannedstmt, DistributedSubPlan *subPlan, DestRec
 	ExplainCloseGroup("Query", NULL, true, es);
 }
 
+/* *INDENT-ON* */
 
+
+/* *INDENT-OFF* */
 /*
  * Compute elapsed time in seconds since given timestamp.
  *
@@ -2748,3 +2751,5 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 
 	ExplainCloseGroup("Serialization", "Serialization", true, es);
 }
+
+/* *INDENT-ON* */
