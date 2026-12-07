@@ -113,4 +113,31 @@ CALL citus_cleanup_orphaned_resources();
 SELECT count(*) AS not_cleaned_up FROM pg_dist_cleanup WHERE record_id > :last_cleanup_record_id;
 RESET client_min_messages;
 DROP TABLE logged_move_source, unlogged_ref;
+
+-- Append tables share the invalid colocation ID. Validate each relation even
+-- when several moves have already been planned for another append table.
+SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', false);
+CREATE TABLE logged_append (id int);
+SELECT create_distributed_table('logged_append', 'id', 'append');
+SELECT count(master_create_empty_shard('logged_append')) FROM generate_series(1, 4);
+SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', true);
+
+-- A logged append table passes validation. Roll back the job so its two
+-- planned moves are still present when we introduce the unlogged table.
+BEGIN;
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'force_logical') IS NOT NULL AS scheduled;
+ROLLBACK;
+
+SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', false);
+CREATE UNLOGGED TABLE unlogged_append (id int);
+SELECT create_distributed_table('unlogged_append', 'id', 'append');
+SELECT count(master_create_empty_shard('unlogged_append')) FROM generate_series(1, 4);
+SELECT citus_set_node_property('localhost', :worker_2_port, 'shouldhaveshards', true);
+SELECT table_name, count(*) AS planned_moves
+FROM get_rebalance_table_shards_plan(rebalance_strategy => 'by_shard_count')
+GROUP BY table_name ORDER BY table_name::text;
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'force_logical');
+DROP TABLE logged_append, unlogged_append;
 DROP SCHEMA background_rebalance_unlogged;
