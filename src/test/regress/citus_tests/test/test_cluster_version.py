@@ -477,6 +477,58 @@ def test_peer_without_exchange_function(cluster_factory, lookup):
     wait_until(coord, VERSION_QUERY, local_version)
 
 
+def test_peer_in_the_middle_of_an_upgrade(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    extension_version = worker.sql_value(
+        "SELECT extversion FROM pg_extension WHERE extname = 'citus'"
+    )
+    set_extension_version = (
+        "UPDATE pg_extension SET extversion = %s WHERE extname = 'citus'"
+    )
+    exchange_call_pattern = re.compile(
+        r"statement: SELECT citus_internal\.exchange_node_version\("
+    )
+    wait_until(coord, VERSION_QUERY, local_version)
+
+    # In the middle of an upgrade to a new major version, until ALTER EXTENSION
+    # citus UPDATE runs, the loaded Citus version of a node does not match the
+    # version of its extension, and Citus functions raise an error in its new
+    # sessions. A worker that restarts while its extension claims to have the
+    # next major version gets there.
+    next_major_version = f"{int(extension_version.split('.')[0]) + 1}.0-1"
+    worker.configure("log_statement = 'all'")
+    worker.sql(set_extension_version, (next_major_version,))
+    try:
+        worker.restart()
+        with worker.log_handle() as log:
+            # the version of the worker is older than a second, so the
+            # coordinator rechecks it in the next iteration of its maintenance
+            # daemon, and retries 5 seconds later
+            set_recheck_interval(coord, "1s")
+
+            worker_log = ""
+            deadline = time.monotonic() + 60
+            while len(exchange_call_pattern.findall(worker_log)) < 2:
+                assert time.monotonic() < deadline, worker_log
+                time.sleep(0.1)
+                worker_log += log.read()
+
+        # The other nodes call the exchange function on their own, so rather
+        # than raise an error on every attempt, like other Citus functions do,
+        # it returns no version, and the coordinator forgets the version that it
+        # had for the worker.
+        assert "loaded Citus library version differs" not in worker_log, worker_log
+        assert coord.sql_value(VERSION_QUERY) is None
+    finally:
+        worker.sql(set_extension_version, (extension_version,))
+
+    # once the upgrade is finished, a retry learns the version of the worker
+    wait_until(coord, VERSION_QUERY, local_version)
+
+
 def test_unreachable_peer_keeps_its_version(cluster_factory):
     cluster = cluster_factory(1)
     coord = cluster.coordinator

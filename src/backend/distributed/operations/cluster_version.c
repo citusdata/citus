@@ -26,9 +26,12 @@
  * Before calling a peer, the daemon checks that the peer has the exchange
  * function, since calling it on a peer that runs an older Citus version, e.g.
  * during an upgrade or after a rollback, would log an error there on every
- * attempt. A peer that answers without reporting its version, e.g. because it
- * does not have the function, loses its entry, since the version known before
- * can be higher than the one it runs now. A peer that cannot be reached keeps
+ * attempt. For the same reason, the function returns NULL rather than raise an
+ * error while the loaded Citus version of its node does not match the version
+ * of its extension, e.g. in the middle of an upgrade to a new major version. A
+ * peer that answers without reporting its version, e.g. because it does not
+ * have the function, loses its entry, since the version known before can be
+ * higher than the one it runs now. A peer that cannot be reached keeps
  * its entry: queries cannot reach it either, and a retry checks it once it is
  * back.
  *
@@ -366,14 +369,25 @@ citus_minimum_cluster_version_num(PG_FUNCTION_ARGS)
  * receiver cannot find there (node ID 0, or metadata not synced yet) is
  * ignored; the receiver's own daemon contacts it once it appears in the
  * metadata.
+ *
+ * While the loaded Citus version of the receiver does not match the version of
+ * its extension, e.g. in the middle of an upgrade to a new major version, it
+ * returns NULL rather than raise an error like other Citus functions do: the
+ * daemons of the other nodes call it on their own, and retry it until it
+ * reports a version, so an error would be logged here on every attempt until
+ * the upgrade is finished. They treat NULL like an error, as a version that was
+ * not reported.
  */
 Datum
 citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
 {
-	CheckCitusVersion(ERROR);
-
 	/* only called by superuser over an internal connection */
 	EnsureSuperUser();
+
+	if (!CheckCitusVersion(DEBUG1))
+	{
+		PG_RETURN_NULL();
+	}
 
 	int32 senderNodeId = PG_GETARG_INT32(0);
 	int32 senderVersion = PG_GETARG_INT32(1);
@@ -796,9 +810,9 @@ AnnounceLocalCitusVersion(void)
  * ExchangeCitusVersionWithPeer runs citus_internal.exchange_node_version() on the
  * peer at the other end of the connection, telling it our node ID and version
  * and receiving its version in *peerVersion, and returns how that went. It does
- * not raise: failures are expected while a peer restarts, or while it runs a
- * Citus version without the exchange function, so they are only logged at
- * DEBUG1.
+ * not raise: failures are expected while a peer restarts, while it runs a Citus
+ * version without the exchange function, or in the middle of its upgrade, so
+ * they are only logged at DEBUG1.
  *
  * It first checks that the peer has the function, since calling a function that
  * does not exist logs an error on the peer, which would happen on every
@@ -852,9 +866,10 @@ ExchangeCitusVersionWithPeer(MultiConnection *connection, int32 announcedNodeId,
 /*
  * FailedExchangeResult tells why a command of an exchange over the connection
  * failed: if the connection broke, the peer could not be reached, e.g. because
- * it is restarting. Otherwise, the peer answered with an error, e.g. because
- * the exchange function was dropped, or because its loaded Citus version does
- * not match the version of its extension, so it did not report its version.
+ * it is restarting. Otherwise, the peer answered without reporting its version:
+ * with an error, e.g. because the exchange function was dropped, or with NULL,
+ * because its loaded Citus version does not match the version of its
+ * extension.
  */
 static ExchangeResult
 FailedExchangeResult(MultiConnection *connection)
@@ -872,7 +887,8 @@ FailedExchangeResult(MultiConnection *connection)
 /*
  * RunSingleIntCommand runs command over the connection and returns its single
  * integer result in *value. Best-effort: returns false (without raising) if the
- * command failed or did not return a single non-NULL value.
+ * command failed or did not return a single non-NULL value, and logs why at
+ * DEBUG1.
  */
 static bool
 RunSingleIntCommand(MultiConnection *connection, const char *command, int64 *value)
@@ -896,6 +912,11 @@ RunSingleIntCommand(MultiConnection *connection, const char *command, int64 *val
 	{
 		*value = ParseIntField(result, 0, 0);
 		succeeded = true;
+	}
+	else
+	{
+		ereport(DEBUG1, (errmsg("node %s:%d did not return a value for: %s",
+								connection->hostname, connection->port, command)));
 	}
 
 	PQclear(result);
