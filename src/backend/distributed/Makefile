@@ -98,7 +98,7 @@ cleanup-before-install:
 
 install: cleanup-before-install install-cdc
 
-install-cdc:
+install-cdc: cdc
 	$(MAKE) -C cdc install
 
 # install and install-downgrades should be run sequentially
