@@ -1074,13 +1074,14 @@ CREATE OR REPLACE FUNCTION pg_catalog.get_all_active_client_backend_count()
 ALTER SYSTEM SET citus.max_cached_conns_per_worker TO 0;
 SELECT pg_reload_conf();
 
--- disable deadlock detection and re-trigger 2PC recovery
+-- disable deadlock detection and cluster version tracking, and re-trigger 2PC recovery
 -- once more when citus.max_cached_conns_per_worker is zero
 -- so that we can be sure that the connections established for
 -- maintanince daemon is closed properly.
 -- this is to prevent random failures in the tests (otherwise, we
 -- might see connections established for this operations)
 ALTER SYSTEM SET citus.distributed_deadlock_detection_factor TO -1;
+ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
 ALTER SYSTEM SET citus.recover_2pc_interval TO '1ms';
 SELECT pg_reload_conf();
 SELECT pg_sleep(0.1);
@@ -1406,6 +1407,7 @@ COPY another_schema_table(a) FROM PROGRAM 'seq 32';
 -- set the values to originals back
 ALTER SYSTEM RESET citus.max_cached_conns_per_worker;
 ALTER SYSTEM RESET citus.distributed_deadlock_detection_factor;
+ALTER SYSTEM RESET citus.enable_cluster_version_tracking;
 ALTER SYSTEM RESET citus.recover_2pc_interval;
 ALTER SYSTEM RESET citus.distributed_deadlock_detection_factor;
 ALTER SYSTEM RESET citus.local_shared_pool_size;
