@@ -9,10 +9,12 @@ does not record the version that a peer announces, but if it differs from the
 one that it has for the endpoint that its pg_dist_node lists for the announced
 node ID, it looks the version up there again. The pg_regress test
 cluster_version covers the rest; these tests need standbys, promotions,
-restarts and changes of server settings.
+restarts, changes of server settings and nodes that do not respond.
 """
 
+import os
 import re
+import signal
 import time
 
 import pytest
@@ -496,3 +498,71 @@ def test_unreachable_peer_keeps_its_version(cluster_factory):
             time.sleep(0.2)
     finally:
         worker.start()
+
+
+def postmaster_pid(node):
+    """Returns the PID of the postmaster of node"""
+    with (node.pgdata / "postmaster.pid").open() as f:
+        return int(f.readline())
+
+
+def test_unresponsive_peers_time_out_together(cluster_factory):
+    cluster = cluster_factory(2)
+    coord = cluster.coordinator
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    daemon_query = """
+        SELECT count(*) FROM pg_stat_activity
+        WHERE application_name = 'Citus Maintenance Daemon'
+          AND datname = current_database()
+    """
+    timeout_pattern = re.compile(
+        r"^(\d+\.\d+) WARNING:  could not establish connection after 3000 ms$",
+        re.MULTILINE,
+    )
+    wait_until(coord, VERSION_QUERY, local_version)
+
+    # Connection attempts to a node whose postmaster is stopped hang, like those
+    # to a node whose machine is off, until citus.node_connection_timeout. The
+    # other tasks of the maintenance daemon that connect to the workers are
+    # turned off, so that only the exchanges hang, and shard cleanup wakes the
+    # daemon up every 200 ms, so that it retries as soon as it may. The log
+    # lines start with their time.
+    coord.configure(
+        "citus.node_connection_timeout = '3s'",
+        "citus.distributed_deadlock_detection_factor = -1",
+        "citus.recover_2pc_interval = -1",
+        "citus.defer_shard_delete_interval = '200ms'",
+        "log_line_prefix = '%n '",
+    )
+
+    # a restart empties the version map, so the maintenance daemon calls both
+    # workers in its first iteration
+    coord.stop()
+    worker_pids = [postmaster_pid(worker) for worker in cluster.workers]
+    for pid in worker_pids:
+        os.kill(pid, signal.SIGSTOP)
+    try:
+        with coord.log_handle() as log:
+            coord.start()
+            wait_until(coord, daemon_query, 1)
+
+            coord_log = ""
+            timeout_times = []
+            deadline = time.monotonic() + 60
+            while len(timeout_times) < 2:
+                assert time.monotonic() < deadline, coord_log
+                time.sleep(0.1)
+                coord_log += log.read()
+                timeout_times = [float(t) for t in timeout_pattern.findall(coord_log)]
+    finally:
+        for pid in worker_pids:
+            os.kill(pid, signal.SIGCONT)
+
+    # The daemon establishes the connections to both workers at the same time,
+    # so they time out together rather than one after the other, 3 seconds
+    # apart. It retries them 5 seconds after that, rather than 5 seconds after
+    # the iteration started, of which the timeout used up 3 seconds.
+    assert timeout_times[1] - timeout_times[0] >= 7.9, coord_log
+
+    # once the workers answer again, a retry learns their versions
+    wait_until(coord, VERSION_QUERY, local_version)
