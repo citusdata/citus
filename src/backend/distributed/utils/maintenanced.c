@@ -728,14 +728,15 @@ CitusMaintenanceDaemonMain(Datum main_arg)
 
 		/*
 		 * Make sure this node knows the loaded Citus version of every active
-		 * primary peer, announcing its own in the same round-trip, so
-		 * citus_minimum_cluster_version() can be answered locally on every
-		 * node. This compares the version map with pg_dist_node on every
-		 * iteration rather than reacting to invalidations (which this loop
-		 * swallows by resetting the metadata cache before each transaction), so
-		 * node additions, endpoint changes, changed versions that peers
-		 * announced, and failed exchanges are always (re)tried, the latter with
-		 * a backoff. Known peers are rechecked every
+		 * peer that it reads from (the primaries, or on a read replica, the
+		 * secondaries of its cluster), announcing its own in the same
+		 * round-trip, so citus_minimum_cluster_version() can be answered
+		 * locally on every node. This compares the version map with
+		 * pg_dist_node on every iteration rather than reacting to invalidations
+		 * (which this loop swallows by resetting the metadata cache before each
+		 * transaction), so node additions, endpoint changes, changed versions
+		 * that peers announced, and failed exchanges are always (re)tried, the
+		 * latter with a backoff. Known peers are rechecked every
 		 * citus.cluster_version_recheck_interval. Standbys only learn the
 		 * versions, announcing node ID 0 instead of their primary's, and only
 		 * while rechecks are enabled. citus.enable_cluster_version_tracking
