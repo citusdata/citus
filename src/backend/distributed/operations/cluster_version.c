@@ -51,7 +51,11 @@
  *
  * Exchanges borrow an idle connection that the daemon already holds to the
  * peer (deadlock detection keeps one to every node by default), and otherwise
- * use a connection that is closed right after the exchange.
+ * use a connection that is closed right after the exchange. The daemon
+ * establishes the connections to all peers that it calls in an iteration at
+ * the same time, like deadlock detection, so that peers whose connection
+ * attempts hang, e.g. because their machine is off, hold it up for at most
+ * citus.node_connection_timeout in total rather than for that long each.
  *
  * Hot standbys only learn the versions of the nodes that they read from,
  * announcing node ID 0 so that peers ignore them rather than check them against
@@ -129,8 +133,8 @@
 		"'citus_internal.exchange_node_version(integer,integer)') IS NOT NULL)::int"
 
 /*
- * A peer whose exchange failed is retried after EXCHANGE_RETRY_MIN_DELAY_MS,
- * and the delay doubles with each further failure up to
+ * A peer whose exchange failed is retried EXCHANGE_RETRY_MIN_DELAY_MS after the
+ * failure, and the delay doubles with each further failure up to
  * EXCHANGE_RETRY_MAX_DELAY_MS.
  */
 #define EXCHANGE_RETRY_MIN_DELAY_MS (5 * 1000)
@@ -206,6 +210,16 @@ typedef enum ExchangeResult
 	EXCHANGE_VERSION_NOT_REPORTED
 } ExchangeResult;
 
+/* a peer that the maintenance daemon exchanges versions with in an iteration */
+typedef struct PeerExchange
+{
+	WorkerNode *peer;
+	MultiConnection *connection;
+
+	/* whether the connection is an idle one of the daemon, rather than our own */
+	bool borrowedConnection;
+} PeerExchange;
+
 /* control struct guarding the shared-memory map */
 typedef struct ClusterVersionControlData
 {
@@ -266,7 +280,7 @@ static void ForgetNodeVersionsLearnedInRecovery(void);
 static void ForgetNodeCitusVersion(const char *nodeName, int32 nodePort);
 static void PruneStaleNodeVersions(List *activeNodeList);
 static bool NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort);
-static ExchangeResult ExchangeCitusVersionWithPeer(WorkerNode *peer,
+static ExchangeResult ExchangeCitusVersionWithPeer(MultiConnection *connection,
 												   int32 announcedNodeId,
 												   int32 *peerVersion);
 static ExchangeResult FailedExchangeResult(MultiConnection *connection);
@@ -274,7 +288,7 @@ static bool RunSingleIntCommand(MultiConnection *connection, const char *command
 								int64 *value);
 static MultiConnection * BorrowIdleConnection(WorkerNode *peer);
 static bool ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now);
-static void RecordFailedExchange(WorkerNode *peer, TimestampTz now);
+static void RecordFailedExchange(WorkerNode *peer, TimestampTz failureTime);
 static void PruneExchangeRetryState(List *activeNodeList, TimestampTz now);
 static uint32 NodeCitusVersionHashHash(const void *key, Size keysize);
 static int NodeCitusVersionHashCompare(const void *a, const void *b, Size keysize);
@@ -589,12 +603,15 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion,
  * current are skipped without a round-trip. Every other peer, i.e. one without
  * an entry or one that is due for a recheck, is sent this node's version and
  * its reply is recorded. A failed exchange is retried after a delay that
- * doubles with each failure, up to a minute; whether the version known before
- * is kept depends on how it failed, see below. Peers are called one at a time,
- * so a peer whose connection attempts hang holds up the daemon for up to
- * citus.node_connection_timeout per attempt; the retry delay limits this to
- * about one attempt per minute for each such peer. Must run inside a
- * transaction.
+ * starts when it failed and doubles with each failure, up to a minute; whether
+ * the version known before is kept depends on how it failed, see below. The
+ * connections to all these peers are established at the same time, so peers
+ * whose connection attempts hang hold up the daemon for up to
+ * citus.node_connection_timeout per iteration in total, rather than per peer.
+ * Peers that fail together are retried together, so for peers that stop
+ * responding at the same time, this happens about once a minute. The exchanges
+ * then run one at a time, which is quick for peers that answer. Must run inside
+ * a transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
@@ -652,6 +669,8 @@ AnnounceLocalCitusVersion(void)
 
 	TimestampTz now = GetCurrentTimestamp();
 	int recheckCount = 0;
+	List *exchangeList = NIL;
+	List *newConnectionList = NIL;
 
 	WorkerNode *peer = NULL;
 	foreach_declared_ptr(peer, nodeList)
@@ -684,6 +703,68 @@ AnnounceLocalCitusVersion(void)
 		}
 
 		/*
+		 * Borrow an idle connection that the daemon already holds to the peer,
+		 * which is usually the one of deadlock detection. Otherwise, start a
+		 * connection of our own, which is closed right after the exchange, so
+		 * that the daemon does not leave an idle connection behind on every
+		 * peer, which would show up in citus_stat_activity there.
+		 */
+		PeerExchange *exchange = palloc0(sizeof(PeerExchange));
+		exchange->peer = peer;
+		exchange->connection = BorrowIdleConnection(peer);
+		exchange->borrowedConnection = exchange->connection != NULL;
+		if (!exchange->borrowedConnection)
+		{
+			exchange->connection = StartNodeConnection(FORCE_NEW_CONNECTION,
+													   peer->workerName,
+													   peer->workerPort);
+			newConnectionList = lappend(newConnectionList, exchange->connection);
+		}
+
+		exchangeList = lappend(exchangeList, exchange);
+	}
+
+	/*
+	 * Establish our own connections at the same time, like deadlock detection,
+	 * so that peers whose connection attempts hang, e.g. because their machine
+	 * is off, hold up the daemon for at most citus.node_connection_timeout in
+	 * total, rather than for that long each.
+	 */
+	if (newConnectionList != NIL)
+	{
+		FinishConnectionListEstablishment(newConnectionList);
+	}
+
+	/*
+	 * The retry delays of failed exchanges count from here, after the connection
+	 * attempts, rather than from the start of the iteration, so that they still
+	 * separate the attempts when the connection attempts took up to
+	 * citus.node_connection_timeout. Counting from the same moment also keeps
+	 * peers that fail together on the same schedule, so that their retries keep
+	 * sharing one timeout.
+	 */
+	TimestampTz attemptEndTime = GetCurrentTimestamp();
+
+	PeerExchange *exchange = NULL;
+	foreach_declared_ptr(exchange, exchangeList)
+	{
+		peer = exchange->peer;
+
+		int32 peerVersion = 0;
+		ExchangeResult exchangeResult =
+			ExchangeCitusVersionWithPeer(exchange->connection, announcedNodeId,
+										 &peerVersion);
+
+		/*
+		 * A borrowed connection stays cached for its owner; if it broke, it is
+		 * closed at the end of the transaction anyway.
+		 */
+		if (!exchange->borrowedConnection)
+		{
+			CloseConnection(exchange->connection);
+		}
+
+		/*
 		 * A peer that answers without reporting its version might run a Citus
 		 * version without the exchange function, e.g. after a rollback, so the
 		 * version known before might be higher than the one it runs: forget it,
@@ -693,9 +774,6 @@ AnnounceLocalCitusVersion(void)
 		 * it once it is back. A version that does not fit into a full map is
 		 * not recorded. In all these cases, the peer is retried after a delay.
 		 */
-		int32 peerVersion = 0;
-		ExchangeResult exchangeResult =
-			ExchangeCitusVersionWithPeer(peer, announcedNodeId, &peerVersion);
 		if (exchangeResult == EXCHANGE_VERSION_NOT_REPORTED)
 		{
 			ForgetNodeCitusVersion(peer->workerName, peer->workerPort);
@@ -705,7 +783,7 @@ AnnounceLocalCitusVersion(void)
 			!SetNodeCitusVersion(peer->workerName, peer->workerPort, peerVersion,
 								 inRecovery))
 		{
-			RecordFailedExchange(peer, now);
+			RecordFailedExchange(peer, attemptEndTime);
 		}
 	}
 
@@ -716,10 +794,11 @@ AnnounceLocalCitusVersion(void)
 
 /*
  * ExchangeCitusVersionWithPeer runs citus_internal.exchange_node_version() on the
- * peer, telling it our node ID and version and receiving its version in
- * *peerVersion, and returns how that went. It does not raise: failures are
- * expected while a peer restarts, or while it runs a Citus version without the
- * exchange function, so they are only logged at DEBUG1.
+ * peer at the other end of the connection, telling it our node ID and version
+ * and receiving its version in *peerVersion, and returns how that went. It does
+ * not raise: failures are expected while a peer restarts, or while it runs a
+ * Citus version without the exchange function, so they are only logged at
+ * DEBUG1.
  *
  * It first checks that the peer has the function, since calling a function that
  * does not exist logs an error on the peer, which would happen on every
@@ -727,25 +806,9 @@ AnnounceLocalCitusVersion(void)
  * that is rolled back to an older Citus version loses it.
  */
 static ExchangeResult
-ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
+ExchangeCitusVersionWithPeer(MultiConnection *connection, int32 announcedNodeId,
 							 int32 *peerVersion)
 {
-	/*
-	 * Borrow an idle connection that the daemon already holds to the peer,
-	 * which is usually the one of deadlock detection. Otherwise, use a
-	 * connection of our own and close it right away, so that the daemon does
-	 * not leave an idle connection behind on every peer, which would show up
-	 * in citus_stat_activity there.
-	 */
-	MultiConnection *connection = BorrowIdleConnection(peer);
-	bool borrowedConnection = connection != NULL;
-	if (!borrowedConnection)
-	{
-		int connectionFlags = FORCE_NEW_CONNECTION;
-		connection = GetNodeConnection(connectionFlags, peer->workerName,
-									   peer->workerPort);
-	}
-
 	ExchangeResult result = EXCHANGE_PEER_UNREACHABLE;
 	int64 functionExists = 0;
 	int64 version = 0;
@@ -764,7 +827,7 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 	{
 		ereport(DEBUG1, (errmsg("node %s:%d does not have "
 								"citus_internal.exchange_node_version()",
-								peer->workerName, peer->workerPort)));
+								connection->hostname, connection->port)));
 		result = EXCHANGE_VERSION_NOT_REPORTED;
 	}
 	else
@@ -780,15 +843,6 @@ ExchangeCitusVersionWithPeer(WorkerNode *peer, int32 announcedNodeId,
 		{
 			result = FailedExchangeResult(connection);
 		}
-	}
-
-	/*
-	 * A borrowed connection stays cached for its owner; if it broke, it is
-	 * closed at the end of the transaction anyway.
-	 */
-	if (!borrowedConnection)
-	{
-		CloseConnection(connection);
 	}
 
 	return result;
@@ -898,12 +952,12 @@ ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now)
 
 
 /*
- * RecordFailedExchange schedules the next exchange attempt with the peer,
- * doubling the retry delay of the previous failure up to
- * EXCHANGE_RETRY_MAX_DELAY_MS.
+ * RecordFailedExchange schedules the next exchange attempt with the peer, a
+ * retry delay after failureTime, doubling the retry delay of the previous
+ * failure up to EXCHANGE_RETRY_MAX_DELAY_MS.
  */
 static void
-RecordFailedExchange(WorkerNode *peer, TimestampTz now)
+RecordFailedExchange(WorkerNode *peer, TimestampTz failureTime)
 {
 	if (PeerExchangeRetryHash == NULL)
 	{
@@ -933,7 +987,7 @@ RecordFailedExchange(WorkerNode *peer, TimestampTz now)
 							   Min(retryEntry->retryDelayMs * 2,
 								   EXCHANGE_RETRY_MAX_DELAY_MS) :
 							   EXCHANGE_RETRY_MIN_DELAY_MS;
-	retryEntry->nextAttemptTime = TimestampTzPlusMilliseconds(now,
+	retryEntry->nextAttemptTime = TimestampTzPlusMilliseconds(failureTime,
 															  retryEntry->retryDelayMs);
 }
 
