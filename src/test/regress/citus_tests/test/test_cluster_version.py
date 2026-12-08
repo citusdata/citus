@@ -529,6 +529,43 @@ def test_peer_in_the_middle_of_an_upgrade(cluster_factory):
     wait_until(coord, VERSION_QUERY, local_version)
 
 
+def test_peer_with_locked_node_metadata(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    recorded_at_query = """
+        SELECT recorded_at FROM node_version_map()
+        WHERE node_port = %s
+          AND database_oid = (SELECT oid FROM pg_database
+                              WHERE datname = current_database())
+    """
+    wait_until(coord, VERSION_QUERY, local_version)
+    create_version_map_function(coord)
+
+    # While an ACCESS EXCLUSIVE lock on pg_dist_node is held or waited for, e.g.
+    # by a VACUUM FULL that waits for a long transaction, lookups in the node
+    # metadata wait, and so would queries of this test that start on the worker.
+    # The exchange function does not wait for the lock, but skips the check of
+    # the announced version, since the maintenance daemons of the other nodes
+    # wait for its answers without a time limit. The coordinator thus keeps
+    # rechecking the worker, which refreshes the version that it has for it.
+    with worker.cur(autocommit=False) as locker:
+        locker.execute("LOCK TABLE pg_dist_node IN ACCESS EXCLUSIVE MODE")
+        set_recheck_interval(coord, "1s")
+
+        # the first refresh might come from a call that the lock waited for,
+        # the second one comes from a call that started while the lock was held
+        for _ in range(2):
+            recorded_at = coord.sql_value(recorded_at_query, (worker.port,))
+            wait_until(
+                coord,
+                f"SELECT ({recorded_at_query}) > %s",
+                True,
+                (worker.port, recorded_at),
+            )
+
+
 def test_unreachable_peer_keeps_its_version(cluster_factory):
     cluster = cluster_factory(1)
     coord = cluster.coordinator

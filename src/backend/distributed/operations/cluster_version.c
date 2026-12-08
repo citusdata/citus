@@ -39,7 +39,9 @@
  * An announced version is not recorded, since another server can announce the
  * node ID of the peer, e.g. a clone that is being promoted; if it differs from
  * the version that the receiver has, the receiver looks up the version at the
- * endpoint again. See CheckAnnouncedNodeCitusVersion().
+ * endpoint again. See CheckAnnouncedNodeCitusVersion(). A receiver that cannot
+ * lock pg_dist_node right away skips this check rather than hold up the daemon
+ * of the sender, and relies on its rechecks instead.
  *
  * Announcements cannot reach every node, though: a node that is not listed in
  * a peer's pg_dist_node (e.g. a coordinator that was never added to the
@@ -102,6 +104,7 @@
 #include "common/hashfn.h"
 #include "common/pg_prng.h"
 #include "storage/ipc.h"
+#include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "utils/builtins.h"
@@ -370,6 +373,15 @@ citus_minimum_cluster_version_num(PG_FUNCTION_ARGS)
  * ignored; the receiver's own daemon contacts it once it appears in the
  * metadata.
  *
+ * Finding the sender's endpoint needs a lock on pg_dist_node, for which the
+ * receiver does not wait. The sender's daemon waits for the answer without a
+ * time limit, so while an ACCESS EXCLUSIVE lock on pg_dist_node is held or
+ * waited for, e.g. by a VACUUM FULL that waits for a long transaction, waiting
+ * for it would hold up the daemon of the sender, and soon those of all other
+ * nodes, until the lock is released. The receiver skips the check instead; a
+ * changed version that it misses this way is noticed at its next recheck of
+ * the sender.
+ *
  * While the loaded Citus version of the receiver does not match the version of
  * its extension, e.g. in the middle of an upgrade to a new major version, it
  * returns NULL rather than raise an error like other Citus functions do: the
@@ -394,11 +406,21 @@ citus_internal_exchange_node_version(PG_FUNCTION_ARGS)
 
 	if (senderNodeId > 0)
 	{
-		WorkerNode *senderNode = LookupNodeByNodeId(senderNodeId);
-		if (senderNode != NULL)
+		/* do not wait for a lock on pg_dist_node, see above */
+		if (ConditionalLockRelationOid(DistNodeRelationId(), AccessShareLock))
 		{
-			CheckAnnouncedNodeCitusVersion(senderNode->workerName,
-										   senderNode->workerPort, senderVersion);
+			WorkerNode *senderNode = LookupNodeByNodeId(senderNodeId);
+			if (senderNode != NULL)
+			{
+				CheckAnnouncedNodeCitusVersion(senderNode->workerName,
+											   senderNode->workerPort, senderVersion);
+			}
+		}
+		else
+		{
+			ereport(DEBUG1, (errmsg("skipping the check of the Citus version that "
+									"node %d announced, since pg_dist_node is "
+									"locked", senderNodeId)));
 		}
 	}
 
