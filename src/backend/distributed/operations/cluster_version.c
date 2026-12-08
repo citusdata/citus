@@ -88,7 +88,9 @@
  * C code checks a required version with CitusClusterVersionAtLeast(), which is
  * false in the same cases. CitusMinimumClusterVersionNum() only reports them in
  * its allKnown argument, and otherwise returns the minimum of the versions that
- * are known.
+ * are known. citus_node_versions() lists these nodes with the version that this
+ * node knows for each and when it was last confirmed, so that operators can see
+ * which node is not known.
  *
  * citus.enable_cluster_version_tracking turns the tracking off: the daemon
  * then does not contact other nodes for it, and both functions return NULL
@@ -132,6 +134,7 @@
 #include "distributed/metadata_utility.h"
 #include "distributed/remote_commands.h"
 #include "distributed/time_constants.h"
+#include "distributed/tuplestore.h"
 #include "distributed/worker_manager.h"
 
 #define EXCHANGE_NODE_VERSION_COMMAND \
@@ -168,6 +171,9 @@
 /* number of columns StoreNodeCitusVersions() returns */
 #define NODE_CITUS_VERSION_COLUMNS 5
 
+/* number of columns citus_node_versions() returns */
+#define CITUS_NODE_VERSIONS_COLUMNS 5
+
 
 /*
  * Hash key: a node's endpoint as listed in pg_dist_node of a database. Each
@@ -200,6 +206,24 @@ typedef struct NodeCitusVersionEntry
 	 */
 	bool learnedInRecovery;
 } NodeCitusVersionEntry;
+
+/*
+ * The loaded Citus version that this node knows for a node that the queries of
+ * the connection read from, see GetKnownNodeCitusVersions().
+ */
+typedef struct KnownNodeCitusVersion
+{
+	WorkerNode *node;
+
+	/* the local node reports its own version, which needs no confirmation */
+	bool isLocalNode;
+
+	/* the version, or 0 while it is not known */
+	int32 citusVersion;
+
+	/* when a version of another node was last confirmed */
+	TimestampTz lastConfirmed;
+} KnownNodeCitusVersion;
 
 /* what the map knows about the version of a peer */
 typedef enum PeerVersionState
@@ -277,9 +301,11 @@ static bool ReportedFullNodeVersionMap = false;
 PG_FUNCTION_INFO_V1(citus_version_num);
 PG_FUNCTION_INFO_V1(citus_minimum_cluster_version);
 PG_FUNCTION_INFO_V1(citus_minimum_cluster_version_num);
+PG_FUNCTION_INFO_V1(citus_node_versions);
 PG_FUNCTION_INFO_V1(citus_internal_exchange_node_version);
 
 static text * CitusVersionNumToText(int32 versionNum);
+static List * GetKnownNodeCitusVersions(void);
 static void InitNodeCitusVersionHashKey(NodeCitusVersionHashKey *key,
 										const char *nodeName, int32 nodePort);
 static NodeCitusVersionEntry * FindNodeCitusVersionEntry(const char *nodeName,
@@ -365,6 +391,64 @@ citus_minimum_cluster_version_num(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_INT32(minimumVersion);
+}
+
+
+/*
+ * citus_node_versions lists the active nodes that the queries of the
+ * connection read from, which citus_minimum_cluster_version() covers, with the
+ * loaded Citus version that this node knows for each and when it was last
+ * confirmed, so that operators can see which node makes the minimum NULL: its
+ * version is NULL. The local node reports its own version, which needs no
+ * confirmation.
+ */
+Datum
+citus_node_versions(PG_FUNCTION_ARGS)
+{
+	CheckCitusVersion(ERROR);
+
+	TupleDesc tupleDescriptor = NULL;
+	Tuplestorestate *tupleStore = SetupTuplestore(fcinfo, &tupleDescriptor);
+
+	List *knownVersionList = GetKnownNodeCitusVersions();
+
+	KnownNodeCitusVersion *knownVersion = NULL;
+	foreach_declared_ptr(knownVersion, knownVersionList)
+	{
+		Datum values[CITUS_NODE_VERSIONS_COLUMNS];
+		bool isNulls[CITUS_NODE_VERSIONS_COLUMNS];
+
+		memset(values, 0, sizeof(values));
+		memset(isNulls, false, sizeof(isNulls));
+
+		values[0] = PointerGetDatum(cstring_to_text(knownVersion->node->workerName));
+		values[1] = Int32GetDatum(knownVersion->node->workerPort);
+
+		int32 citusVersion = knownVersion->citusVersion;
+		if (citusVersion > 0)
+		{
+			values[2] = PointerGetDatum(CitusVersionNumToText(citusVersion));
+			values[3] = Int32GetDatum(citusVersion);
+		}
+		else
+		{
+			isNulls[2] = true;
+			isNulls[3] = true;
+		}
+
+		if (citusVersion > 0 && !knownVersion->isLocalNode)
+		{
+			values[4] = TimestampTzGetDatum(knownVersion->lastConfirmed);
+		}
+		else
+		{
+			isNulls[4] = true;
+		}
+
+		tuplestore_putvalues(tupleStore, tupleDescriptor, values, isNulls);
+	}
+
+	PG_RETURN_VOID();
 }
 
 
@@ -503,17 +587,14 @@ CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
 
 
 /*
- * CitusMinimumClusterVersionNum walks the active nodes that the queries of the
- * current connection read from (see ActiveReadableNodeList()) and returns the
- * smallest loaded Citus version among them, reading remote versions from the
- * shared-memory map. These are the primaries, or with citus.use_secondary_nodes
- * set to 'always' the secondaries of citus.cluster_name, e.g. on the nodes of a
- * follower cluster that serves as a read replica. The local node is answered
- * from CITUS_VERSION_NUM. If allKnown is not NULL, it is set to false when the
- * version of any of these nodes is not known for its current endpoint; the
- * returned value then only covers the known nodes, and can be higher than the
- * version of a node that is not known, so feature checks should use
- * CitusClusterVersionAtLeast(), which returns false then.
+ * GetKnownNodeCitusVersions returns, for each active node that the queries of
+ * the current connection read from (see ActiveReadableNodeList()), the loaded
+ * Citus version that this node knows for it, as a list of
+ * KnownNodeCitusVersion. These are the primaries, or with
+ * citus.use_secondary_nodes set to 'always' the secondaries of
+ * citus.cluster_name, e.g. on the nodes of a follower cluster that serves as a
+ * read replica. The local node reports CITUS_VERSION_NUM, and the others the
+ * version that the shared-memory map has for their current endpoint, if any.
  *
  * The maintenance daemon only tracks the nodes that its server reads from,
  * which depend on the settings in the configuration of the server, so the
@@ -528,8 +609,8 @@ CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
  * citus.enable_cluster_version_tracking is off, the learned versions are not
  * used either, since nothing keeps them current.
  */
-int32
-CitusMinimumClusterVersionNum(bool *allKnown)
+static List *
+GetKnownNodeCitusVersions(void)
 {
 	bool inRecovery = RecoveryInProgress();
 	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
@@ -542,36 +623,82 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 	bool ignoreLearnedVersions = !EnableClusterVersionTracking ||
 								 (inRecovery && !RechecksEnabled());
 
-	int32 minimumVersion = CITUS_VERSION_NUM;
-	bool everythingKnown = true;
-
-	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
+	List *knownVersionList = NIL;
 
 	WorkerNode *workerNode = NULL;
 	foreach_declared_ptr(workerNode, nodeList)
 	{
-		if (!inRecovery && workerNode->nodeId == localNodeId)
+		KnownNodeCitusVersion *knownVersion = palloc0(sizeof(KnownNodeCitusVersion));
+		knownVersion->node = workerNode;
+		knownVersion->isLocalNode = !inRecovery && workerNode->nodeId == localNodeId;
+		if (knownVersion->isLocalNode)
 		{
-			/* local node contributes its own compiled version */
+			knownVersion->citusVersion = CITUS_VERSION_NUM;
+		}
+
+		knownVersionList = lappend(knownVersionList, knownVersion);
+	}
+
+	if (ignoreLearnedVersions)
+	{
+		return knownVersionList;
+	}
+
+	LWLockAcquire(&ClusterVersionControl->lock, LW_SHARED);
+
+	KnownNodeCitusVersion *learnedVersion = NULL;
+	foreach_declared_ptr(learnedVersion, knownVersionList)
+	{
+		if (learnedVersion->isLocalNode)
+		{
 			continue;
 		}
 
 		NodeCitusVersionEntry *entry =
-			FindNodeCitusVersionEntry(workerNode->workerName, workerNode->workerPort);
-
-		if (entry == NULL || entry->citusVersion <= 0 || ignoreLearnedVersions)
+			FindNodeCitusVersionEntry(learnedVersion->node->workerName,
+									  learnedVersion->node->workerPort);
+		if (entry != NULL && entry->citusVersion > 0)
 		{
-			everythingKnown = false;
-			continue;
-		}
-
-		if (entry->citusVersion < minimumVersion)
-		{
-			minimumVersion = entry->citusVersion;
+			learnedVersion->citusVersion = entry->citusVersion;
+			learnedVersion->lastConfirmed = entry->recordedAt;
 		}
 	}
 
 	LWLockRelease(&ClusterVersionControl->lock);
+
+	return knownVersionList;
+}
+
+
+/*
+ * CitusMinimumClusterVersionNum returns the smallest loaded Citus version among
+ * the active nodes that the queries of the current connection read from, as
+ * GetKnownNodeCitusVersions() returns them, and CITUS_VERSION_NUM. If allKnown
+ * is not NULL, it is set to false when the version of any of these nodes is
+ * not known for its current endpoint; the returned value then only covers the
+ * known nodes, and can be higher than the version of a node that is not known,
+ * so feature checks should use CitusClusterVersionAtLeast(), which returns
+ * false then.
+ */
+int32
+CitusMinimumClusterVersionNum(bool *allKnown)
+{
+	List *knownVersionList = GetKnownNodeCitusVersions();
+	int32 minimumVersion = CITUS_VERSION_NUM;
+	bool everythingKnown = true;
+
+	KnownNodeCitusVersion *knownVersion = NULL;
+	foreach_declared_ptr(knownVersion, knownVersionList)
+	{
+		if (knownVersion->citusVersion <= 0)
+		{
+			everythingKnown = false;
+		}
+		else if (knownVersion->citusVersion < minimumVersion)
+		{
+			minimumVersion = knownVersion->citusVersion;
+		}
+	}
 
 	if (allKnown != NULL)
 	{

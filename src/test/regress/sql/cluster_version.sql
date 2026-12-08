@@ -2,9 +2,9 @@
 -- CLUSTER_VERSION
 --
 -- Tests citus_version_num(), citus_minimum_cluster_version(),
--- citus_minimum_cluster_version_num(), and the node-local version map that
--- the maintenance daemons fill by calling citus_internal.exchange_node_version()
--- on each other.
+-- citus_minimum_cluster_version_num(), citus_node_versions(), and the
+-- node-local version map that the maintenance daemons fill by calling
+-- citus_internal.exchange_node_version() on each other.
 --
 -- citus_minimum_cluster_version() is compared with the local version, so this
 -- test only passes when all nodes run the same build; it cannot run in N-1
@@ -26,6 +26,15 @@ SELECT nodeid AS worker_1_id FROM pg_dist_node WHERE nodeport = :worker_1_port \
 :wait_until_versions_known
 SELECT citus_minimum_cluster_version() = :'local_version' AS coordinator_knows_all,
        citus_minimum_cluster_version_num() = citus_version_num() AS num_matches;
+
+-- citus_node_versions() lists the nodes that citus_minimum_cluster_version()
+-- covers, with the version that this node knows for each and when it was last
+-- confirmed; the local node reports its own version, which needs no confirmation
+SELECT nodeport = :master_port AS local_node,
+       citus_version = :'local_version' AS version_matches,
+       citus_version_num = citus_version_num() AS num_matches,
+       last_confirmed IS NOT NULL AS confirmed
+FROM citus_node_versions() ORDER BY nodeport;
 \c - - - :worker_1_port
 :wait_until_versions_known
 SELECT citus_minimum_cluster_version() = :'local_version' AS worker_1_knows_all;
@@ -56,6 +65,8 @@ CREATE FUNCTION cluster_version_at_least(version_num int)
 -- a peer with an older version lowers the minimum
 SELECT set_node_citus_version('localhost', :worker_1_port, 140003);
 SELECT citus_minimum_cluster_version(), citus_minimum_cluster_version_num();
+SELECT citus_version, citus_version_num FROM citus_node_versions()
+WHERE nodeport = :worker_1_port;
 SELECT cluster_version_at_least(140003) AS at_least_minimum,
        cluster_version_at_least(140004) AS at_least_above_minimum;
 SELECT set_node_citus_version('localhost', :worker_1_port, citus_version_num());
@@ -76,6 +87,11 @@ SELECT citus_minimum_cluster_version() IS NULL AS unknown_after_move,
 -- the versions that are known, those of the coordinator and worker 2, are far
 -- above 1.0.0, but whether all nodes run at least that is not known
 SELECT cluster_version_at_least(10000) AS at_least_while_unknown;
+-- citus_node_versions() shows which node that is
+SELECT nodeport = 9999 AS moved_node,
+       citus_version IS NULL AS version_unknown,
+       last_confirmed IS NULL AS not_confirmed
+FROM citus_node_versions() ORDER BY nodeport;
 
 -- An announced version is not recorded, since the sender might not be the
 -- server at the endpoint of the node ID that it announces: a clone that is
