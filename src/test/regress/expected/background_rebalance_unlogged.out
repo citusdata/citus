@@ -217,6 +217,10 @@ SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
     shard_transfer_mode => 'auto', parallel_transfer_reference_tables => true);
 ERROR:  cannot move shards of unlogged table background_rebalance_unlogged.unlogged_ref using logical replication
 HINT:  Retry citus_rebalance_start() with shard_transfer_mode => 'block_writes' to block writes during shard copies.
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'force_logical_auto_identity', parallel_transfer_reference_tables => true);
+ERROR:  cannot move shards of unlogged table background_rebalance_unlogged.unlogged_ref using logical replication
+HINT:  Retry citus_rebalance_start() with shard_transfer_mode => 'block_writes' to block writes during shard copies.
 SELECT count(*) = :jobs_before AS no_job_created FROM pg_dist_background_job;
  no_job_created
 ---------------------------------------------------------------------

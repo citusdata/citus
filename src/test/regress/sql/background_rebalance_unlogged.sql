@@ -97,6 +97,8 @@ SELECT NOT EXISTS (
 SELECT count(*) AS jobs_before FROM pg_dist_background_job \gset
 SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
     shard_transfer_mode => 'auto', parallel_transfer_reference_tables => true);
+SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
+    shard_transfer_mode => 'force_logical_auto_identity', parallel_transfer_reference_tables => true);
 SELECT count(*) = :jobs_before AS no_job_created FROM pg_dist_background_job;
 
 SELECT citus_rebalance_start(rebalance_strategy => 'by_shard_count',
