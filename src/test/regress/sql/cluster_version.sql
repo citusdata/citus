@@ -81,6 +81,8 @@ SELECT citus_minimum_cluster_version() = :'local_version' AS unchanged;
 -- versions are tracked per endpoint: after a node moves to an endpoint whose
 -- version is not known, the minimum is unknown rather than taken from the old
 -- endpoint
+SELECT count(*) AS entries_before_move FROM node_version_map()
+WHERE database_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND node_port = :worker_1_port;
 SELECT citus_update_node(:worker_1_id, 'localhost', 9999);
 SELECT citus_minimum_cluster_version() IS NULL AS unknown_after_move,
        citus_minimum_cluster_version_num() IS NULL AS num_unknown_after_move;
@@ -92,6 +94,14 @@ SELECT nodeport = 9999 AS moved_node,
        citus_version IS NULL AS version_unknown,
        last_confirmed IS NULL AS not_confirmed
 FROM citus_node_versions() ORDER BY nodeport;
+
+-- In its next iteration, the maintenance daemon drops the entry for the old
+-- endpoint, since this node no longer reads from it, so that the entries of
+-- nodes that moved or were removed do not fill up the map, and the version of
+-- a node that moves back is looked up again
+DO $$ BEGIN FOR i IN 1 .. 600 LOOP EXIT WHEN NOT EXISTS (SELECT 1 FROM node_version_map() m WHERE m.database_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND NOT EXISTS (SELECT 1 FROM pg_dist_node n WHERE n.nodename = m.node_name AND n.nodeport = m.node_port)); PERFORM pg_sleep(0.1); END LOOP; END $$;
+SELECT count(*) AS entries_after_move FROM node_version_map()
+WHERE database_oid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND node_port = :worker_1_port;
 
 -- An announced version is not recorded, since the sender might not be the
 -- server at the endpoint of the node ID that it announces: a clone that is
