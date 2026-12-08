@@ -2819,6 +2819,8 @@ The alternatives were:
 * Returning NULL on every connection that uses secondaries. This is safe, but a feature that checks the minimum version could then never be used on a read replica, even after all of its nodes were upgraded.
 * Having every node track the secondaries of all clusters. This would not depend on where the settings are made, but the primaries and the nodes of every read replica would call the nodes of all other read replicas, which they might not be able to reach.
 
+A node identifies itself in `pg_dist_node` as the primary of its group (see `GetLocalPrimaryNodeId()`), to skip itself, report its own version, and announce its node ID. `GetLocalNodeId()` is not used for that, since it returns the first active node of the group in the order of the table: a secondary that `citus_add_secondary_node()` adds to the cluster of its primary shares the group of the primary, and once an update moves the row of the primary behind the row of the secondary, `GetLocalNodeId()` returns the secondary on the primary. The primary would then announce the node ID of the secondary, which the other nodes ignore, so they would only notice a version change after its restart at their next recheck, and it would call itself as if it were another node. Only if the group has no primary in the cluster of the node, for example on a promoted node of a read replica whose metadata still lists it as a secondary, does the node fall back to `GetLocalNodeId()`.
+
 ## Nodes that cannot be reached for a long time
 
 A node keeps using the version that it knows for a peer that it cannot reach, no matter how long the peer stays unreachable. This leaves a gap when the Citus version of a node goes down while the other nodes cannot reach it. For example:
