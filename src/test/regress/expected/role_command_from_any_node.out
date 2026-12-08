@@ -194,6 +194,10 @@ SELECT result FROM run_command_on_all_nodes('SHOW enable_hashjoin') ORDER BY res
 
 SET citus.enable_alter_role_set_propagation TO ON;
 ALTER ROLE current_user IN DATABASE "regression" RESET enable_hashjoin;
+-- FROM CURRENT must capture the issuing worker's quoted list value.
+SET search_path TO "Role,Schema", role_command_from_any_node, public;
+ALTER ROLE test_role_renamed SET search_path FROM CURRENT;
+SET search_path TO role_command_from_any_node;
 CREATE ROLE another_user;
 SET citus.enable_create_role_propagation TO OFF;
 GRANT another_user TO test_role_renamed;
@@ -224,6 +228,24 @@ $$) ORDER BY result;
 \c - - - :master_port
 SET search_path TO role_command_from_any_node;
 SET client_min_messages TO NOTICE;
+-- Also capture a scalar value from the coordinator and check every node.
+SET work_mem TO '7MB';
+ALTER ROLE test_role_renamed SET work_mem FROM CURRENT;
+RESET work_mem;
+SELECT result FROM run_command_on_all_nodes($$
+    SELECT ROW(
+        setconfig @> ARRAY['work_mem=7168'],
+        setconfig @> ARRAY['search_path="Role,Schema", role_command_from_any_node, public']
+    )::text
+    FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
+$$) ORDER BY nodeid;
+ result
+---------------------------------------------------------------------
+ (t,t)
+ (t,t)
+ (t,t)
+(3 rows)
+
 SELECT citus_remove_node('localhost', :worker_1_port);
  citus_remove_node
 ---------------------------------------------------------------------
