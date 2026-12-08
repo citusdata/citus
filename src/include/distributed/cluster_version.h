@@ -40,8 +40,10 @@ extern bool SetNodeCitusVersion(const char *nodeName, int32 nodePort,
  * to false when the version of any of these nodes is not known for its current
  * endpoint (e.g. on a hot standby while rechecks are disabled, or when the
  * connection reads from other nodes than the settings of the server select),
- * in which case callers that gate features should treat their requirement as
- * not satisfied.
+ * in which case the returned value only covers the nodes whose versions are
+ * known, and can be higher than the version of a node that is not known.
+ * Callers that gate features should use CitusClusterVersionAtLeast() instead,
+ * which returns false then.
  *
  * The versions are those of the loaded Citus libraries, i.e. CITUS_VERSION_NUM,
  * not those of the installed extension, which can be one minor version behind
@@ -51,6 +53,15 @@ extern bool SetNodeCitusVersion(const char *nodeName, int32 nodePort,
  * they exist there.
  */
 extern int32 CitusMinimumClusterVersionNum(bool *allKnown);
+
+/*
+ * CitusClusterVersionAtLeast returns whether every node that
+ * CitusMinimumClusterVersionNum() covers is known to have loaded at least the
+ * Citus version versionNum, encoded like CITUS_VERSION_NUM, e.g. 150100 for
+ * 15.1.0, and false while the version of any of them is not known. Code that
+ * uses a feature only if every node supports it should check this.
+ */
+extern bool CitusClusterVersionAtLeast(int32 versionNum);
 
 /* maintenance daemon entry point, called on every iteration */
 extern void AnnounceLocalCitusVersion(void);

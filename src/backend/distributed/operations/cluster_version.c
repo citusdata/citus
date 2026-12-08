@@ -85,6 +85,10 @@
  * return NULL while the version of any of these nodes is not known, so that a
  * non-NULL result covers all of them, and on connections that read from other
  * nodes by setting citus.use_secondary_nodes or citus.cluster_name themselves.
+ * C code checks a required version with CitusClusterVersionAtLeast(), which is
+ * false in the same cases. CitusMinimumClusterVersionNum() only reports them in
+ * its allKnown argument, and otherwise returns the minimum of the versions that
+ * are known.
  *
  * citus.enable_cluster_version_tracking turns the tracking off: the daemon
  * then does not contact other nodes for it, and both functions return NULL
@@ -507,8 +511,9 @@ CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
  * follower cluster that serves as a read replica. The local node is answered
  * from CITUS_VERSION_NUM. If allKnown is not NULL, it is set to false when the
  * version of any of these nodes is not known for its current endpoint; the
- * returned value then only covers the known nodes, so feature-gating callers
- * should treat their requirement as not satisfied.
+ * returned value then only covers the known nodes, and can be higher than the
+ * version of a node that is not known, so feature checks should use
+ * CitusClusterVersionAtLeast(), which returns false then.
  *
  * The maintenance daemon only tracks the nodes that its server reads from,
  * which depend on the settings in the configuration of the server, so the
@@ -574,6 +579,24 @@ CitusMinimumClusterVersionNum(bool *allKnown)
 	}
 
 	return minimumVersion;
+}
+
+
+/*
+ * CitusClusterVersionAtLeast returns whether every active node that the queries
+ * of the current connection read from is known to have loaded at least the
+ * Citus version versionNum, encoded like CITUS_VERSION_NUM, and false while the
+ * version of any of them is not known. Feature checks should use it rather than
+ * CitusMinimumClusterVersionNum(), whose result only covers the nodes whose
+ * versions are known, so that they cannot forget to check that.
+ */
+bool
+CitusClusterVersionAtLeast(int32 versionNum)
+{
+	bool allKnown = false;
+	int32 minimumVersion = CitusMinimumClusterVersionNum(&allKnown);
+
+	return allKnown && minimumVersion >= versionNum;
 }
 
 
