@@ -9,12 +9,14 @@ does not record the version that a peer announces, but if it differs from the
 one that it has for the endpoint that its pg_dist_node lists for the announced
 node ID, it looks the version up there again. The pg_regress test
 cluster_version covers the rest; these tests need standbys, promotions,
-restarts, changes of server settings and nodes that do not respond.
+restarts, changes of server settings, nodes that do not respond and more
+peers than a node rechecks per iteration.
 """
 
 import os
 import re
 import signal
+import socket
 import time
 
 import pytest
@@ -399,6 +401,76 @@ def test_zero_recheck_interval_disables_rechecks(cluster_factory):
     plant_version(coord, worker, STALE_VERSION)
     time.sleep(3)  # longer than an iteration of the maintenance daemon
     assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
+
+
+def can_listen_on(addresses):
+    """Returns whether this machine can listen on all of addresses: Linux
+    routes all of 127.0.0.0/8 to the loopback interface, macOS only 127.0.0.1"""
+    for address in addresses:
+        with socket.socket() as sock:
+            try:
+                sock.bind((address, 0))
+            except OSError:
+                return False
+    return True
+
+
+def test_rechecks_reach_every_peer(cluster_factory):
+    peer_hosts = [f"127.0.0.{i}" for i in range(2, 22)]
+    if not can_listen_on(peer_hosts):
+        pytest.skip("cannot listen on loopback addresses other than 127.0.0.1")
+
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    confirmed_since_query = """
+        SELECT count(*) FROM citus_node_versions()
+        WHERE nodeport = %s AND last_confirmed > %s
+    """
+
+    # The worker also answers at 20 more loopback addresses, under which the
+    # coordinator lists it as further primaries, so that the coordinator has
+    # 21 peers that answer, more than the 16 (MAX_RECHECKS_PER_ITERATION) that
+    # it rechecks per iteration. They are inserted directly, since
+    # citus_add_node() would set the worker up again for each of them. Since
+    # they are all the same server, 2PC recovery, which aborts the prepared
+    # transactions on a node that the coordinator has no record of for the
+    # group of the node, is turned off.
+    listen_addresses = ", ".join([worker.host] + peer_hosts)
+    worker.configure(f"listen_addresses = '{listen_addresses}'")
+    worker.restart()
+    coord.configure("citus.recover_2pc_interval = -1")
+    set_recheck_interval(coord, "1s")
+    coord.sql(
+        """
+        INSERT INTO pg_dist_node (nodename, nodeport, groupid, noderole, isactive,
+                                  hasmetadata, metadatasynced, shouldhaveshards)
+        SELECT host, %s, 1000 + ordinality, 'primary', true, false, false, false
+        FROM unnest(%s::text[]) WITH ORDINALITY AS peer(host)
+        """,
+        (worker.port, peer_hosts),
+    )
+    try:
+        wait_until(coord, VERSION_QUERY, local_version)
+
+        # With an interval of a second, every peer is due for a recheck on
+        # every iteration of the maintenance daemon, which comes every 2
+        # seconds. The node list comes in the same order on every iteration,
+        # so if the daemon rechecked the first peers in it that are due, the
+        # same 16 would be rechecked on every iteration, and the other 5
+        # never. Rechecking the peers whose versions were confirmed longest
+        # ago instead reaches every peer within a few iterations.
+        start = coord.sql_value("SELECT now()")
+        wait_until(
+            coord,
+            confirmed_since_query,
+            len(peer_hosts) + 1,
+            (worker.port, start),
+            timeout=30,
+        )
+    finally:
+        coord.sql("DELETE FROM pg_dist_node WHERE nodename = ANY(%s)", (peer_hosts,))
 
 
 def rename_exchange_function(node, old_name, new_name):

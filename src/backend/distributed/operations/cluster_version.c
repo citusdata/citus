@@ -51,7 +51,9 @@
  * without restarting. Therefore, the daemon also rechecks the version of every
  * known peer once it is older than citus.cluster_version_recheck_interval,
  * which bounds how long the version of a peer that can be reached can stay
- * stale. Since an announcement of an unchanged version refreshes the
+ * stale. It rechecks at most MAX_RECHECKS_PER_ITERATION peers per iteration,
+ * those whose versions were confirmed longest ago, so that every peer gets its
+ * turn. Since an announcement of an unchanged version refreshes the
  * receiver's entry, usually only one node of a pair rechecks the other.
  *
  * Exchanges borrow an idle connection that the daemon already holds to the
@@ -258,6 +260,15 @@ typedef struct PeerExchange
 	bool borrowedConnection;
 } PeerExchange;
 
+/* a peer whose version is due for a recheck */
+typedef struct RecheckCandidate
+{
+	WorkerNode *peer;
+
+	/* when the version of the peer was last confirmed */
+	TimestampTz lastConfirmed;
+} RecheckCandidate;
+
 /* control struct guarding the shared-memory map */
 typedef struct ClusterVersionControlData
 {
@@ -314,7 +325,8 @@ static NodeCitusVersionEntry * FindNodeCitusVersionEntry(const char *nodeName,
 static void CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
 										   int32 announcedVersion);
 static PeerVersionState GetPeerVersionState(const char *nodeName, int32 nodePort,
-											TimestampTz now);
+											TimestampTz now,
+											TimestampTz *lastConfirmed);
 static bool RechecksEnabled(void);
 static bool RecheckIsDue(NodeCitusVersionEntry *entry, TimestampTz now);
 static void ForgetNodeVersionsLearnedInRecovery(void);
@@ -327,6 +339,10 @@ static ExchangeResult ExchangeCitusVersionWithPeer(MultiConnection *connection,
 static ExchangeResult FailedExchangeResult(MultiConnection *connection);
 static bool RunSingleIntCommand(MultiConnection *connection, const char *command,
 								int64 *value);
+static void StartPeerExchange(WorkerNode *peer, List **exchangeList,
+							  List **newConnectionList);
+static int CompareRecheckCandidates(const ListCell *leftCell,
+									const ListCell *rightCell);
 static MultiConnection * BorrowIdleConnection(WorkerNode *peer);
 static bool ExchangeIsBackingOff(WorkerNode *peer, TimestampTz now);
 static void RecordFailedExchange(WorkerNode *peer, TimestampTz failureTime);
@@ -818,16 +834,17 @@ SetNodeCitusVersion(const char *nodeName, int32 nodePort, int32 citusVersion,
  * every iteration, so it is cheap when nothing changed: peers whose entry is
  * current are skipped without a round-trip. Every other peer, i.e. one without
  * an entry or one that is due for a recheck, is sent this node's version and
- * its reply is recorded. A failed exchange is retried after a delay that
- * starts when it failed and doubles with each failure, up to a minute; whether
- * the version known before is kept depends on how it failed, see below. The
- * connections to all these peers are established at the same time, so peers
- * whose connection attempts hang hold up the daemon for up to
- * citus.node_connection_timeout per iteration in total, rather than per peer.
- * Peers that fail together are retried together, so for peers that stop
- * responding at the same time, this happens about once a minute. The exchanges
- * then run one at a time, which is quick for peers that answer. Must run inside
- * a transaction.
+ * its reply is recorded, except that at most MAX_RECHECKS_PER_ITERATION peers
+ * are rechecked per iteration, those whose versions were confirmed longest
+ * ago. A failed exchange is retried after a delay that starts when it failed
+ * and doubles with each failure, up to a minute; whether the version known
+ * before is kept depends on how it failed, see below. The connections to all
+ * these peers are established at the same time, so peers whose connection
+ * attempts hang hold up the daemon for up to citus.node_connection_timeout per
+ * iteration in total, rather than per peer. Peers that fail together are
+ * retried together, so for peers that stop responding at the same time, this
+ * happens about once a minute. The exchanges then run one at a time, which is
+ * quick for peers that answer. Must run inside a transaction.
  */
 void
 AnnounceLocalCitusVersion(void)
@@ -885,9 +902,9 @@ AnnounceLocalCitusVersion(void)
 	}
 
 	TimestampTz now = GetCurrentTimestamp();
-	int recheckCount = 0;
 	List *exchangeList = NIL;
 	List *newConnectionList = NIL;
+	List *recheckCandidateList = NIL;
 
 	WorkerNode *peer = NULL;
 	foreach_declared_ptr(peer, nodeList)
@@ -897,48 +914,54 @@ AnnounceLocalCitusVersion(void)
 			continue;
 		}
 
+		TimestampTz lastConfirmed = 0;
 		PeerVersionState versionState =
-			GetPeerVersionState(peer->workerName, peer->workerPort, now);
+			GetPeerVersionState(peer->workerName, peer->workerPort, now,
+								&lastConfirmed);
 		if (versionState == PEER_VERSION_CURRENT || ExchangeIsBackingOff(peer, now))
 		{
 			continue;
 		}
 
 		/*
-		 * Only rechecks count against MAX_RECHECKS_PER_ITERATION: peers whose
-		 * version is not known yet are all called in this iteration, since the
-		 * functions return NULL until their versions are known.
+		 * Collect the peers that are due for a recheck, to pick the ones to
+		 * recheck below. Only rechecks count against
+		 * MAX_RECHECKS_PER_ITERATION: peers whose version is not known yet are
+		 * all called in this iteration, since the functions return NULL until
+		 * their versions are known.
 		 */
 		if (versionState == PEER_VERSION_RECHECK_DUE)
 		{
-			if (recheckCount >= MAX_RECHECKS_PER_ITERATION)
-			{
-				continue;
-			}
-
-			recheckCount++;
+			RecheckCandidate *candidate = palloc0(sizeof(RecheckCandidate));
+			candidate->peer = peer;
+			candidate->lastConfirmed = lastConfirmed;
+			recheckCandidateList = lappend(recheckCandidateList, candidate);
+			continue;
 		}
 
-		/*
-		 * Borrow an idle connection that the daemon already holds to the peer,
-		 * which is usually the one of deadlock detection. Otherwise, start a
-		 * connection of our own, which is closed right after the exchange, so
-		 * that the daemon does not leave an idle connection behind on every
-		 * peer, which would show up in citus_stat_activity there.
-		 */
-		PeerExchange *exchange = palloc0(sizeof(PeerExchange));
-		exchange->peer = peer;
-		exchange->connection = BorrowIdleConnection(peer);
-		exchange->borrowedConnection = exchange->connection != NULL;
-		if (!exchange->borrowedConnection)
-		{
-			exchange->connection = StartNodeConnection(FORCE_NEW_CONNECTION,
-													   peer->workerName,
-													   peer->workerPort);
-			newConnectionList = lappend(newConnectionList, exchange->connection);
-		}
+		StartPeerExchange(peer, &exchangeList, &newConnectionList);
+	}
 
-		exchangeList = lappend(exchangeList, exchange);
+	/*
+	 * Recheck the peers whose versions were confirmed longest ago. The node
+	 * list comes in the same order on every iteration, so taking the first
+	 * peers that are due would let the ones at its front take every recheck
+	 * once they are due again by the next iteration, e.g. with an interval
+	 * shorter than an iteration, and the others would never be rechecked. A
+	 * recheck makes a peer the one confirmed most recently, so every peer that
+	 * is due gets its turn.
+	 */
+	if (list_length(recheckCandidateList) > MAX_RECHECKS_PER_ITERATION)
+	{
+		list_sort(recheckCandidateList, CompareRecheckCandidates);
+		recheckCandidateList = list_truncate(recheckCandidateList,
+											 MAX_RECHECKS_PER_ITERATION);
+	}
+
+	RecheckCandidate *recheck = NULL;
+	foreach_declared_ptr(recheck, recheckCandidateList)
+	{
+		StartPeerExchange(recheck->peer, &exchangeList, &newConnectionList);
 	}
 
 	/*
@@ -1130,6 +1153,49 @@ RunSingleIntCommand(MultiConnection *connection, const char *command, int64 *val
 
 
 /*
+ * StartPeerExchange adds an exchange of versions with the peer to exchangeList.
+ * It borrows an idle connection that the daemon already holds to the peer,
+ * which is usually the one of deadlock detection. Otherwise, it starts a
+ * connection of its own and adds it to newConnectionList, so that the caller
+ * establishes it together with the others, and closes it right after the
+ * exchange, so that the daemon does not leave an idle connection behind on
+ * every peer, which would show up in citus_stat_activity there.
+ */
+static void
+StartPeerExchange(WorkerNode *peer, List **exchangeList, List **newConnectionList)
+{
+	PeerExchange *exchange = palloc0(sizeof(PeerExchange));
+	exchange->peer = peer;
+	exchange->connection = BorrowIdleConnection(peer);
+	exchange->borrowedConnection = exchange->connection != NULL;
+	if (!exchange->borrowedConnection)
+	{
+		exchange->connection = StartNodeConnection(FORCE_NEW_CONNECTION,
+												   peer->workerName,
+												   peer->workerPort);
+		*newConnectionList = lappend(*newConnectionList, exchange->connection);
+	}
+
+	*exchangeList = lappend(*exchangeList, exchange);
+}
+
+
+/*
+ * CompareRecheckCandidates is a list_sort() comparator that orders
+ * RecheckCandidates by when the versions of their peers were last confirmed,
+ * oldest first.
+ */
+static int
+CompareRecheckCandidates(const ListCell *leftCell, const ListCell *rightCell)
+{
+	RecheckCandidate *left = (RecheckCandidate *) lfirst(leftCell);
+	RecheckCandidate *right = (RecheckCandidate *) lfirst(rightCell);
+
+	return timestamptz_cmp_internal(left->lastConfirmed, right->lastConfirmed);
+}
+
+
+/*
  * BorrowIdleConnection returns an idle, healthy connection to the peer that
  * this process already has open, or NULL if there is none.
  */
@@ -1239,7 +1305,7 @@ PruneExchangeRetryState(List *activeNodeList, TimestampTz now)
 		if (!NodeEndpointInList(activeNodeList, retryEntry->key.hostname,
 								retryEntry->key.port) ||
 			GetPeerVersionState(retryEntry->key.hostname, retryEntry->key.port,
-								now) == PEER_VERSION_CURRENT)
+								now, NULL) == PEER_VERSION_CURRENT)
 		{
 			/* removing the entry that the scan just returned is allowed */
 			hash_search(PeerExchangeRetryHash, &retryEntry->key, HASH_REMOVE, NULL);
@@ -1433,10 +1499,12 @@ NodeEndpointInList(List *nodeList, const char *nodeName, int32 nodePort)
 /*
  * GetPeerVersionState returns whether the map has a version for the node at
  * nodeName:nodePort in the current database, and if so, whether it is due for
- * a recheck.
+ * a recheck. If it has one and lastConfirmed is not NULL, it sets
+ * lastConfirmed to when the version was last confirmed.
  */
 static PeerVersionState
-GetPeerVersionState(const char *nodeName, int32 nodePort, TimestampTz now)
+GetPeerVersionState(const char *nodeName, int32 nodePort, TimestampTz now,
+					TimestampTz *lastConfirmed)
 {
 	PeerVersionState versionState = PEER_VERSION_UNKNOWN;
 
@@ -1447,6 +1515,11 @@ GetPeerVersionState(const char *nodeName, int32 nodePort, TimestampTz now)
 	{
 		versionState = RecheckIsDue(entry, now) ? PEER_VERSION_RECHECK_DUE :
 					   PEER_VERSION_CURRENT;
+
+		if (lastConfirmed != NULL)
+		{
+			*lastConfirmed = entry->recordedAt;
+		}
 	}
 
 	LWLockRelease(&ClusterVersionControl->lock);

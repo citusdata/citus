@@ -1209,6 +1209,9 @@ RegisterCitusConfigVariables(void)
 					 "in the metadata, so the daemon rechecks the version of "
 					 "each known node this often, which bounds how long the "
 					 "version of a node that can be reached can stay stale. "
+					 "It rechecks at most 16 nodes per iteration, those "
+					 "confirmed longest ago, so with many nodes and a short "
+					 "interval, each node is rechecked less often. "
 					 "Hot standbys only learn versions while rechecks are "
 					 "enabled. Use 0 or -1 to disable."),
 		&ClusterVersionRecheckInterval,
