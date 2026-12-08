@@ -49,8 +49,10 @@ SELECT citus_minimum_cluster_version() = :'local_version' AS worker_2_knows_all;
 
 \c - - - :master_port
 -- test helpers: node_version_map() lists the entries of the node-local version
--- map, of all databases, and set_node_citus_version() records a version for an
--- endpoint as if this node had looked it up there
+-- map, of all databases, set_node_citus_version() records a version for an
+-- endpoint as if this node had looked it up there, and
+-- cluster_version_at_least() returns what CitusClusterVersionAtLeast(), which
+-- C code uses to check a required version, returns
 CREATE FUNCTION node_version_map(OUT database_oid oid, OUT node_name text, OUT node_port int,
                                  OUT citus_version int, OUT recorded_at timestamptz)
     RETURNS SETOF record
@@ -60,6 +62,10 @@ CREATE FUNCTION set_node_citus_version(node_name text, node_port int, citus_vers
     RETURNS void
     LANGUAGE C STRICT
     AS 'citus', $$set_node_citus_version$$;
+CREATE FUNCTION cluster_version_at_least(version_num int)
+    RETURNS bool
+    LANGUAGE C STRICT
+    AS 'citus', $$cluster_version_at_least$$;
 -- a peer with an older version lowers the minimum
 SELECT set_node_citus_version('localhost', :worker_1_port, 140003);
  set_node_citus_version
@@ -71,6 +77,13 @@ SELECT citus_minimum_cluster_version(), citus_minimum_cluster_version_num();
  citus_minimum_cluster_version | citus_minimum_cluster_version_num
 ---------------------------------------------------------------------
  14.0.3                        |                            140003
+(1 row)
+
+SELECT cluster_version_at_least(140003) AS at_least_minimum,
+       cluster_version_at_least(140004) AS at_least_above_minimum;
+ at_least_minimum | at_least_above_minimum
+---------------------------------------------------------------------
+ t                | f
 (1 row)
 
 SELECT set_node_citus_version('localhost', :worker_1_port, citus_version_num());
@@ -119,6 +132,14 @@ SELECT citus_minimum_cluster_version() IS NULL AS unknown_after_move,
  unknown_after_move | num_unknown_after_move
 ---------------------------------------------------------------------
  t                  | t
+(1 row)
+
+-- the versions that are known, those of the coordinator and worker 2, are far
+-- above 1.0.0, but whether all nodes run at least that is not known
+SELECT cluster_version_at_least(10000) AS at_least_while_unknown;
+ at_least_while_unknown
+---------------------------------------------------------------------
+ f
 (1 row)
 
 -- An announced version is not recorded, since the sender might not be the
@@ -687,3 +708,4 @@ $$) ORDER BY nodeid;
 
 DROP FUNCTION node_version_map();
 DROP FUNCTION set_node_citus_version(text, int, int);
+DROP FUNCTION cluster_version_at_least(int);

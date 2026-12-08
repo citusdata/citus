@@ -24,6 +24,7 @@
 /* exports for SQL callable functions */
 PG_FUNCTION_INFO_V1(node_version_map);
 PG_FUNCTION_INFO_V1(set_node_citus_version);
+PG_FUNCTION_INFO_V1(cluster_version_at_least);
 
 
 /*
@@ -64,4 +65,19 @@ set_node_citus_version(PG_FUNCTION_ARGS)
 						RecoveryInProgress());
 
 	PG_RETURN_VOID();
+}
+
+
+/*
+ * cluster_version_at_least returns what CitusClusterVersionAtLeast(), which C
+ * code uses to check a required version, returns for the given version.
+ */
+Datum
+cluster_version_at_least(PG_FUNCTION_ARGS)
+{
+	CheckCitusVersion(ERROR);
+
+	int32 versionNum = PG_GETARG_INT32(0);
+
+	PG_RETURN_BOOL(CitusClusterVersionAtLeast(versionNum));
 }
