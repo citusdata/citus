@@ -566,6 +566,57 @@ def test_peer_with_locked_node_metadata(cluster_factory):
             )
 
 
+def test_primary_with_secondary_in_its_group(cluster_factory):
+    cluster = cluster_factory(1)
+    coord = cluster.coordinator
+    worker = cluster.workers[0]
+    local_version = coord.sql_value(LOCAL_VERSION_QUERY)
+    secondary_port = 9998
+    reports_own_version_query = """
+        SELECT citus_version IS NOT NULL AND last_confirmed IS NULL
+        FROM citus_node_versions() WHERE nodeport = %s
+    """
+    wait_until(coord, VERSION_QUERY, local_version)
+    wait_until(worker, VERSION_QUERY, local_version)
+
+    # A secondary that citus_add_secondary_node() adds to the cluster of its
+    # primary shares the group of the primary. Once an update moves the row of
+    # the primary behind the row of the secondary in pg_dist_node,
+    # GetLocalNodeId() returns the secondary on the primary, since it returns
+    # the first active node of the local group. No server needs to answer at
+    # the endpoint of the secondary, since the primaries do not read from it.
+    coord.sql(
+        "SELECT citus_add_secondary_node(%s, %s, %s, %s)",
+        (worker.host, secondary_port, worker.host, worker.port),
+    )
+    try:
+        coord.sql(
+            "SELECT citus_set_node_property(%s, %s, 'shouldhaveshards', false)",
+            (worker.host, worker.port),
+        )
+
+        # the worker still recognizes itself as the primary of its group, so it
+        # reports its own version rather than looking it up at its own endpoint
+        assert worker.sql_value(reports_own_version_query, (worker.port,))
+
+        # It also announces its own node ID: while the coordinator does not
+        # recheck the version that it has for the worker, the rechecks of the
+        # worker, which announce its version, make the coordinator look up the
+        # version of the worker again, rather than keep an older one.
+        create_planting_function(coord)
+        disable_rechecks(coord)
+        plant_version(coord, worker, STALE_VERSION)
+        assert coord.sql_value(VERSION_QUERY) == STALE_VERSION_TEXT
+        set_recheck_interval(worker, "1s")
+        wait_until(coord, VERSION_QUERY, local_version)
+    finally:
+        coord.sql("SELECT citus_remove_node(%s, %s)", (worker.host, secondary_port))
+        coord.sql(
+            "SELECT citus_set_node_property(%s, %s, 'shouldhaveshards', true)",
+            (worker.host, worker.port),
+        )
+
+
 def test_unreachable_peer_keeps_its_version(cluster_factory):
     cluster = cluster_factory(1)
     coord = cluster.coordinator

@@ -306,6 +306,7 @@ PG_FUNCTION_INFO_V1(citus_internal_exchange_node_version);
 
 static text * CitusVersionNumToText(int32 versionNum);
 static List * GetKnownNodeCitusVersions(void);
+static int32 GetLocalPrimaryNodeId(void);
 static void InitNodeCitusVersionHashKey(NodeCitusVersionHashKey *key,
 										const char *nodeName, int32 nodePort);
 static NodeCitusVersionEntry * FindNodeCitusVersionEntry(const char *nodeName,
@@ -587,6 +588,31 @@ CheckAnnouncedNodeCitusVersion(const char *nodeName, int32 nodePort,
 
 
 /*
+ * GetLocalPrimaryNodeId returns the node ID of this node, which is the primary
+ * of its group while it is not in recovery. GetLocalNodeId() is not used for
+ * that: it returns the first active node of the local group in the order of
+ * pg_dist_node, which can be a secondary in the same group and cluster, added
+ * with citus_add_secondary_node(), once an update moved the row of the primary
+ * behind its row. This node would then announce the node ID of the secondary,
+ * which the other nodes ignore, and call itself as if it were another node.
+ * Only if the group has no primary in the cluster of this node, e.g. on a
+ * promoted read replica whose metadata still lists it as a secondary, does it
+ * fall back to GetLocalNodeId().
+ */
+static int32
+GetLocalPrimaryNodeId(void)
+{
+	WorkerNode *primaryNode = PrimaryNodeForGroup(GetLocalGroupId(), NULL);
+	if (primaryNode != NULL)
+	{
+		return primaryNode->nodeId;
+	}
+
+	return GetLocalNodeId();
+}
+
+
+/*
  * GetKnownNodeCitusVersions returns, for each active node that the queries of
  * the current connection read from (see ActiveReadableNodeList()), the loaded
  * Citus version that this node knows for it, as a list of
@@ -613,7 +639,7 @@ static List *
 GetKnownNodeCitusVersions(void)
 {
 	bool inRecovery = RecoveryInProgress();
-	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
+	int32 localNodeId = inRecovery ? 0 : GetLocalPrimaryNodeId();
 	List *nodeList = ActiveReadableNodeList();
 
 	/*
@@ -843,13 +869,14 @@ AnnounceLocalCitusVersion(void)
 
 	/*
 	 * Peers check our announcement against the version they have for our
-	 * pg_dist_node endpoint. If we are not in the metadata (e.g. a coordinator
-	 * that was never added to it), announce node ID 0: peers then ignore it,
-	 * but we still learn their versions. A standby announces node ID 0 as well,
-	 * since its pg_dist_node entry is its primary's, and no primary is the
-	 * local node.
+	 * pg_dist_node endpoint, that of the primary of our group (see
+	 * GetLocalPrimaryNodeId()). If we are not in the metadata (e.g. a
+	 * coordinator that was never added to it), announce node ID 0: peers then
+	 * ignore it, but we still learn their versions. A standby announces node ID
+	 * 0 as well, since its pg_dist_node entry is its primary's, and no primary
+	 * is the local node.
 	 */
-	int32 localNodeId = inRecovery ? 0 : GetLocalNodeId();
+	int32 localNodeId = inRecovery ? 0 : GetLocalPrimaryNodeId();
 	int32 announcedNodeId = localNodeId;
 	if (localNodeId <= 0 ||
 		localNodeId == GLOBAL_PID_NODE_ID_FOR_NODES_NOT_IN_METADATA)
