@@ -16,12 +16,16 @@ CREATE FUNCTION citus_internal.worker_prepare_table_acl(
 RETURNS record
 LANGUAGE C
 AS 'MODULE_PATHNAME', $$worker_prepare_table_acl$$;
+COMMENT ON FUNCTION citus_internal.worker_prepare_table_acl(text, text, bigint, integer)
+    IS 'prepare a table or column ACL restoration request for the current user and transaction';
 
 CREATE FUNCTION citus_internal.worker_publish_table_acl(
     handle bigint, request_id uuid, receiver_pid integer, snapshot text)
 RETURNS void
 LANGUAGE C STRICT
 AS 'MODULE_PATHNAME', $$worker_publish_table_acl$$;
+COMMENT ON FUNCTION citus_internal.worker_publish_table_acl(bigint, uuid, integer, text)
+    IS 'publish a privileged ACL snapshot to a prepared restoration request';
 
 REVOKE ALL ON FUNCTION citus_internal.worker_publish_table_acl(bigint, uuid, integer, text) FROM PUBLIC;
 
@@ -29,3 +33,10 @@ CREATE FUNCTION citus_internal.worker_consume_table_acl()
 RETURNS void
 LANGUAGE C
 AS 'MODULE_PATHNAME', $$worker_consume_table_acl$$;
+COMMENT ON FUNCTION citus_internal.worker_consume_table_acl()
+    IS 'restore an approved table or column ACL snapshot once in the receiving transaction';
+
+GRANT EXECUTE ON FUNCTION
+    citus_internal.worker_prepare_table_acl(text, text, bigint, integer),
+    citus_internal.worker_consume_table_acl()
+TO PUBLIC;

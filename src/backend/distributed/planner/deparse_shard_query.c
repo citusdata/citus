@@ -705,7 +705,8 @@ SetTaskQueryStringList(Task *task, List *queryStringList)
 
 
 /*
- * SetTaskTableDDLCommands preserves ACL actions until a worker connection is selected.
+ * SetTaskTableDDLCommands stores the DDL commands and their count in the task,
+ * retaining ACL snapshots until execution.
  */
 void
 SetTaskTableDDLCommands(Task *task, List *commands)

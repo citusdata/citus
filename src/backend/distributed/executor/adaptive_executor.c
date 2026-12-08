@@ -4277,6 +4277,7 @@ SendNextQuery(TaskPlacementExecution *placementExecution,
 	Assert(queryIndex < task->queryCount);
 	char *queryString = NULL;
 
+	/* prepare ACL snapshots before the generic SQL path to preserve grantors */
 	if (task->taskQuery.queryType == TASK_QUERY_TABLE_DDL)
 	{
 		TableDDLCommand *command =

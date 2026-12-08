@@ -879,9 +879,19 @@ ConvertTableInternal(TableConversionState *con)
 	{
 		Assert(CitusIsA(tableCreationCommand, TableDDLCommand));
 
-		TableDDLCommand *command = ShardTableDDLCommand(
-			tableCreationCommand, con->hashOfName, con->schemaName);
-		ExecuteTableDDLCommandLocally(command);
+		if (tableCreationCommand->type == TABLE_DDL_COMMAND_ACL)
+		{
+			TableDDLCommand *command = ShardTableDDLCommand(
+				tableCreationCommand, con->hashOfName, con->schemaName);
+			ExecuteTableDDLCommandLocally(command);
+			continue;
+		}
+
+		char *tableCreationSql = GetTableDDLCommand(tableCreationCommand);
+		Node *parseTree = ParseTreeNode(tableCreationSql);
+		RelayEventExtendNames(parseTree, con->schemaName, con->hashOfName);
+		ProcessUtilityParseTree(parseTree, tableCreationSql, PROCESS_UTILITY_QUERY,
+								NULL, None_Receiver, NULL);
 	}
 
 	/* set columnar options */

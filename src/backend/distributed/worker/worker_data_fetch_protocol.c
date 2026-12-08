@@ -56,6 +56,7 @@
 #include "distributed/connection_management.h"
 #include "distributed/coordinator_protocol.h"
 #include "distributed/deparser.h"
+#include "distributed/hash_helpers.h"
 #include "distributed/intermediate_results.h"
 #include "distributed/listutils.h"
 #include "distributed/local_executor.h"
@@ -119,9 +120,9 @@ worker_apply_shard_ddl_command(PG_FUNCTION_ARGS)
 
 
 /*
- * worker_apply_table_acl restores ACLs during privileged metadata replay.
- * Historical grants need not be issuable with the grantors' current privileges,
- * so restore the snapshot without impersonating them or executing utility SQL.
+ * restore a table or column ACL snapshot, adding a shard suffix for a nonzero shard ID
+ * a NULL column name targets the table ACL; both current and session users must
+ * be superusers
  */
 Datum
 worker_apply_table_acl(PG_FUNCTION_ARGS)
@@ -160,8 +161,9 @@ worker_apply_table_acl(PG_FUNCTION_ARGS)
 
 
 /*
- * ApplyTableAcl validates and restores a snapshot supplied by trusted C code.
- * SQL callers must establish the snapshot's provenance before calling this routine.
+ * validate and restore a trusted ACL snapshot after checking table ownership
+ * a NULL columnName targets the table ACL; callers must verify the snapshot's source
+ * historical grantors need not retain their original grant authority
  */
 void
 ApplyTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
@@ -175,9 +177,11 @@ ApplyTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
 								"initial-privilege recording.")));
 	}
 
+	Acl *emptyAcl = NULL;
 	if (ARR_NDIM(newAcl) == 0)
 	{
-		newAcl = make_empty_acl();
+		emptyAcl = make_empty_acl();
+		newAcl = emptyAcl;
 	}
 	if (ARR_NDIM(newAcl) != 1 || ARR_HASNULL(newAcl))
 	{
@@ -190,11 +194,23 @@ ApplyTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
 	EnsureTableOwner(relationId);
 
 	/* This helper applies the marked ACL itself, without executing utility SQL. */
-	SaveAndClearMetadataReplayMarker();
+	char *replayOwner = SaveAndClearMetadataReplayMarker();
+	if (replayOwner != NULL)
+	{
+		pfree(replayOwner);
+	}
+
+	int aclCount = ACL_NUM(newAcl);
+	HTAB *aclEntries = NULL;
+	if (aclCount > 1)
+	{
+		/* track grantee/grantor pairs without reordering the snapshot */
+		aclEntries = CreateSimpleHashSetWithSize(Oid[2], aclCount);
+	}
 
 	AclMode validPrivileges = columnName == NULL ?
 							  ACL_ALL_RIGHTS_RELATION : ACL_ALL_RIGHTS_COLUMN;
-	for (int index = 0; index < ACL_NUM(newAcl); index++)
+	for (int index = 0; index < aclCount; index++)
 	{
 		AclItem *item = &ACL_DAT(newAcl)[index];
 		AclMode privileges = ACLITEM_GET_PRIVS(*item);
@@ -207,11 +223,12 @@ ApplyTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_GRANT_OPERATION),
 							errmsg("invalid privileges for a table or column ACL")));
 		}
-		for (int previous = 0; previous < index; previous++)
+		if (aclEntries != NULL)
 		{
-			AclItem *other = &ACL_DAT(newAcl)[previous];
-			if (item->ai_grantee == other->ai_grantee &&
-				item->ai_grantor == other->ai_grantor)
+			Oid key[2] = { item->ai_grantee, item->ai_grantor };
+			bool found = false;
+			hash_search(aclEntries, key, HASH_ENTER, &found);
+			if (found)
 			{
 				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 								errmsg("duplicate grantee and grantor in ACL")));
@@ -219,13 +236,22 @@ ApplyTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
 		}
 	}
 
+	if (aclEntries != NULL)
+	{
+		hash_destroy(aclEntries);
+	}
+
 	RestoreTableAcl(relationId, columnName, newAcl);
+	if (emptyAcl != NULL)
+	{
+		pfree(emptyAcl);
+	}
 }
 
 
 /*
- * RestoreTableAcl replaces an ACL, using GRANT's catalog locking and dependency
- * bookkeeping. Authorization comes from table ownership, not the grantors.
+ * replace the table or column ACL and update role dependencies using GRANT's locking
+ * the caller must validate the snapshot and check permission to restore it
  */
 static void
 RestoreTableAcl(Oid relationId, const char *columnName, Acl *newAcl)

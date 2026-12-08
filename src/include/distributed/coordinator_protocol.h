@@ -76,7 +76,7 @@
 
 /*
  * TableDDLCommandType encodes the implementation used by TableDDLCommand. See comments in
- * TableDDLCpmmand for details.
+ * TableDDLCommand for details.
  */
 typedef enum TableDDLCommandType
 {
@@ -85,12 +85,13 @@ typedef enum TableDDLCommandType
 	TABLE_DDL_COMMAND_ACL,
 } TableDDLCommandType;
 
+/* ACL snapshot for a table or column */
 typedef struct TableAclCommand
 {
 	char *relationName;
-	char *attributeName;
-	char *acl;
-	uint64 shardId;
+	char *attributeName; /* NULL for table-level permissions */
+	char *acl; /* serialized aclitem[] using role names */
+	uint64 shardId; /* zero targets the relation without a shard suffix */
 } TableAclCommand;
 
 
@@ -159,6 +160,10 @@ typedef char *(*TableDDLShardedFunction)(uint64 shardId, void *context);
  *  - command string, created via makeTableDDLCommandString. This variant contains a ddl
  *    command that will be wrapped in `worker_apply_shard_ddl_command` when applied
  *    against a shard.
+ *  - function-backed command, created via makeTableDDLCommandFunction. Function pointers
+ *    generate SQL for the base table or a shard using the stored context.
+ *  - ACL snapshot, created via makeTableDDLCommandAcl. The snapshot remains structured
+ *    until execution so the original grantors can be restored.
  */
 struct TableDDLCommand
 {
@@ -179,6 +184,8 @@ struct TableDDLCommand
 		 * sql ddl command string representing the ddl command.
 		 */
 		char *commandStr;
+
+		/* snapshot used when type is TABLE_DDL_COMMAND_ACL */
 		TableAclCommand *acl;
 
 		/*

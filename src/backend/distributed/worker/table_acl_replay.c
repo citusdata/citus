@@ -84,8 +84,9 @@ PG_FUNCTION_INFO_V1(worker_consume_table_acl);
 
 
 /*
- * PrepareRemoteTableAcl authorizes a snapshot for the connection already creating
- * its destination. The returned command is executed on that same connection.
+ * prepare an ACL request in the connection's open transaction and publish the
+ * snapshot with superuser privileges; return SQL to consume it on the same
+ * connection in the same transaction
  */
 char *
 PrepareRemoteTableAcl(MultiConnection *connection, TableAclCommand *command)
@@ -110,6 +111,7 @@ PrepareRemoteTableAcl(MultiConnection *connection, TableAclCommand *command)
 	{
 		ReportConnectionError(connection, ERROR);
 	}
+	pfree(prepareCommand);
 
 	PGresult *result = GetRemoteCommandResult(connection, true);
 	if (!IsResponseOK(result))
@@ -141,12 +143,14 @@ PrepareRemoteTableAcl(MultiConnection *connection, TableAclCommand *command)
 		quote_literal_cstr(PQgetvalue(result, 0, 0)),
 		quote_literal_cstr(PQgetvalue(result, 0, 1)),
 		quote_literal_cstr(PQgetvalue(result, 0, 2)), snapshot);
+	pfree(snapshot);
 	PQclear(result);
 	ForgetResults(connection);
 
 	if (strcmp(connection->user, CitusExtensionOwnerName()) == 0)
 	{
 		ExecuteCriticalRemoteCommand(connection, publishCommand);
+		pfree(publishCommand);
 		return "SELECT citus_internal.worker_consume_table_acl()";
 	}
 
@@ -163,14 +167,15 @@ PrepareRemoteTableAcl(MultiConnection *connection, TableAclCommand *command)
 		UnclaimConnection(publisher);
 	}
 	PG_END_TRY();
+	pfree(publishCommand);
 
 	return "SELECT citus_internal.worker_consume_table_acl()";
 }
 
 
 /*
- * ExecuteTableDDLCommands runs creation and ACL restoration in the caller's
- * transaction. The caller is responsible for committing or rolling back both.
+ * execute DDL commands in order, using privileged publication for ACL snapshots
+ * the connection must have an open transaction, which the caller commits or rolls back
  */
 void
 ExecuteTableDDLCommands(MultiConnection *connection, List *commands)
@@ -189,7 +194,8 @@ ExecuteTableDDLCommands(MultiConnection *connection, List *commands)
 
 
 /*
- * ExecuteTableDDLCommandLocally keeps local ACL copies behind a private C entry point.
+ * execute a DDL command locally, restoring ACL snapshots through ApplyTableAcl
+ * instead of the utility-command path
  */
 void
 ExecuteTableDDLCommandLocally(TableDDLCommand *command)
@@ -211,12 +217,14 @@ ExecuteTableDDLCommandLocally(TableDDLCommand *command)
 	Acl *acl = DatumGetAclP(OidInputFunctionCall(F_ARRAY_IN, aclCommand->acl,
 												 ACLITEMOID, -1));
 	ApplyTableAcl(relationId, aclCommand->attributeName, acl);
+	pfree(acl);
 }
 
 
 /*
- * worker_prepare_table_acl reserves a fixed-size request and locks its destination.
- * Only the privileged publisher can allocate snapshot storage.
+ * check ownership and lock the target, then prepare an ACL request for this
+ * user and transaction; return its shared-memory handle, UUID and backend PID
+ * record the expected snapshot size without storing an ACL yet
  */
 Datum
 worker_prepare_table_acl(PG_FUNCTION_ARGS)
@@ -314,8 +322,8 @@ worker_prepare_table_acl(PG_FUNCTION_ARGS)
 
 
 /*
- * worker_publish_table_acl fills a prepared buffer through a privileged connection.
- * It deliberately does not resolve any of the receiver's uncommitted objects.
+ * publish a snapshot to a matching request without looking up its uncommitted target
+ * both the current and session user must be superusers
  */
 Datum
 worker_publish_table_acl(PG_FUNCTION_ARGS)
@@ -432,8 +440,8 @@ worker_publish_table_acl(PG_FUNCTION_ARGS)
 
 
 /*
- * worker_consume_table_acl restores only this backend's approved snapshot.
- * Neither a target nor an ACL can be supplied by the SQL caller.
+ * restore this backend's approved snapshot once, as the user and transaction
+ * that prepared it; SQL callers cannot supply the target or snapshot
  */
 Datum
 worker_consume_table_acl(PG_FUNCTION_ARGS)
@@ -493,13 +501,15 @@ worker_consume_table_acl(PG_FUNCTION_ARGS)
 					   get_attname(relationId, attributeNumber, false);
 	Acl *acl = DatumGetAclP(OidInputFunctionCall(F_ARRAY_IN, payload, ACLITEMOID, -1));
 	ApplyTableAcl(relationId, columnName, acl);
+	pfree(acl);
+	pfree(payload);
 	PG_RETURN_VOID();
 }
 
 
 /*
- * ResetTableAclReplay invalidates the request before releasing our DSM mapping.
- * An attached publisher can finish safely, but cannot approve an expired request.
+ * clear the pending request and detach its shared-memory mapping
+ * the detach callback invalidates the request and releases any published snapshot
  */
 void
 ResetTableAclReplay(void)
@@ -516,7 +526,10 @@ ResetTableAclReplay(void)
 }
 
 
-/* Also runs on backend exit, when transaction callbacks need not run. */
+/*
+ * invalidate the request and release its snapshot when the mapping is detached
+ * this callback also runs on backend exit
+ */
 static void
 ReleaseTableAclReplay(dsm_segment *segment, Datum arg)
 {
@@ -534,6 +547,10 @@ ReleaseTableAclReplay(dsm_segment *segment, Datum arg)
 }
 
 
+/*
+ * invalidate an unfinished publication and release the publisher's snapshot
+ * on error or backend exit
+ */
 static void
 AbortTableAclPublication(int code, Datum arg)
 {
@@ -555,7 +572,8 @@ AbortTableAclPublication(int code, Datum arg)
 
 
 /*
- * AtSubXactTableAclReplay follows a request's owning subtransaction.
+ * transfer the pending request to the parent on subtransaction commit
+ * discard it on subtransaction abort
  */
 void
 AtSubXactTableAclReplay(SubTransactionId subId, SubTransactionId parentSubId,

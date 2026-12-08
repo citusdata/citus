@@ -1023,6 +1023,7 @@ CreateSplitCopyTask(StringInfo splitCopyUdfCommand, char *snapshotName, int task
 
 /*
  * Create an object on a worker node.
+ * Errors if the remote commit is not confirmed.
  */
 static void
 CreateObjectOnPlacement(List *objectCreationCommandList,
@@ -1037,6 +1038,10 @@ CreateObjectOnPlacement(List *objectCreationCommandList,
 	RemoteTransactionBegin(connection);
 	ExecuteTableDDLCommands(connection, objectCreationCommandList);
 	RemoteTransactionCommit(connection);
+	if (connection->remoteTransaction.transactionState != REMOTE_TRANS_COMMITTED)
+	{
+		MarkRemoteTransactionFailed(connection, true);
+	}
 	ResetRemoteTransaction(connection);
 }
 

@@ -986,7 +986,8 @@ ShellTableCreationCommandList(Oid relationId, bool bundlePartitionMetadata)
 
 
 /*
- * ShellTableDDLCommands retains ACL actions for non-privileged metadata connections.
+ * build commands to recreate a shell table on a worker, retaining ACL snapshots
+ * include distribution metadata when bundlePartitionMetadata is true
  */
 static List *
 ShellTableDDLCommands(Oid relationId, bool bundlePartitionMetadata)

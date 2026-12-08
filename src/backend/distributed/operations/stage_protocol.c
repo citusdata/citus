@@ -71,6 +71,9 @@
 static List * RelationShardListForShardCreate(ShardInterval *shardInterval);
 static List * WorkerCreateShardDDLCommands(Oid relationId, uint64 shardId,
 										   List *ddlCommandList);
+static void CreateAppendPlacementOutsideTransaction(MultiConnection *connection,
+													List *commands, char *shardName,
+													uint32 nodeGroupId);
 static bool WorkerShardStats(ShardPlacement *placement, Oid relationId,
 							 const char *shardName, uint64 *shardSize);
 static void UpdateTableStatistics(Oid relationId);
@@ -327,7 +330,16 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 														includeSequenceDefaults,
 														includeIdentityDefaults,
 														creatingShellTableOnRemoteNode);
-	uint32 connectionFlag = FOR_DDL | OUTSIDE_TRANSACTION;
+
+	/*
+	 * Reuse the owner's metadata transaction for dependencies that aren't committed
+	 * yet. A different caller needs the placement committed before its own COPY.
+	 */
+	bool useOwnerTransaction = InCoordinatedTransaction() &&
+							   GetUserId() == TableOwnerOid(relationId);
+	uint32 connectionFlag = FOR_DDL |
+							(useOwnerTransaction ? REQUIRE_METADATA_CONNECTION :
+							 OUTSIDE_TRANSACTION);
 	char *relationOwner = TableOwner(relationId);
 	char *shardName = ConstructQualifiedShardName(LoadShardInterval(shardId));
 
@@ -340,7 +352,14 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 								"before retrying.")));
 	}
 
-	RegisterOperationNeedingCleanup();
+	if (useOwnerTransaction)
+	{
+		Use2PCForCoordinatedTransaction();
+	}
+	else
+	{
+		RegisterOperationNeedingCleanup();
+	}
 
 	/* if we have enough nodes, add an extra placement attempt for backup */
 	if (workerNodeCount > replicationFactor)
@@ -380,31 +399,26 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 														 ddlCommandList);
 
 		MarkRemoteTransactionCritical(connection);
-		PG_TRY();
+		if (useOwnerTransaction)
 		{
-			RemoteTransactionBegin(connection);
+			RemoteTransactionBeginIfNecessary(connection);
 			ExecuteTableDDLCommands(connection, commandList);
-
-			/* Only claim cleanup for our own table, before it can commit. */
-			InsertCleanupRecordOutsideTransaction(CLEANUP_OBJECT_SHARD_PLACEMENT,
-												  shardName, nodeGroupId,
-												  CLEANUP_ON_FAILURE);
-			RemoteTransactionCommit(connection);
-			if (connection->remoteTransaction.transactionState != REMOTE_TRANS_COMMITTED)
-			{
-				MarkRemoteTransactionFailed(connection, true);
-			}
 		}
-		PG_CATCH();
+		else
 		{
-			/* Also roll back when the caller catches the error in a savepoint. */
-			CloseConnection(connection);
-			PG_RE_THROW();
+			CreateAppendPlacementOutsideTransaction(connection, commandList, shardName,
+													nodeGroupId);
 		}
-		PG_END_TRY();
-		ResetRemoteTransaction(connection);
 
-		InsertShardPlacementRow(shardId, INVALID_PLACEMENT_ID, shardSize, nodeGroupId);
+		uint64 placementId = InsertShardPlacementRow(shardId, INVALID_PLACEMENT_ID,
+													 shardSize, nodeGroupId);
+		if (useOwnerTransaction)
+		{
+			ShardPlacement *placement = LoadShardPlacement(shardId, placementId);
+			ShardPlacementAccess *access = CreatePlacementAccess(placement,
+																 PLACEMENT_ACCESS_DDL);
+			AssignPlacementListToConnection(list_make1(access), connection);
+		}
 		placementsCreated++;
 
 		if (placementsCreated >= replicationFactor)
@@ -420,7 +434,38 @@ CreateAppendDistributedShardPlacements(Oid relationId, int64 shardId,
 							   placementsCreated, replicationFactor)));
 	}
 
-	FinalizeOperationNeedingCleanupOnSuccess("append shard creation");
+	if (!useOwnerTransaction)
+	{
+		FinalizeOperationNeedingCleanupOnSuccess("append shard creation");
+	}
+}
+
+
+/* Commit the placement only after its rollback cleanup record is durable. */
+static void
+CreateAppendPlacementOutsideTransaction(MultiConnection *connection, List *commands,
+										char *shardName, uint32 nodeGroupId)
+{
+	PG_TRY();
+	{
+		RemoteTransactionBegin(connection);
+		ExecuteTableDDLCommands(connection, commands);
+		InsertCleanupRecordOutsideTransaction(CLEANUP_OBJECT_SHARD_PLACEMENT,
+											  shardName, nodeGroupId, CLEANUP_ON_FAILURE);
+		RemoteTransactionCommit(connection);
+		if (connection->remoteTransaction.transactionState != REMOTE_TRANS_COMMITTED)
+		{
+			MarkRemoteTransactionFailed(connection, true);
+		}
+	}
+	PG_CATCH();
+	{
+		/* Also roll back when the caller catches the error in a savepoint. */
+		CloseConnection(connection);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	ResetRemoteTransaction(connection);
 }
 
 
@@ -632,7 +677,8 @@ WorkerCreateShardCommandList(Oid relationId, uint64 shardId,
 
 
 /*
- * WorkerCreateShardDDLCommands retains ACL actions for the executor.
+ * build shard creation commands, retaining ACL snapshots for the executor
+ * include foreign keys and partition attachment where needed
  */
 static List *
 WorkerCreateShardDDLCommands(Oid relationId, uint64 shardId, List *ddlCommandList)

@@ -231,6 +231,95 @@ FROM pg_dist_shard s JOIN pg_dist_placement p USING (shardid)
 JOIN pg_dist_node n USING (groupid)
 WHERE s.logicalrelid = 'grantor_table'::regclass
 ORDER BY s.shardid LIMIT 1 \gset
+
+-- Fail after shard creation and ACL replay succeed, when the worker commits.
+SELECT bool_and(success) AS commit_failure_installed
+FROM run_command_on_workers($setup$
+    SET LOCAL citus.enable_ddl_propagation TO off;
+    CREATE TABLE grant_on_table.ddl_commit_queue (id int);
+    GRANT INSERT ON grant_on_table.ddl_commit_queue TO grant_user_0;
+    CREATE FUNCTION grant_on_table.fail_shard_ddl_commit() RETURNS trigger
+    LANGUAGE plpgsql AS $body$
+    BEGIN
+        RAISE EXCEPTION 'injected shard DDL commit failure';
+    END;
+    $body$;
+    CREATE CONSTRAINT TRIGGER fail_shard_ddl_commit
+    AFTER INSERT ON grant_on_table.ddl_commit_queue
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION grant_on_table.fail_shard_ddl_commit();
+    CREATE FUNCTION grant_on_table.queue_shard_ddl_commit_failure() RETURNS event_trigger
+    LANGUAGE plpgsql AS $body$
+    BEGIN
+        IF EXISTS (SELECT FROM pg_event_trigger_ddl_commands()
+                   WHERE command_tag = 'CREATE TABLE'
+                     AND object_identity LIKE 'grant_on_table.grantor_table_%') THEN
+            INSERT INTO grant_on_table.ddl_commit_queue VALUES (1);
+        END IF;
+    END;
+    $body$;
+    CREATE EVENT TRIGGER queue_shard_ddl_commit_failure ON ddl_command_end
+    WHEN TAG IN ('CREATE TABLE')
+    EXECUTE FUNCTION grant_on_table.queue_shard_ddl_commit_failure();
+$setup$);
+SET ROLE grant_user_0;
+INSERT INTO grantor_table VALUES (1, 42);
+SET client_min_messages TO ERROR;
+SELECT citus_move_shard_placement(:grantor_shard_id, 'localhost', :grantor_source_port,
+                                 'localhost', :grantor_target_port, 'block_writes');
+RESET client_min_messages;
+SELECT count(*) = 1 AND min(payload) = 42 AS failed_move_preserves_data FROM grantor_table;
+RESET ROLE;
+SELECT count(*) = 1 AND bool_and(n.nodeport = :grantor_source_port) AS source_placement_retained
+FROM pg_dist_placement p JOIN pg_dist_node n USING (groupid)
+WHERE p.shardid = :grantor_shard_id;
+SELECT count(*) = 2 AND bool_and(success AND result = '0') AS target_creation_rolled_back
+FROM run_command_on_workers(format($query$
+    SELECT count(*) FROM pg_class
+    WHERE oid = to_regclass('grant_on_table.grantor_table_%s')
+      AND current_setting('port')::int = %s
+$query$, :grantor_shard_id, :grantor_target_port));
+
+-- Split creation must also stop at the failed commit, before copying any data.
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
+SELECT ((shardminvalue::bigint + shardmaxvalue::bigint) / 2)::text AS grantor_split_point,
+       (SELECT nodeid FROM pg_dist_node WHERE nodeport = :grantor_source_port) AS grantor_source_node,
+       (SELECT nodeid FROM pg_dist_node WHERE nodeport = :grantor_target_port) AS grantor_target_node
+FROM pg_dist_shard WHERE shardid = :grantor_shard_id \gset
+SET ROLE grant_user_0;
+SET client_min_messages TO ERROR;
+SELECT citus_split_shard_by_split_points(
+    :grantor_shard_id, ARRAY[:'grantor_split_point'],
+    ARRAY[:grantor_source_node, :grantor_target_node], 'block_writes');
+RESET client_min_messages;
+SELECT count(*) = 1 AND min(payload) = 42 AS failed_split_preserves_data FROM grantor_table;
+RESET ROLE;
+SELECT count(*) = 2 AS original_shards_registered
+FROM pg_dist_shard WHERE logicalrelid = 'grantor_table'::regclass;
+SELECT count(*) = 1 AND bool_and(n.nodeport = :grantor_source_port) AS split_source_placement_retained
+FROM pg_dist_placement p JOIN pg_dist_node n USING (groupid)
+WHERE p.shardid = :grantor_shard_id;
+SELECT count(*) = 2 AND bool_and(success) AND sum(result::int) = 2 AS split_creation_rolled_back
+FROM run_command_on_workers($query$
+    SELECT count(*) FROM pg_class
+    WHERE relnamespace = 'grant_on_table'::regnamespace
+      AND relkind = 'r'
+      AND relname LIKE 'grantor_table_%'
+$query$);
+SELECT bool_and(success) AS commit_failure_removed
+FROM run_command_on_workers($cleanup$
+    SET LOCAL citus.enable_ddl_propagation TO off;
+    DROP EVENT TRIGGER queue_shard_ddl_commit_failure;
+    DROP FUNCTION grant_on_table.queue_shard_ddl_commit_failure();
+    DROP TABLE grant_on_table.ddl_commit_queue;
+    DROP FUNCTION grant_on_table.fail_shard_ddl_commit();
+$cleanup$);
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
+
 SET ROLE grant_user_0;
 SELECT citus_move_shard_placement(:grantor_shard_id, 'localhost', :grantor_source_port,
                                  'localhost', :grantor_target_port, 'block_writes');
@@ -277,7 +366,23 @@ SELECT citus_internal.worker_apply_table_acl('grantor_table',
     ARRAY[makeaclitem(0, 'grant_user_0'::regrole, 'USAGE', false)]);
 SELECT citus_internal.worker_apply_table_acl('grantor_table',
     array_fill(makeaclitem(0, 'grant_user_0'::regrole, 'SELECT', false), ARRAY[2]));
+-- Nonadjacent duplicate pairs are invalid even with different privileges.
+SELECT citus_internal.worker_apply_table_acl('grantor_table', ARRAY[
+    makeaclitem('grant_user_1'::regrole, 'grant_user_0'::regrole, 'SELECT', false),
+    makeaclitem('nogrant_user'::regrole, 'grant_user_0'::regrole, 'SELECT', false),
+    makeaclitem('grant_user_1'::regrole, 'grant_user_0'::regrole, 'UPDATE', false)]);
 SELECT citus_internal.worker_apply_table_acl('grantor_table', '{}', 'missing');
+-- Distinct pairs may share a grantee or grantor and must keep their input order.
+SELECT ARRAY[
+    makeaclitem('grant_user_1'::regrole, 'grant_user_0'::regrole, 'SELECT', false),
+    makeaclitem('nogrant_user'::regrole, 'grant_user_0'::regrole, 'INSERT', false),
+    makeaclitem('grant_user_1'::regrole, '"grant ""middle"'::regrole, 'UPDATE', false)
+] AS distinct_acl \gset
+BEGIN;
+SELECT citus_internal.worker_apply_table_acl('grantor_table', :'distinct_acl'::aclitem[]);
+SELECT relacl = :'distinct_acl'::aclitem[] AS distinct_pairs_preserve_order
+FROM pg_class WHERE oid = 'grantor_table'::regclass;
+ROLLBACK;
 SET ROLE grant_user_1;
 SELECT citus_internal.worker_apply_table_acl('grantor_table', '{}');
 SELECT current_user;
@@ -294,6 +399,21 @@ SAVEPOINT large_unapproved;
 SELECT receiver_pid = pg_backend_pid() AS server_pid
 FROM citus_internal.worker_prepare_table_acl('grantor_table', NULL, 0, 268435456);
 ROLLBACK TO large_unapproved;
+-- Releasing the preparing savepoint must preserve the request in its parent.
+SAVEPOINT release_acl_test;
+SAVEPOINT prepare_acl;
+SELECT * FROM citus_internal.worker_prepare_table_acl(
+    'grantor_table', 'payload', 0, 2) \gset
+RELEASE SAVEPOINT prepare_acl;
+RESET ROLE;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+SET ROLE grant_user_0;
+SELECT citus_internal.worker_consume_table_acl();
+SELECT attacl IS NULL AS released_request_applied FROM pg_attribute
+WHERE attrelid = 'grantor_table'::regclass AND attname = 'payload';
+ROLLBACK TO release_acl_test;
+RELEASE SAVEPOINT release_acl_test;
 SELECT * FROM citus_internal.worker_prepare_table_acl(
     'grantor_table', 'payload', 0, 2) \gset
 SAVEPOINT pending_acl;
@@ -334,6 +454,64 @@ RESET ROLE;
 SELECT citus_internal.worker_publish_table_acl(
     :handle, :'request_id', pg_backend_pid(), '{}');
 DROP EVENT TRIGGER reject_replayed_grant;
+
+-- Approved requests must expire at transaction end without being consumed.
+-- Probe the old ticket first: an intervening transaction could hide missed cleanup.
+BEGIN;
+SET LOCAL ROLE grant_user_0;
+SELECT * FROM citus_internal.worker_prepare_table_acl(
+    'grantor_table', 'payload', 0, 2) \gset
+RESET ROLE;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+COMMIT;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+SET ROLE grant_user_0;
+SELECT citus_internal.worker_consume_table_acl();
+BEGIN;
+SELECT receiver_pid = pg_backend_pid() AS fresh_after_commit
+FROM citus_internal.worker_prepare_table_acl('grantor_table', 'payload', 0, 2);
+ROLLBACK;
+RESET ROLE;
+
+BEGIN;
+SET LOCAL ROLE grant_user_0;
+SELECT * FROM citus_internal.worker_prepare_table_acl(
+    'grantor_table', 'payload', 0, 2) \gset
+RESET ROLE;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+ROLLBACK;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+SET ROLE grant_user_0;
+SELECT citus_internal.worker_consume_table_acl();
+BEGIN;
+SELECT receiver_pid = pg_backend_pid() AS fresh_after_abort
+FROM citus_internal.worker_prepare_table_acl('grantor_table', 'payload', 0, 2);
+ROLLBACK;
+RESET ROLE;
+
+BEGIN;
+SET LOCAL ROLE grant_user_0;
+SELECT * FROM citus_internal.worker_prepare_table_acl(
+    'grantor_table', 'payload', 0, 2) \gset
+RESET ROLE;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+PREPARE TRANSACTION 'table_acl_unconsumed';
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+SET ROLE grant_user_0;
+SELECT citus_internal.worker_consume_table_acl();
+BEGIN;
+SELECT receiver_pid = pg_backend_pid() AS fresh_after_prepare
+FROM citus_internal.worker_prepare_table_acl('grantor_table', 'payload', 0, 2);
+ROLLBACK;
+RESET ROLE;
+ROLLBACK PREPARED 'table_acl_unconsumed';
+
 SET ROLE grant_user_0;
 BEGIN READ ONLY;
 SELECT * FROM citus_internal.worker_prepare_table_acl('grantor_table', NULL, 0, 2);
@@ -444,11 +622,20 @@ SELECT undistribute_table('grantor_actor');
 SELECT citus_internal.worker_apply_table_acl('grantor_actor', '{}');
 RESET ROLE;
 GRANT CREATE ON SCHEMA grant_on_table TO grant_user_0;
+-- Coordinator-local conversion must not require EXECUTE on a worker DDL helper.
+SET citus.enable_ddl_propagation TO off;
+REVOKE EXECUTE ON FUNCTION pg_catalog.worker_apply_shard_ddl_command(bigint, text, text) FROM PUBLIC;
+SET citus.enable_ddl_propagation TO on;
 SET ROLE "grant ""middle";
 SELECT undistribute_table('grantor_actor');
 :verify_actor_acl;
 TABLE grantor_actor;
 SELECT citus_internal.worker_apply_table_acl('grantor_actor', '{}');
+RESET ROLE;
+SET citus.enable_ddl_propagation TO off;
+GRANT EXECUTE ON FUNCTION pg_catalog.worker_apply_shard_ddl_command(bigint, text, text) TO PUBLIC;
+SET citus.enable_ddl_propagation TO on;
+SET ROLE "grant ""middle";
 SELECT create_distributed_table('grantor_actor', 'id', colocate_with => 'none');
 RESET ROLE;
 REVOKE grant_user_0 FROM "grant ""middle";
@@ -533,7 +720,7 @@ DROP TABLE grantor_uncommitted;
 
 SET client_min_messages TO ERROR;
 DROP TABLE grantor_table, grantor_chain, grantor_actor;
-SELECT public.wait_for_resource_cleanup();
+CALL citus_cleanup_orphaned_resources();
 DROP OWNED BY "grant ""middle";
 DROP ROLE "grant ""middle";
 RESET client_min_messages;
@@ -564,10 +751,57 @@ FROM pg_class, exported_acls WHERE oid = 'exported_acl'::regclass;
 REVOKE SELECT ON exported_acl FROM grant_user_1;
 SELECT NOT has_table_privilege('grant_user_1', 'exported_acl', 'SELECT') AS reader_revoked;
 DROP TABLE exported_acl, exported_commands, exported_acls;
+
+-- Explicitly empty ACLs export only revocations and remain empty after replay.
+CREATE TABLE exported_empty_acl (id int);
+REVOKE ALL ON exported_empty_acl FROM PUBLIC, grant_user_0;
+CREATE TEMP TABLE exported_empty_commands AS
+SELECT ddl, ordinal FROM master_get_table_ddl_events('exported_empty_acl')
+WITH ORDINALITY AS events(ddl, ordinal);
+SELECT count(*) FILTER (WHERE ddl LIKE 'REVOKE ALL ON %') = 1
+       AND count(*) FILTER (WHERE ddl LIKE 'GRANT %' OR ddl LIKE 'DO %') = 0
+           AS only_revoke_exported
+FROM exported_empty_commands;
+DROP TABLE exported_empty_acl;
+SELECT ddl FROM exported_empty_commands ORDER BY ordinal \gexec
+SELECT relacl IS NOT NULL AND relacl::text = '{}' AS empty_acl_preserved
+FROM pg_class WHERE oid = 'exported_empty_acl'::regclass;
+DROP TABLE exported_empty_acl, exported_empty_commands;
 RESET ROLE;
 
--- Repeated creation must not commit an earlier COPY on the owner's connection.
+-- Shard creation and COPY must see the owner's uncommitted type on both workers.
 SET citus.shard_replication_factor TO 2;
+SET ROLE grant_user_0;
+BEGIN;
+CREATE TYPE append_state AS ENUM ('ready');
+CREATE TABLE append_dependency (id int, state append_state);
+SELECT create_distributed_table('append_dependency', 'id', 'append');
+GRANT SELECT(state) ON append_dependency TO grant_user_1;
+SELECT master_create_empty_shard('append_dependency') AS append_shard \gset
+COPY append_dependency FROM STDIN WITH (append_to_shard :append_shard);
+1	ready
+\.
+COMMIT;
+SELECT id, state FROM append_dependency;
+DROP TABLE append_dependency;
+DROP TYPE append_state;
+RESET ROLE;
+
+-- A new ACL grantee on an existing append table is also transaction-local.
+CREATE TABLE append_grantee (id int);
+SELECT create_distributed_table('append_grantee', 'id', 'append');
+BEGIN;
+CREATE ROLE append_new_reader;
+GRANT SELECT(id) ON append_grantee TO append_new_reader;
+SELECT master_create_empty_shard('append_grantee') AS append_shard \gset
+COMMIT;
+SELECT count(*) = 2 AND bool_and(success AND result = 't') AS new_grantee_on_both_placements
+FROM run_command_on_placements('append_grantee',
+    $$SELECT has_column_privilege('append_new_reader', '%s', 'id', 'SELECT')$$);
+DROP TABLE append_grantee;
+DROP ROLE append_new_reader;
+
+-- Repeated creation must not commit an earlier COPY on the owner's connection.
 SET ROLE grant_user_0;
 CREATE TABLE append_rollback (id int);
 SELECT create_distributed_table('append_rollback', 'id', 'append');
@@ -585,8 +819,8 @@ SELECT count(*) = 2 AND min(id) = 42 AND max(id) = 43 AS uncommitted_shards_visi
 FROM append_rollback;
 ROLLBACK;
 RESET ROLE;
--- Physical cleanup is deferred; the records survive the caller's rollback.
-SELECT public.wait_for_resource_cleanup();
+SELECT NOT EXISTS (SELECT FROM pg_dist_cleanup
+                   WHERE object_name LIKE 'grant_on_table.append_rollback_%') AS no_deferred_cleanup;
 SELECT count(*) = 0 AS earlier_copy_rolled_back FROM append_rollback;
 SELECT count(*) = 1 AS only_original_shard_registered
 FROM pg_dist_shard WHERE logicalrelid = 'append_rollback'::regclass;
@@ -627,7 +861,9 @@ COPY append_caller FROM STDIN WITH (append_to_shard :append_shard);
 ROLLBACK;
 \c - :acl_test_admin - :master_port
 SET search_path TO grant_on_table;
-SELECT public.wait_for_resource_cleanup();
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
 SELECT count(*) = 1 AND min(id) = 42 AS committed_row_survives_cleanup FROM append_caller;
 SELECT count(*) = 1 AS only_committed_shard_registered
 FROM pg_dist_shard WHERE logicalrelid = 'append_caller'::regclass;
@@ -675,7 +911,9 @@ SELECT NOT EXISTS (
     WHERE nodeport = :worker_1_port
       AND object_name LIKE 'grant_on_table.append_collision_%'
 ) AS no_cleanup_for_existing_tables;
-SELECT public.wait_for_resource_cleanup();
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
 SELECT NOT EXISTS (SELECT FROM pg_dist_shard
                    WHERE logicalrelid = 'append_collision'::regclass) AS no_registered_shards;
 SELECT count(*) = 2 AND bool_and(success AND result =
@@ -699,6 +937,7 @@ SET search_path TO grant_on_table;
 SET citus.shard_replication_factor TO 2;
 SET citus.next_shard_id TO 9876545;
 BEGIN;
+SET LOCAL quote_all_identifiers TO on;
 SELECT master_create_empty_shard('append_collision') AS append_shard \gset
 ROLLBACK;
 SET citus.next_shard_id TO 9876545;
@@ -713,8 +952,10 @@ SELECT master_create_empty_shard('append_collision');
 \c - :acl_test_admin - :master_port
 SET search_path TO grant_on_table;
 SELECT count(*) = 2 AS original_cleanup_records_retained
-FROM pg_dist_cleanup WHERE object_name = 'grant_on_table.append_collision_9876545';
-SELECT public.wait_for_resource_cleanup();
+FROM pg_dist_cleanup WHERE object_name = '"grant_on_table"."append_collision_9876545"';
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
 \c - grant_user_1 - :master_port
 SET search_path TO grant_on_table;
 SET citus.shard_replication_factor TO 2;
@@ -725,7 +966,9 @@ COPY append_collision FROM STDIN WITH (append_to_shard :append_shard);
 \.
 \c - :acl_test_admin - :master_port
 SET search_path TO grant_on_table;
-SELECT public.wait_for_resource_cleanup();
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
 SELECT count(*) = 1 AND min(id) = 43 AS retry_survives_cleanup FROM append_collision;
 DROP TABLE append_collision;
 
@@ -773,6 +1016,42 @@ FROM master_get_table_ddl_events('exported_history') AS ddl
 WHERE ddl LIKE '%worker_apply_table_acl%';
 DROP TABLE exported_history;
 RESET ROLE;
+
+-- New owner-facing helpers must remain callable with hardened creator defaults.
+SET client_min_messages TO WARNING;
+CREATE DATABASE table_acl_default_privileges;
+RESET client_min_messages;
+\c table_acl_default_privileges
+SET citus.enable_version_checks TO off;
+CREATE EXTENSION citus VERSION '14.0-1';
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER EXTENSION citus UPDATE TO '15.0-1';
+RESET citus.enable_version_checks;
+SELECT NOT has_function_privilege('grant_user_0',
+    'citus_internal.worker_apply_table_acl(text,aclitem[],text,bigint)', 'EXECUTE')
+   AND NOT has_function_privilege('grant_user_0',
+    'citus_internal.worker_publish_table_acl(bigint,uuid,integer,text)', 'EXECUTE')
+    AS snapshot_input_restricted;
+CREATE TABLE acl_default_target (id int);
+ALTER TABLE acl_default_target OWNER TO grant_user_0;
+SET ROLE grant_user_0;
+SELECT citus_version() IS NOT NULL AS existing_function_callable;
+BEGIN;
+SELECT * FROM citus_internal.worker_prepare_table_acl(
+    'acl_default_target', NULL, 0, 2) \gset
+RESET ROLE;
+SELECT citus_internal.worker_publish_table_acl(
+    :handle, :'request_id', pg_backend_pid(), '{}');
+SET ROLE grant_user_0;
+SELECT citus_internal.worker_consume_table_acl();
+SELECT relacl IS NOT NULL AND cardinality(relacl) = 0 AS owner_restored_acl
+FROM pg_class WHERE oid = 'acl_default_target'::regclass;
+COMMIT;
+RESET ROLE;
+\c regression
+SET client_min_messages TO WARNING;
+DROP DATABASE table_acl_default_privileges;
+RESET client_min_messages;
 
 SET client_min_messages TO ERROR;
 DROP SCHEMA grant_on_table CASCADE;

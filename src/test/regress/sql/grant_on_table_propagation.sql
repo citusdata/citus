@@ -395,7 +395,20 @@ SET ROLE grant_user_0;
 SELECT master_create_empty_shard('grantor_append');
 SELECT master_create_empty_shard('grantor_append');
 RESET ROLE;
-SELECT public.wait_for_resource_cleanup();
+-- Unrelated records for removed nodes must not make this test wait forever.
+INSERT INTO pg_dist_cleanup
+    (record_id, operation_id, object_type, object_name, node_group_id, policy_type)
+VALUES (nextval('pg_dist_cleanup_recordid_seq'), nextval('pg_dist_operationid_seq'),
+        1, 'grant_on_table.unreachable_cleanup_fixture', -1, 1)
+RETURNING record_id AS unreachable_cleanup_record \gset
+SET client_min_messages TO ERROR;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
+SELECT NOT EXISTS (SELECT FROM pg_dist_cleanup
+                   WHERE object_name LIKE 'grant_on_table.grantor_append_%') AS no_pending_cleanup;
+SELECT EXISTS (SELECT FROM pg_dist_cleanup
+               WHERE record_id = :unreachable_cleanup_record) AS unrelated_cleanup_retained;
+DELETE FROM pg_dist_cleanup WHERE record_id = :unreachable_cleanup_record;
 SELECT NOT EXISTS (SELECT FROM pg_dist_shard
                    WHERE logicalrelid = 'grantor_append'::regclass) AS no_registered_shards;
 SELECT count(*) = 2 AND bool_and(success AND result = 't') AS no_physical_shards

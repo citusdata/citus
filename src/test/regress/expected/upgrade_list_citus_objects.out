@@ -99,6 +99,10 @@ ORDER BY 1;
  function citus_internal.update_none_dist_table_metadata(oid,"char",bigint,boolean)
  function citus_internal.update_placement_metadata(bigint,integer,integer)
  function citus_internal.update_relation_colocation(oid,integer)
+ function citus_internal.worker_apply_table_acl(text,aclitem[],text,bigint)
+ function citus_internal.worker_consume_table_acl()
+ function citus_internal.worker_prepare_table_acl(text,text,bigint,integer)
+ function citus_internal.worker_publish_table_acl(bigint,uuid,integer,text)
  function citus_internal_add_colocation_metadata(integer,integer,integer,regtype,oid)
  function citus_internal_add_object_metadata(text,text[],text[],integer,integer,boolean)
  function citus_internal_add_partition_metadata(regclass,"char",text,integer,"char")
@@ -472,5 +476,5 @@ ORDER BY 1;
  view citus_tables
  view pg_dist_shard_placement
  view time_partitions
-(461 rows)
+(465 rows)
 

@@ -159,22 +159,24 @@ master_get_table_ddl_events(PG_FUNCTION_ARGS)
 		MemoryContext oldContext = MemoryContextSwitchTo(
 			functionContext->multi_call_memory_ctx);
 
-		/* allocate DDL statements, and then save position in DDL statements */
+		/* build the table creation commands */
 		bool creatingShellTableOnRemoteNode = false;
 		List *tableDDLEventList = GetFullTableCreationCommands(relationId,
 															   includeSequenceDefaults,
 															   includeIdentityDefaults,
 															   creatingShellTableOnRemoteNode);
+		Oid ownerId = TableOwnerOid(relationId);
 		List *exportCommands = NIL;
 		TableDDLCommand *command = NULL;
+
+		/* expand ACL snapshots into SQL commands suitable for public export */
 		foreach_declared_ptr(command, tableDDLEventList)
 		{
 			if (command->type == TABLE_DDL_COMMAND_ACL)
 			{
 				exportCommands = list_concat(exportCommands,
 											 GetTableAclCommandsForExport(
-												 command->acl, TableOwnerOid(relationId)))
-				;
+												 command->acl, ownerId));
 			}
 			else
 			{
@@ -829,7 +831,7 @@ GetPreLoadTableCreationCommands(Oid relationId,
 		}
 	}
 
-	/* ALTER OWNER rewrites ACL grantors; restore ACLs only after setting the owner. */
+	/* set the owner first because ALTER OWNER can rewrite ACL grantors */
 	char *tableOwnerDef = TableOwnerResetCommand(relationId);
 	if (tableOwnerDef != NULL)
 	{
@@ -1458,7 +1460,8 @@ makeTableDDLCommandString(char *commandStr)
 
 
 /*
- * makeTableDDLCommandAcl retains an ACL action until its execution context is known.
+ * makeTableDDLCommandAcl wraps an ACL snapshot in a TableDDLCommand without
+ * converting it to SQL.
  */
 TableDDLCommand *
 makeTableDDLCommandAcl(TableAclCommand *acl)
@@ -1471,7 +1474,9 @@ makeTableDDLCommandAcl(TableAclCommand *acl)
 
 
 /*
- * ShardTableDDLCommand resolves a reconstruction command without erasing ACL actions.
+ * ShardTableDDLCommand returns a command targeting the given shard, retaining
+ * ACL snapshots. Other commands become shard-specific SQL using the optional
+ * schemaName.
  */
 TableDDLCommand *
 ShardTableDDLCommand(TableDDLCommand *command, uint64 shardId, char *schemaName)
@@ -1490,7 +1495,8 @@ ShardTableDDLCommand(TableDDLCommand *command, uint64 shardId, char *schemaName)
 
 
 /*
- * ShardTableDDLCommandList resolves commands while retaining typed ACL actions.
+ * ShardTableDDLCommandList returns commands targeting the given shard,
+ * preserving their order and ACL snapshots.
  */
 List *
 ShardTableDDLCommandList(List *commands, uint64 shardId)
@@ -1506,7 +1512,8 @@ ShardTableDDLCommandList(List *commands, uint64 shardId)
 
 
 /*
- * GetTableDDLCommandList renders reconstruction actions for SQL-only callers.
+ * GetTableDDLCommandList converts TableDDLCommands to SQL strings in order
+ * without executing them.
  */
 List *
 GetTableDDLCommandList(List *commands)
@@ -1522,7 +1529,8 @@ GetTableDDLCommandList(List *commands)
 
 
 /*
- * CopyTableDDLCommandList copies reconstruction actions used by executor tasks.
+ * CopyTableDDLCommandList copies the command list and its ACL snapshots.
+ * Other command types become SQL strings.
  */
 List *
 CopyTableDDLCommandList(List *commands)
@@ -1656,8 +1664,8 @@ GetShardedTableDDLCommand(TableDDLCommand *command, uint64 shardId, char *schema
 
 
 /*
- * GetTableDDLCommand returns the ddl command expressed by this TableDDLCommand where all
- * table names are targeting the base table, not any shards.
+ * GetTableDDLCommand returns SQL for the command's current target.
+ * ACL commands use their stored shardId, which is zero for the base relation.
  */
 char *
 GetTableDDLCommand(TableDDLCommand *command)

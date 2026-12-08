@@ -320,8 +320,8 @@ SendCommandToCoordinatorParams(const char *command,
 
 
 /*
- * SendTableDDLCommandToMetadataNodes preserves ACL actions until the receiving
- * metadata connections have been selected.
+ * send a DDL command to the selected metadata nodes after checking metadata is in sync
+ * prepare ACL snapshots separately for each receiving connection
  */
 void
 SendTableDDLCommandToMetadataNodes(TargetWorkerSet targetWorkerSet,
@@ -606,8 +606,9 @@ SendCommandListToWorkerOutsideTransaction(const char *nodeName, int32 nodePort,
 
 
 /*
- * SendTableDDLCommandsToWorkerOutsideTransaction reconstructs a table in one
- * independently committing transaction, including any ACL handoffs.
+ * run DDL commands on a new worker connection in an independently committing
+ * transaction, keeping table creation and ACL restoration atomic
+ * raise an error if commit is not confirmed
  */
 void
 SendTableDDLCommandsToWorkerOutsideTransaction(const char *nodeName, int32 nodePort,
@@ -619,6 +620,10 @@ SendTableDDLCommandsToWorkerOutsideTransaction(const char *nodeName, int32 nodeP
 	RemoteTransactionBegin(connection);
 	ExecuteTableDDLCommands(connection, commands);
 	RemoteTransactionCommit(connection);
+	if (connection->remoteTransaction.transactionState != REMOTE_TRANS_COMMITTED)
+	{
+		MarkRemoteTransactionFailed(connection, true);
+	}
 	ResetRemoteTransaction(connection);
 	CloseConnection(connection);
 }
