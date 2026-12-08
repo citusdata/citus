@@ -72,11 +72,15 @@
  *
  * citus_minimum_cluster_version() then derives the cluster-wide minimum from the
  * local map with no fan-out, as text, and citus_minimum_cluster_version_num()
- * as a number encoded like citus_version_num(), which compares correctly. They
- * cover the nodes that the queries of the connection read from: the
- * primaries, or on the nodes of a follower cluster that serves as a read
- * replica, which set citus.use_secondary_nodes to 'always' and
- * citus.cluster_name in their configuration, the secondaries of that cluster.
+ * as a number encoded like citus_version_num(), which compares correctly. The
+ * versions are those of the loaded Citus libraries, which can be one minor
+ * version ahead of the installed extension until ALTER EXTENSION citus UPDATE
+ * runs on a node, so a node can report a version whose SQL objects, e.g. new
+ * functions, it does not have yet. Both functions cover the nodes that the
+ * queries of the connection read from: the primaries, or on the nodes of a
+ * follower cluster that serves as a read replica, which set
+ * citus.use_secondary_nodes to 'always' and citus.cluster_name in their
+ * configuration, the secondaries of that cluster.
  * The daemon tracks the nodes that its server reads from, the same ones. They
  * return NULL while the version of any of these nodes is not known, so that a
  * non-NULL result covers all of them, and on connections that read from other

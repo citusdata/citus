@@ -42,6 +42,13 @@ extern bool SetNodeCitusVersion(const char *nodeName, int32 nodePort,
  * connection reads from other nodes than the settings of the server select),
  * in which case callers that gate features should treat their requirement as
  * not satisfied.
+ *
+ * The versions are those of the loaded Citus libraries, i.e. CITUS_VERSION_NUM,
+ * not those of the installed extension, which can be one minor version behind
+ * until ALTER EXTENSION citus UPDATE runs on a node. A version thus tells which
+ * code a node runs, but not that it has the SQL objects of that version, e.g.
+ * new functions: callers that call those on other nodes have to check that
+ * they exist there.
  */
 extern int32 CitusMinimumClusterVersionNum(bool *allKnown);
 
