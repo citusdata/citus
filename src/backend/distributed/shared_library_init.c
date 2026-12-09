@@ -61,6 +61,7 @@
 #include "distributed/citus_nodefuncs.h"
 #include "distributed/citus_safe_lib.h"
 #include "distributed/cluster_changes_block.h"
+#include "distributed/cluster_version.h"
 #include "distributed/combine_query_planner.h"
 #include "distributed/commands.h"
 #include "distributed/commands/multi_copy.h"
@@ -536,6 +537,7 @@ _PG_init(void)
 	InitializeMaintenanceDaemon();
 	InitializeMaintenanceDaemonForMainDb();
 	InitializeClusterChangesBlock();
+	InitializeClusterVersionShmem();
 
 	/* initialize coordinated transaction management */
 	InitializeTransactionManagement();
@@ -687,6 +689,7 @@ citus_shmem_request(void)
 	RequestAddinShmemSpace(sz_qs);
 	RequestAddinShmemSpace(sz_lc);
 	RequestAddinShmemSpace(sz_ccb);
+	RequestAddinShmemSpace(ClusterVersionShmemSize());
 	RequestNamedLWLockTranche(STATS_SHARED_MEM_NAME, 1);
 	RequestAddinShmemSpace(sz_sc);
 	RequestNamedLWLockTranche(SAVED_BACKEND_STATS_HASH_LOCK_TRANCHE_NAME, 1);
@@ -1195,6 +1198,28 @@ RegisterCitusConfigVariables(void)
 		GUC_STANDARD,
 		NULL, NULL, NULL);
 
+	DefineCustomIntVariable(
+		"citus.cluster_version_recheck_interval",
+		gettext_noop("Sets the time between rechecks of the Citus version of "
+					 "the other nodes."),
+		gettext_noop("The maintenance daemon looks up the loaded Citus version "
+					 "of the other nodes, and looks it up again when a node "
+					 "announces another version after a restart. Announcements "
+					 "do not reach every node, e.g. a coordinator that is not "
+					 "in the metadata, so the daemon rechecks the version of "
+					 "each known node this often, which bounds how long the "
+					 "version of a node that can be reached can stay stale. "
+					 "It rechecks at most 16 nodes per iteration, those "
+					 "confirmed longest ago, so with many nodes and a short "
+					 "interval, each node is rechecked less often. "
+					 "Hot standbys only learn versions while rechecks are "
+					 "enabled. Use 0 or -1 to disable."),
+		&ClusterVersionRecheckInterval,
+		10 * MS_PER_MINUTE, -1, 7 * MS_PER_DAY,
+		PGC_SIGHUP,
+		GUC_UNIT_MS | GUC_STANDARD,
+		NULL, NULL, NULL);
+
 	DefineCustomEnumVariable(
 		"citus.coordinator_aggregation_strategy",
 		gettext_noop("Sets the strategy for when an aggregate cannot be pushed down. "
@@ -1423,6 +1448,22 @@ RegisterCitusConfigVariables(void)
 		PGC_USERSET,
 		GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		"citus.enable_cluster_version_tracking",
+		gettext_noop("Enables tracking the loaded Citus version of the other nodes."),
+		gettext_noop("The maintenance daemon looks up the loaded Citus version of "
+					 "the other nodes, so that citus_minimum_cluster_version() "
+					 "can be answered without contacting them. When disabled, "
+					 "the daemon does not contact other nodes for this, and "
+					 "citus_minimum_cluster_version() returns NULL while there "
+					 "are other nodes that queries read from."),
+		&EnableClusterVersionTracking,
+		true,
+		PGC_SIGHUP,
+		GUC_STANDARD,
+		NULL, NULL, NULL);
+
 	DefineCustomBoolVariable(
 		"citus.enable_cost_based_connection_establishment",
 		gettext_noop("When enabled the connection establishment times "

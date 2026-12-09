@@ -11,13 +11,19 @@ SET search_path TO ensure_no_shared_connection_leak;
 ALTER SYSTEM SET citus.max_cached_conns_per_worker TO 0;
 SELECT pg_reload_conf();
 
--- disable deadlock detection and re-trigger 2PC recovery
+-- disable deadlock detection and cluster version tracking, and re-trigger 2PC recovery
 -- once more when citus.max_cached_conns_per_worker is zero
 -- so that we can be sure that the connections established for
 -- maintanince daemon is closed properly.
 -- this is to prevent random failures in the tests (otherwise, we
 -- might see connections established for this operations)
 ALTER SYSTEM SET citus.distributed_deadlock_detection_factor TO -1;
+-- N-1 tests run older Citus versions on some nodes, which reject
+-- citus.enable_cluster_version_tracking, so only change it where it exists
+SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'citus.enable_cluster_version_tracking') AS has_cluster_version_tracking \gset
+\if :has_cluster_version_tracking
+ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
+\endif
 ALTER SYSTEM SET citus.recover_2pc_interval TO '1ms';
 SELECT pg_reload_conf();
 SELECT pg_sleep(0.1);
@@ -30,12 +36,16 @@ CREATE TABLE test (a int);
 SELECT create_distributed_table('test', 'a');
 SELECT count(*) FROM test;
 
--- in case of MX, we should prevent deadlock detection and
--- 2PC recover from the workers as well
+-- in case of MX, we should prevent deadlock detection, cluster version
+-- tracking and 2PC recover from the workers as well
 \c - - - :worker_1_port
 ALTER SYSTEM SET citus.max_cached_conns_per_worker TO 0;
 SELECT pg_reload_conf();
 ALTER SYSTEM SET citus.distributed_deadlock_detection_factor TO -1;
+SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'citus.enable_cluster_version_tracking') AS has_cluster_version_tracking \gset
+\if :has_cluster_version_tracking
+ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
+\endif
 ALTER SYSTEM SET citus.recover_2pc_interval TO '1ms';
 SELECT pg_reload_conf();
 SELECT pg_sleep(0.1);
@@ -45,6 +55,10 @@ SELECT pg_reload_conf();
 ALTER SYSTEM SET citus.max_cached_conns_per_worker TO 0;
 SELECT pg_reload_conf();
 ALTER SYSTEM SET citus.distributed_deadlock_detection_factor TO -1;
+SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'citus.enable_cluster_version_tracking') AS has_cluster_version_tracking \gset
+\if :has_cluster_version_tracking
+ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
+\endif
 ALTER SYSTEM SET citus.recover_2pc_interval TO '1ms';
 SELECT pg_reload_conf();
 SELECT pg_sleep(0.1);
@@ -77,6 +91,10 @@ ORDER BY 1;
 
 -- in case other tests relies on these setting, reset them
 ALTER SYSTEM RESET citus.distributed_deadlock_detection_factor;
+SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'citus.enable_cluster_version_tracking') AS has_cluster_version_tracking \gset
+\if :has_cluster_version_tracking
+ALTER SYSTEM RESET citus.enable_cluster_version_tracking;
+\endif
 ALTER SYSTEM RESET citus.recover_2pc_interval;
 ALTER SYSTEM RESET citus.max_cached_conns_per_worker;
 SELECT pg_reload_conf();

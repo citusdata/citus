@@ -1999,9 +1999,14 @@ SELECT * FROM multi_extension.print_extension_changes();
 -- Snapshot of state at 16.0-1
 ALTER EXTENSION citus UPDATE TO '16.0-1';
 SELECT * FROM multi_extension.print_extension_changes();
- previous_object | current_object
+ previous_object |                             current_object
 ---------------------------------------------------------------------
-(0 rows)
+                 | function citus_internal.exchange_node_version(integer,integer) integer
+                 | function citus_minimum_cluster_version() text
+                 | function citus_minimum_cluster_version_num() integer
+                 | function citus_node_versions() SETOF record
+                 | function citus_version_num() integer
+(5 rows)
 
 -- Exercise the columnar bridge in both directions.
 ALTER EXTENSION citus_columnar UPDATE TO '15.0-1';
