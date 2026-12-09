@@ -761,3 +761,54 @@ citus_remove_node
 
 (1 row)
 
+
+starting permutation: s1-create-concurrently-table_default_colocated s3-acquire-split-advisory-lock s1-create-concurrently-table_1 s4-vacuum-metadata s2-create-table_2 s3-release-split-advisory-lock
+step s1-create-concurrently-table_default_colocated:
+ SELECT create_distributed_table_concurrently('table_default_colocated', 'id');
+
+create_distributed_table_concurrently
+---------------------------------------------------------------------
+
+(1 row)
+
+step s3-acquire-split-advisory-lock:
+    SELECT pg_advisory_lock(44000, 55152);
+
+pg_advisory_lock
+---------------------------------------------------------------------
+
+(1 row)
+
+step s1-create-concurrently-table_1:
+ SELECT create_distributed_table_concurrently('table_1', 'id');
+ <waiting ...>
+step s4-vacuum-metadata: 
+ VACUUM pg_dist_node, pg_dist_placement, pg_dist_transaction, pg_dist_shard, pg_dist_object, pg_dist_partition, pg_dist_colocation;
+
+step s2-create-table_2:
+ SELECT create_distributed_table('table_2', 'id');
+
+create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+step s3-release-split-advisory-lock:
+    SELECT pg_advisory_unlock(44000, 55152);
+
+pg_advisory_unlock
+---------------------------------------------------------------------
+t
+(1 row)
+
+step s1-create-concurrently-table_1: <... completed>
+create_distributed_table_concurrently
+---------------------------------------------------------------------
+
+(1 row)
+
+citus_remove_node
+---------------------------------------------------------------------
+
+(1 row)
+
