@@ -11,6 +11,14 @@
 -- setups.
 --
 
+-- The checks below list the coordinator among the nodes. Earlier tests leave it
+-- in the metadata, except on PostgreSQL 19, where pg19 removes it at its end, so
+-- add it here. citus_add_node() returns the existing node if it is already
+-- there, and only logs a notice where it adds it, which is hidden.
+SET client_min_messages TO WARNING;
+SELECT 1 FROM citus_add_node('localhost', :master_port, groupid => 0);
+RESET client_min_messages;
+
 -- citus_version_num() encodes the version of the loaded library
 SELECT citus_version_num() / 10000 = substring(citus_version() from 'Citus (\d+)\.')::int AS major_matches,
        citus_version_num() / 100 % 100 = substring(citus_version() from 'Citus \d+\.(\d+)')::int AS minor_matches;
