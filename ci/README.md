@@ -345,6 +345,11 @@ git push origin $PR_BRANCH
 
 ## `check_sql_snapshots.sh`
 
+The same CI job runs `python3 ci/check_release_versions.py` and its unit tests.
+The product major.minor from `configure.ac` must match both SQL defaults; patch
+releases may retain the SQL version. Incoming migrations to the defaults must
+have matching Citus/columnar source versions and reverse migrations.
+
 To allow for better diffs during review we have snapshots of SQL UDFs. This
 means that `latest.sql` is not up to date with the SQL file of the highest
 version number in the directory. The output of the script shows you what is

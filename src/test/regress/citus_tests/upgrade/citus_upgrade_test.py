@@ -29,6 +29,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import common  # noqa: E402
 import utils  # noqa: E402
 from common import CI, PG_MAJOR_VERSION, REPO_ROOT, run  # noqa: E402
+from upgrade.catalog import check_upgrade_catalog, create_catalog_database  # noqa: E402
 from utils import USER  # noqa: E402
 
 from config import (  # noqa: E402
@@ -57,6 +58,12 @@ def run_citus_upgrade_tests(config, before_upgrade_schedule, after_upgrade_sched
 
     report_initial_version(config)
 
+    # Freeze old SQL using the old package, before regression tests mutate catalogs.
+    if not config.mixed_mode:
+        create_catalog_database(
+            config.bindir, config.coordinator_port(), "citus_upgrade_catalog"
+        )
+
     # Store the pre-upgrade GUCs and UDFs for minor version upgrades
     pre_upgrade = None
     if config.minor_upgrade:
@@ -73,6 +80,9 @@ def run_citus_upgrade_tests(config, before_upgrade_schedule, after_upgrade_sched
     restart_databases(config.bindir, config.datadir, config.mixed_mode, config)
     run_alter_citus(config.bindir, config.mixed_mode, config)
     verify_upgrade(config, config.mixed_mode, config.node_name_to_ports.values())
+
+    if not config.mixed_mode:
+        check_upgrade_catalog(config.bindir, config.coordinator_port())
 
     # For minor version upgrades, verify GUCs and UDFs does not have breaking changes
     breaking_changes = []
