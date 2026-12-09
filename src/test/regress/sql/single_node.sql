@@ -1081,7 +1081,12 @@ SELECT pg_reload_conf();
 -- this is to prevent random failures in the tests (otherwise, we
 -- might see connections established for this operations)
 ALTER SYSTEM SET citus.distributed_deadlock_detection_factor TO -1;
+-- N-1 tests run older Citus versions on some nodes, which reject
+-- citus.enable_cluster_version_tracking, so only change it where it exists
+SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'citus.enable_cluster_version_tracking') AS has_cluster_version_tracking \gset
+\if :has_cluster_version_tracking
 ALTER SYSTEM SET citus.enable_cluster_version_tracking TO off;
+\endif
 ALTER SYSTEM SET citus.recover_2pc_interval TO '1ms';
 SELECT pg_reload_conf();
 SELECT pg_sleep(0.1);
@@ -1407,7 +1412,10 @@ COPY another_schema_table(a) FROM PROGRAM 'seq 32';
 -- set the values to originals back
 ALTER SYSTEM RESET citus.max_cached_conns_per_worker;
 ALTER SYSTEM RESET citus.distributed_deadlock_detection_factor;
+SELECT EXISTS (SELECT 1 FROM pg_settings WHERE name = 'citus.enable_cluster_version_tracking') AS has_cluster_version_tracking \gset
+\if :has_cluster_version_tracking
 ALTER SYSTEM RESET citus.enable_cluster_version_tracking;
+\endif
 ALTER SYSTEM RESET citus.recover_2pc_interval;
 ALTER SYSTEM RESET citus.distributed_deadlock_detection_factor;
 ALTER SYSTEM RESET citus.local_shared_pool_size;
