@@ -1,0 +1,10 @@
+\set ECHO none
+fractional_lower|t
+fractional_upper|t
+lower_tie_mixed_first|t
+lower_tie_mixed_last|t
+multikey_update_rejected|t
+multikey_update_rolled_back|t
+reversed_equality_no_commutator|t
+upper_tie_mixed_first|t
+upper_tie_mixed_last|t
