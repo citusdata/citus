@@ -728,6 +728,32 @@ SELECT * FROM multi_extension.print_extension_changes();
 ALTER EXTENSION citus UPDATE TO '13.0-1';
 SELECT * FROM multi_extension.print_extension_changes();
 
+-- A staged upgrade must backfill at the first qualifying target, not at the default.
+BEGIN;
+SET LOCAL citus.enable_metadata_sync TO off;
+CREATE TYPE multi_extension.marking_type AS ENUM ('probe');
+CREATE VIEW multi_extension.marking_probe AS SELECT 'probe'::multi_extension.marking_type AS n;
+INSERT INTO pg_dist_object (classid, objid, objsubid)
+  VALUES ('pg_class'::regclass, 'multi_extension.marking_probe'::regclass, 0);
+SET LOCAL citus.enable_metadata_sync TO on;
+PREPARE check_upgrade_mark AS
+  SELECT installed_version = default_version AS at_default,
+         EXISTS (SELECT FROM pg_dist_object WHERE (classid, objid, objsubid) =
+                 ('pg_type'::regclass, 'multi_extension.marking_type'::regtype, 0)) AS marked
+  FROM pg_available_extensions WHERE name = 'citus';
+ALTER EXTENSION citus UPDATE TO '13.1-1';
+EXECUTE check_upgrade_mark;
+ALTER EXTENSION citus UPDATE TO '13.2-1';
+EXECUTE check_upgrade_mark;
+DELETE FROM pg_dist_object WHERE (classid, objid, objsubid) =
+  ('pg_type'::regclass, 'multi_extension.marking_type'::regtype, 0);
+ALTER EXTENSION citus UPDATE;
+EXECUTE check_upgrade_mark;
+ALTER EXTENSION citus UPDATE TO '14.0-1';
+EXECUTE check_upgrade_mark;
+DEALLOCATE check_upgrade_mark;
+ROLLBACK;
+
 -- Test downgrade to 13.0-1 from 13.1-1
 ALTER EXTENSION citus UPDATE TO '13.1-1';
 ALTER EXTENSION citus UPDATE TO '13.0-1';

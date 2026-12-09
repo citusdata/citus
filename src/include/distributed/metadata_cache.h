@@ -218,7 +218,6 @@ extern ShardPlacement * ShardPlacementForFunctionColocatedWithDistTable(
 extern bool CitusHasBeenLoaded(void);
 extern bool CheckCitusVersion(int elevel);
 extern bool CheckAvailableVersion(int elevel);
-extern bool InstalledAndAvailableVersionsSame(void);
 extern bool MinorVersionsCompatibleRelaxed(char *leftVersion, char *rightVersion);
 extern void ErrorIfInconsistentShardIntervals(CitusTableCacheEntry *cacheEntry);
 extern void EnsureModificationsCanRun(void);

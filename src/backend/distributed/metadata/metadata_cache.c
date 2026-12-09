@@ -2471,26 +2471,6 @@ CheckInstalledVersion(int elevel)
 
 
 /*
- * InstalledAndAvailableVersionsSame compares extension's available version and
- * its current version from the pg_extension catalog table. If they are not same
- * returns false, otherwise returns true.
- */
-bool
-InstalledAndAvailableVersionsSame(void)
-{
-	char *installedVersion = InstalledExtensionVersion();
-	char *availableVersion = AvailableExtensionVersion();
-
-	if (strncmp(installedVersion, availableVersion, NAMEDATALEN) == 0)
-	{
-		return true;
-	}
-
-	return false;
-}
-
-
-/*
  * ParseVersionComponent parses the integer at the current position and
  * advances endPtr past the parsed digits to the next character.
  */
