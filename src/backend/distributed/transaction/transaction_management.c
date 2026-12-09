@@ -54,6 +54,7 @@
 #include "distributed/shard_cleaner.h"
 #include "distributed/shared_connection_stats.h"
 #include "distributed/subplan_execution.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/transaction_management.h"
 #include "distributed/version_compat.h"
 #include "distributed/worker_log_messages.h"
@@ -310,6 +311,12 @@ InitializeTransactionManagement(void)
 static void
 CoordinatedTransactionCallback(XactEvent event, void *arg)
 {
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+		event == XACT_EVENT_PREPARE)
+	{
+		ResetTableAclReplay();
+	}
+
 	switch (event)
 	{
 		case XACT_EVENT_COMMIT:
@@ -736,6 +743,7 @@ CoordinatedSubTransactionCallback(SubXactEvent event, SubTransactionId subId,
 			{
 				CoordinatedRemoteTransactionsSavepointRelease(subId);
 			}
+			AtSubXactTableAclReplay(subId, parentSubid, true);
 			PopSubXact(subId, true);
 
 			/* Set CachedDuringCitusCreation to one level lower to represent citus creation is done */
@@ -752,6 +760,8 @@ CoordinatedSubTransactionCallback(SubXactEvent event, SubTransactionId subId,
 
 		case SUBXACT_EVENT_ABORT_SUB:
 		{
+			AtSubXactTableAclReplay(subId, parentSubid, false);
+
 			MemoryContext previousContext =
 				MemoryContextSwitchTo(CitusXactCallbackContext);
 

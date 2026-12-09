@@ -3068,7 +3068,8 @@ CreateShellTableOnRemoteNodes(Oid relationId)
 	foreach_declared_ptr(tableDDLCommand, tableDDLCommands)
 	{
 		Assert(CitusIsA(tableDDLCommand, TableDDLCommand));
-		SendCommandToRemoteWorkersWithMetadata(GetTableDDLCommand(tableDDLCommand));
+		SendTableDDLCommandToMetadataNodes(REMOTE_NON_COORDINATOR_METADATA_NODES,
+										   tableDDLCommand);
 	}
 
 	/*
@@ -3095,7 +3096,7 @@ CreateShellTableOnRemoteNodes(Oid relationId)
 		foreach_declared_ptr(tableDDLCommand, tableDDLCommands)
 		{
 			Assert(CitusIsA(tableDDLCommand, TableDDLCommand));
-			SendCommandToCoordinator(GetTableDDLCommand(tableDDLCommand));
+			SendTableDDLCommandToMetadataNodes(ONLY_COORDINATOR_NODE, tableDDLCommand);
 		}
 	}
 }

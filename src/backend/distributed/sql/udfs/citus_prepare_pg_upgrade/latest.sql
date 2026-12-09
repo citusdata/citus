@@ -65,7 +65,9 @@ BEGIN
     CREATE TABLE public.pg_dist_authinfo AS SELECT * FROM pg_catalog.pg_dist_authinfo;
     CREATE TABLE public.pg_dist_poolinfo AS SELECT * FROM pg_catalog.pg_dist_poolinfo;
     -- sequences
-    CREATE TABLE public.pg_dist_clock_logical_seq AS SELECT last_value FROM pg_catalog.pg_dist_clock_logical_seq;
+    CREATE TABLE public.pg_dist_clock_logical_seq AS
+        SELECT clock.last_value, shard.last_value AS shard_last_value, shard.is_called AS shard_is_called
+        FROM pg_catalog.pg_dist_clock_logical_seq clock, pg_catalog.pg_dist_shardid_seq shard;
     CREATE TABLE public.pg_dist_rebalance_strategy AS SELECT
         name,
         default_strategy,

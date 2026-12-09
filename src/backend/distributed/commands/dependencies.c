@@ -61,6 +61,7 @@ static List * GetDependencyCreateDDLCommands(const ObjectAddress *dependency,
 											 bool bundlePartitionMetadata);
 static bool ShouldPropagateObject(const ObjectAddress *address);
 static char * DropTableIfExistsCommand(Oid relationId);
+static List * ShellTableDDLCommands(Oid relationId, bool bundlePartitionMetadata);
 
 PG_FUNCTION_INFO_V1(citus_internal_distribute_object);
 
@@ -446,10 +447,24 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 	foreach_declared_ptr(object, objectsToBeCreated)
 	{
 		bool bundlePartitionMetadata = false;
-		List *dependencyCommands = GetDependencyCreateDDLCommands(object,
-																  bundlePartitionMetadata)
-		;
-		ddlCommands = list_concat(ddlCommands, dependencyCommands);
+		List *dependencyCommands = NIL;
+		if (object->classId == RelationRelationId && IsCitusTable(object->objectId))
+		{
+			List *tableCommands = ShellTableDDLCommands(object->objectId,
+														bundlePartitionMetadata);
+			ddlCommands = list_concat(ddlCommands, tableCommands);
+			dependencyCommands = GetTableDDLCommandList(tableCommands);
+		}
+		else
+		{
+			dependencyCommands = GetDependencyCreateDDLCommands(object,
+																bundlePartitionMetadata);
+			char *command = NULL;
+			foreach_declared_ptr(command, dependencyCommands)
+			{
+				ddlCommands = lappend(ddlCommands, makeTableDDLCommandString(command));
+			}
+		}
 		protectedDDLCommands =
 			list_concat(protectedDDLCommands,
 						ProtectMetadataReplayCommandList(dependencyCommands, object));
@@ -467,7 +482,7 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 	}
 
 	/* since we are executing ddl commands lets disable propagation, primarily for mx */
-	ddlCommands = list_concat(list_make1(DISABLE_DDL_PROPAGATION), ddlCommands);
+	ddlCommands = lcons(makeTableDDLCommandString(DISABLE_DDL_PROPAGATION), ddlCommands);
 	protectedDDLCommands = list_concat(list_make1(DISABLE_DDL_PROPAGATION),
 									   protectedDDLCommands);
 
@@ -533,7 +548,11 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 
 	if (HasAnyObjectInPropagatedObjects(createdObjectList))
 	{
-		SendCommandListToRemoteNodesWithMetadata(ddlCommands);
+		TableDDLCommand *command = NULL;
+		foreach_declared_ptr(command, ddlCommands)
+		{
+			SendTableDDLCommandToMetadataNodes(REMOTE_METADATA_NODES, command);
+		}
 	}
 	else
 	{
@@ -961,19 +980,23 @@ GetDependencyCreateDDLCommands(const ObjectAddress *dependency,
 List *
 ShellTableCreationCommandList(Oid relationId, bool bundlePartitionMetadata)
 {
-	List *commandList = NIL;
+	return GetTableDDLCommandList(ShellTableDDLCommands(relationId,
+														bundlePartitionMetadata));
+}
 
+
+/*
+ * build commands to recreate a shell table on a worker, retaining ACL snapshots
+ * include distribution metadata when bundlePartitionMetadata is true
+ */
+static List *
+ShellTableDDLCommands(Oid relationId, bool bundlePartitionMetadata)
+{
 	bool creatingShellTableOnRemoteNode = true;
-	List *tableDDLCommands = GetFullTableCreationCommands(relationId,
-														  WORKER_NEXTVAL_SEQUENCE_DEFAULTS,
-														  INCLUDE_IDENTITY,
-														  creatingShellTableOnRemoteNode);
-	TableDDLCommand *tableDDLCommand = NULL;
-	foreach_declared_ptr(tableDDLCommand, tableDDLCommands)
-	{
-		Assert(CitusIsA(tableDDLCommand, TableDDLCommand));
-		commandList = lappend(commandList, GetTableDDLCommand(tableDDLCommand));
-	}
+	List *commandList = GetFullTableCreationCommands(relationId,
+													 WORKER_NEXTVAL_SEQUENCE_DEFAULTS,
+													 INCLUDE_IDENTITY,
+													 creatingShellTableOnRemoteNode);
 
 	/*
 	 * We need to drop table, if exists, first to make table creation
@@ -982,13 +1005,18 @@ ShellTableCreationCommandList(Oid relationId, bool bundlePartitionMetadata)
 	 * drop depended sequences. This is safe as we still record dependency
 	 * with the sequence during table creation.
 	 */
-	commandList = lcons(DropTableIfExistsCommand(relationId), commandList);
-	commandList = lcons(WorkerDropSequenceDependencyCommand(relationId), commandList);
+	commandList = lcons(makeTableDDLCommandString(DropTableIfExistsCommand(relationId)),
+						commandList);
+	commandList = lcons(makeTableDDLCommandString(
+							WorkerDropSequenceDependencyCommand(relationId)), commandList)
+	;
 
 	if (bundlePartitionMetadata)
 	{
 		CitusTableCacheEntry *cacheEntry = GetCitusTableCacheEntry(relationId);
-		commandList = lappend(commandList, DistributionCreateCommand(cacheEntry));
+		commandList = lappend(commandList,
+							  makeTableDDLCommandString(DistributionCreateCommand(
+															cacheEntry)));
 	}
 
 	return commandList;

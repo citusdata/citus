@@ -37,7 +37,7 @@ SELECT * FROM master_get_table_ddl_events('lineitem') order by 1;
  GRANT TRUNCATE ON public.lineitem TO postgres
  GRANT UPDATE ON public.lineitem TO full_access
  GRANT UPDATE ON public.lineitem TO postgres
- REVOKE ALL ON public.lineitem FROM PUBLIC
+ REVOKE ALL ON public.lineitem FROM PUBLIC, postgres
 (22 rows)
 
 SELECT * FROM master_get_new_shardid();
@@ -74,7 +74,8 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
               master_get_table_ddl_events
 ---------------------------------------------------------------------
  CREATE TABLE public.checkperm (key integer) USING heap
- REVOKE ALL ON public.checkperm FROM PUBLIC
+ ALTER TABLE public.checkperm OWNER TO postgres
+ REVOKE ALL ON public.checkperm FROM PUBLIC, postgres
  GRANT INSERT ON public.checkperm TO postgres
  GRANT SELECT ON public.checkperm TO postgres
  GRANT UPDATE ON public.checkperm TO postgres
@@ -83,7 +84,6 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
  GRANT REFERENCES ON public.checkperm TO postgres
  GRANT TRIGGER ON public.checkperm TO postgres
  GRANT MAINTAIN ON public.checkperm TO postgres
- ALTER TABLE public.checkperm OWNER TO postgres
 (11 rows)
 
 GRANT SELECT ON checkperm TO read_access;
@@ -92,7 +92,8 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
               master_get_table_ddl_events
 ---------------------------------------------------------------------
  CREATE TABLE public.checkperm (key integer) USING heap
- REVOKE ALL ON public.checkperm FROM PUBLIC
+ ALTER TABLE public.checkperm OWNER TO postgres
+ REVOKE ALL ON public.checkperm FROM PUBLIC, postgres
  GRANT INSERT ON public.checkperm TO postgres
  GRANT SELECT ON public.checkperm TO postgres
  GRANT UPDATE ON public.checkperm TO postgres
@@ -110,7 +111,6 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
  GRANT REFERENCES ON public.checkperm TO full_access
  GRANT TRIGGER ON public.checkperm TO full_access
  GRANT MAINTAIN ON public.checkperm TO full_access
- ALTER TABLE public.checkperm OWNER TO postgres
 (20 rows)
 
 REVOKE ALL ON checkperm FROM read_access;
@@ -119,7 +119,8 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
               master_get_table_ddl_events
 ---------------------------------------------------------------------
  CREATE TABLE public.checkperm (key integer) USING heap
- REVOKE ALL ON public.checkperm FROM PUBLIC
+ ALTER TABLE public.checkperm OWNER TO postgres
+ REVOKE ALL ON public.checkperm FROM PUBLIC, postgres
  GRANT INSERT ON public.checkperm TO postgres
  GRANT SELECT ON public.checkperm TO postgres
  GRANT UPDATE ON public.checkperm TO postgres
@@ -137,7 +138,6 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
  GRANT TRIGGER ON public.checkperm TO full_access
  GRANT MAINTAIN ON public.checkperm TO full_access
  GRANT SELECT ON public.checkperm TO PUBLIC
- ALTER TABLE public.checkperm OWNER TO postgres
 (20 rows)
 
 GRANT ALL ON checkperm TO full_access WITH GRANT OPTION;
@@ -145,7 +145,8 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
                       master_get_table_ddl_events
 ---------------------------------------------------------------------
  CREATE TABLE public.checkperm (key integer) USING heap
- REVOKE ALL ON public.checkperm FROM PUBLIC
+ ALTER TABLE public.checkperm OWNER TO postgres
+ REVOKE ALL ON public.checkperm FROM PUBLIC, postgres
  GRANT INSERT ON public.checkperm TO postgres
  GRANT SELECT ON public.checkperm TO postgres
  GRANT UPDATE ON public.checkperm TO postgres
@@ -163,7 +164,6 @@ SELECT * FROM master_get_table_ddl_events('checkperm');
  GRANT TRIGGER ON public.checkperm TO full_access WITH GRANT OPTION
  GRANT MAINTAIN ON public.checkperm TO full_access WITH GRANT OPTION
  GRANT SELECT ON public.checkperm TO PUBLIC
- ALTER TABLE public.checkperm OWNER TO postgres
 (20 rows)
 
 -- create table as superuser/postgres
