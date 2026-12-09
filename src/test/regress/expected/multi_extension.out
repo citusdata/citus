@@ -1939,16 +1939,11 @@ $$);
 -- Snapshot of state at 15.0-1
 ALTER EXTENSION citus UPDATE TO '15.0-1';
 SELECT * FROM multi_extension.print_extension_changes();
-                         previous_object                          |                             current_object
+                         previous_object                          | current_object
 ---------------------------------------------------------------------
  function worker_adjust_identity_column_seq_ranges(regclass) void |
  function worker_apply_sequence_command(text,regtype) void        |
-                                                                  | function citus_internal.exchange_node_version(integer,integer) integer
-                                                                  | function citus_minimum_cluster_version() text
-                                                                  | function citus_minimum_cluster_version_num() integer
-                                                                  | function citus_node_versions() SETOF record
-                                                                  | function citus_version_num() integer
-(7 rows)
+(2 rows)
 
 -- In 15.0-1, citus_tables view left joins with table_sizes, so Postgres removes
 -- the join and doesn't call citus_shard_sizes() when the query doesn't use table_size.
@@ -2004,9 +1999,14 @@ SELECT * FROM multi_extension.print_extension_changes();
 -- Snapshot of state at 16.0-1
 ALTER EXTENSION citus UPDATE TO '16.0-1';
 SELECT * FROM multi_extension.print_extension_changes();
- previous_object | current_object
+ previous_object |                             current_object
 ---------------------------------------------------------------------
-(0 rows)
+                 | function citus_internal.exchange_node_version(integer,integer) integer
+                 | function citus_minimum_cluster_version() text
+                 | function citus_minimum_cluster_version_num() integer
+                 | function citus_node_versions() SETOF record
+                 | function citus_version_num() integer
+(5 rows)
 
 -- Exercise the columnar bridge in both directions.
 ALTER EXTENSION citus_columnar UPDATE TO '15.0-1';

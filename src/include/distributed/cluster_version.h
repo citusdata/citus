@@ -57,8 +57,8 @@ extern int32 CitusMinimumClusterVersionNum(bool *allKnown);
 /*
  * CitusClusterVersionAtLeast returns whether every node that
  * CitusMinimumClusterVersionNum() covers is known to have loaded at least the
- * Citus version versionNum, encoded like CITUS_VERSION_NUM, e.g. 150100 for
- * 15.1.0, and false while the version of any of them is not known. Code that
+ * Citus version versionNum, encoded like CITUS_VERSION_NUM, e.g. 160100 for
+ * 16.1.0, and false while the version of any of them is not known. Code that
  * uses a feature only if every node supports it should check this.
  */
 extern bool CitusClusterVersionAtLeast(int32 versionNum);

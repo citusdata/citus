@@ -372,7 +372,7 @@ citus_version_num(PG_FUNCTION_ARGS)
  * through citus_internal.exchange_node_version(), on hot standbys while
  * rechecks are disabled, and while citus.enable_cluster_version_tracking is
  * off. To compare versions, use citus_minimum_cluster_version_num(): as text,
- * 15.10.0 sorts before 15.9.0.
+ * 16.10.0 sorts before 16.9.0.
  */
 Datum
 citus_minimum_cluster_version(PG_FUNCTION_ARGS)
