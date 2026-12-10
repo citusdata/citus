@@ -27,18 +27,25 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       citus_old_version: v14.0.1
     steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - id: load-versions
+        uses: ./.github/actions/load-ci-versions
       - name: Set up parameters
         id: matrix
         shell: bash
+        env:
+          CI_VERSIONS_JSON: ${{ steps.load-versions.outputs.json }}
         run: |
           python3 - <<'PY'
           import json
           import os
 
           # Keep pins and coverage aligned with nightly_cassert.yml.
-          versions = {"17": "17.11", "18": "18.6", "19": "19rc1"}
+          bundle = json.loads(os.environ["CI_VERSIONS_JSON"])
           jobs = []
-          for major, full in versions.items():
+          for major, full in bundle["postgres"].items():
               for group in ("regress", "isolation", "columnar", "failure", "tap", "generator"):
                   jobs.append(dict(name=f"PG{major} - {group}", full=full,
                                    group=group, timeout=180))
@@ -46,13 +53,14 @@ jobs:
                   jobs.append(dict(name=f"PG{major} - arbitrary-configs-{shard}",
                                    full=full, group="arbitrary-configs",
                                    shard=shard, timeout=240))
-          for old, new in (("17", "18"), ("18", "19"), ("17", "19")):
+          for pair in bundle["pg_upgrade_pairs"]:
+              old, new = pair["old"], pair["new"]
               jobs.append(dict(name=f"PG{old}-PG{new} - pg-upgrade",
-                               old_full=versions[old], full=versions[new],
+                               old_full=pair["old_full"], full=pair["new_full"],
                                group="pg-upgrade", timeout=180))
-          for major in ("17", "18"):
-              jobs.append(dict(name=f"PG{major} - citus-upgrade", full=versions[major],
-                               group="citus-upgrade", timeout=180))
+          for entry in bundle["citus_upgrade_pg"]:
+              jobs.append(dict(name=f"PG{entry['major']} - citus-upgrade",
+                               full=entry["full"], group="citus-upgrade", timeout=180))
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("matrix=" + json.dumps(jobs), file=output)
           PY
@@ -410,9 +418,9 @@ jobs:
               ...context.repo, run_id: context.runId, filter: 'latest', per_page: 100,
             });
             const suites = jobs.filter(j => expected.includes(j.name));
-            if (expected.length !== 41 || suites.length !== 41 ||
+            if (expected.length === 0 || expected.length !== suites.length ||
                 suites.some(j => j.conclusion !== 'success')) {
-              core.setFailed('All 41 selected ASAN suite jobs must succeed.');
+              core.setFailed(`All ${expected.length} selected ASAN suite jobs must succeed.`);
             }
             const completed = jobs.filter(j => j.started_at && j.completed_at);
             const minutes = completed.reduce((sum, j) =>
@@ -421,9 +429,10 @@ jobs:
               ...context.repo, run_id: context.runId, per_page: 100,
             });
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const succeeded = suites.filter(j => j.conclusion === 'success').length;
             await core.summary
               .addHeading('ASAN coverage and measurements')
-              .addRaw(`${suites.filter(j => j.conclusion === 'success').length}/41 suite jobs succeeded.\n\n`)
+              .addRaw(`${succeeded}/${expected.length} suite jobs succeeded.\n\n`)
               .addRaw(`Completed job runtime (excluding this running result job): ${minutes.toFixed(2)} runner-minutes. ` +
                 'This is elapsed job time, not billed minutes or aggregate peak memory.\n\n')
               .addTable([

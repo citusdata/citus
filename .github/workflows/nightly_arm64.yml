@@ -37,16 +37,20 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  # ---- version matrix: single source of truth (mirrors nightly_cassert.yml's params job) ----
-  # Bounded to the two newest majors for phase 1; bump here to widen the arm coverage.
+  # Bounded to the two newest majors for phase 1; update majors to widen arm coverage.
   params:
     name: Initialize parameters
     runs-on: ubuntu-24.04
     outputs:
-      pg_versions: '[{ "major": "17", "full": "17.12" }, { "major": "18", "full": "18.7" }]'
+      pg_versions: ${{ toJson(fromJson(steps.load-versions.outputs.json).pg_versions) }}
     steps:
-      - name: Set up parameters
-        run: echo 'noop'
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - id: load-versions
+        uses: ./.github/actions/load-ci-versions
+        with:
+          majors: "17,18"
 
   # ---- core suites on native arm64: one job per (major x suite-group) ----
   test:

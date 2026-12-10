@@ -6,8 +6,7 @@ run-name: Nightly cassert (${{ github.ref_name }})
 # pipeline cannot catch. First runs are EXPECTED to be RED across all majors as pre-existing
 # asserts surface -- that is the intended signal, not a regression gate.
 #
-# The version matrix lives in the `params` job below (single source of truth, mirroring
-# build_and_test.yml's params job, which pins 17.12 / 18.7 / 19.0 and no longer builds PG16).
+# The version matrix is loaded from .github/ci-versions.json via load-ci-versions.
 
 on:
   schedule:
@@ -26,21 +25,20 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  # ---- version matrix: single source of truth (mirrors build_and_test.yml's params job) ----
-  # FUTURE SEAM: when the-process/versions.yml becomes the org-wide SSOT, replace these literal
-  # outputs with a step that fetches/parses that file, so the nightly DERIVES versions instead of
-  # restating them. Until then this job is the one place to bump the cassert matrix.
   params:
     name: Initialize parameters
     runs-on: ubuntu-24.04
     outputs:
-      pg_versions: '[{ "major": "17", "full": "17.12" }, { "major": "18", "full": "18.7" }, { "major": "19", "full": "19.0" }]'
-      pg_upgrade_pairs: '[{ "old": "17", "old_full": "17.12", "new": "18", "new_full": "18.7" }, { "old": "18", "old_full": "18.7", "new": "19", "new_full": "19.0" }, { "old": "17", "old_full": "17.12", "new": "19", "new_full": "19.0" }]'
-      citus_upgrade_pg: '[{ "major": "17", "full": "17.12" }, { "major": "18", "full": "18.7" }]'
+      pg_versions: ${{ toJson(fromJson(steps.load-versions.outputs.json).pg_versions) }}
+      pg_upgrade_pairs: ${{ toJson(fromJson(steps.load-versions.outputs.json).pg_upgrade_pairs) }}
+      citus_upgrade_pg: ${{ toJson(fromJson(steps.load-versions.outputs.json).citus_upgrade_pg) }}
       citus_old_version: "v14.0.1"  # 14.0-1 chains to MASTER (15.0); 14.1 has no path to 15.0 yet
     steps:
-      - name: Set up parameters
-        run: echo 'noop'
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - id: load-versions
+        uses: ./.github/actions/load-ci-versions
 
   # ---- regular suites: one job per (major x suite-group) ----
   test:
@@ -141,6 +139,7 @@ jobs:
   # ---- citus-upgrade: build the old citus from a git tag against the cassert PG (local variant) ----
   citus-upgrade:
     needs: params
+    if: needs.params.outputs.citus_upgrade_pg != '[]'
     name: cassert PG${{ matrix.pg.major }} - citus-upgrade
     runs-on: ubuntu-24.04
     strategy:
