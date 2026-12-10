@@ -121,10 +121,12 @@ step "s2-create-table_2-none"
 	SELECT create_distributed_table('table_2', 'id', colocate_with => 'none');
 }
 
+// leave out the shard ids: setup only moves pg_dist_shardid_seq forward, so they
+// change when the spec is repeated in the same cluster
 step "s2-print-status"
 {
 	-- sanity check on partitions
-	SELECT * FROM pg_dist_shard
+	SELECT logicalrelid, shardstorage, shardminvalue, shardmaxvalue FROM pg_dist_shard
 		WHERE logicalrelid = 'table_1'::regclass OR logicalrelid = 'table_2'::regclass
 		ORDER BY shardminvalue::BIGINT, logicalrelid;
 
