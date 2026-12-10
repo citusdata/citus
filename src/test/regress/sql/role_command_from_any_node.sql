@@ -124,6 +124,16 @@ SET citus.enable_alter_role_set_propagation TO ON;
 
 ALTER ROLE current_user IN DATABASE "regression" RESET enable_hashjoin;
 
+-- set_config supplies raw whitespace, not a quoted schema name.
+ALTER ROLE test_role_renamed SET search_path TO public;
+SELECT set_config('search_path', '   ', false) \gset
+ALTER ROLE test_role_renamed SET search_path FROM CURRENT;
+SET search_path TO role_command_from_any_node;
+SELECT result FROM run_command_on_all_nodes($$
+    SELECT setconfig @> ARRAY['search_path=   ']
+    FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
+$$) ORDER BY nodeid;
+
 -- FROM CURRENT must capture the issuing worker's quoted list value.
 SET search_path TO "Role,Schema", role_command_from_any_node, public;
 ALTER ROLE test_role_renamed SET search_path FROM CURRENT;
@@ -167,8 +177,83 @@ SELECT result FROM run_command_on_all_nodes($$
     FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
 $$) ORDER BY nodeid;
 
+-- Raw empty lists must replace the previous setting on every node.
+SELECT set_config('search_path', '', false) \gset
+ALTER ROLE test_role_renamed SET search_path FROM CURRENT;
+SET search_path TO role_command_from_any_node;
+SELECT result FROM run_command_on_all_nodes($$
+    SELECT setconfig @> ARRAY['search_path=']
+    FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
+$$) ORDER BY nodeid;
+
 SELECT citus_remove_node('localhost', :worker_1_port);
+
+-- Activation must preserve raw whitespace, not the activating session's search_path.
+SELECT set_config('search_path', E' \t\n', false) \gset
+ALTER ROLE test_role_renamed SET search_path FROM CURRENT;
+SET search_path TO role_command_from_any_node;
 SELECT 1 FROM citus_add_node('localhost', :worker_1_port);
+
+SELECT result FROM run_command_on_all_nodes($$
+    SELECT setconfig @> ARRAY[E'search_path= \t\n']
+    FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
+$$) ORDER BY nodeid;
+
+-- Execute the generated replay on a worker with different session settings.
+CREATE FUNCTION deparse_test(text) RETURNS text AS 'citus' LANGUAGE C STRICT;
+SELECT set_config('search_path', '', false) \gset
+SELECT role_command_from_any_node.deparse_test(
+  'ALTER ROLE another_user SET search_path FROM CURRENT'
+) AS role_setting_replay \gset
+SET search_path TO role_command_from_any_node;
+
+\c - - - :worker_1_port
+
+SET citus.enable_ddl_propagation TO OFF;
+SET search_path TO public;
+:role_setting_replay;
+SELECT current_setting('search_path') = 'public' AS session_setting_preserved;
+
+BEGIN;
+SET LOCAL search_path TO pg_catalog;
+:role_setting_replay;
+SELECT current_setting('search_path') = 'pg_catalog' AS local_setting_preserved;
+COMMIT;
+SELECT current_setting('search_path') = 'public' AS session_setting_after_commit;
+
+BEGIN;
+SET LOCAL search_path TO pg_catalog;
+SAVEPOINT before_role_setting_replay;
+SET LOCAL ROLE test_role_renamed;
+\set VERBOSITY sqlstate
+:role_setting_replay;
+\set VERBOSITY default
+ROLLBACK TO SAVEPOINT before_role_setting_replay;
+SELECT current_setting('search_path') = 'pg_catalog' AS local_setting_after_failure;
+COMMIT;
+SELECT current_setting('search_path') = 'public' AS session_setting_after_failure;
+
+\c - - - :master_port
+
+SET search_path TO role_command_from_any_node;
+SET client_min_messages TO NOTICE;
+
+-- A failed list parse must not become a partial or empty setting.
+ALTER ROLE test_role_renamed SET session_preload_libraries TO 'previous_library';
+SELECT set_config('session_preload_libraries', 'public,', false) \gset
+ALTER ROLE test_role_renamed SET session_preload_libraries FROM CURRENT;
+SELECT result FROM run_command_on_all_nodes($$
+  SELECT setconfig @> ARRAY['session_preload_libraries=previous_library']
+  FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
+$$) ORDER BY nodeid;
+SELECT set_config('session_preload_libraries', '"unfinished', false) \gset
+ALTER ROLE test_role_renamed SET session_preload_libraries FROM CURRENT;
+SELECT result FROM run_command_on_all_nodes($$
+  SELECT setconfig @> ARRAY['session_preload_libraries=previous_library']
+  FROM pg_db_role_setting WHERE setrole = 'test_role_renamed'::regrole AND setdatabase = 0
+$$) ORDER BY nodeid;
+RESET session_preload_libraries;
+ALTER ROLE test_role_renamed RESET session_preload_libraries;
 
 -- make sure that citus_add_node() propagates the roles created via a worker
 SELECT node_type, (result::jsonb - 'role_properties') as result FROM check_role_on_all_nodes('test_role_renamed') ORDER BY node_type;
