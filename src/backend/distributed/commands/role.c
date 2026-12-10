@@ -59,7 +59,8 @@
 static void ReplacePasswordOptionWithEncryptedPassword(List *roleOptions, Oid roleOid);
 static const char * ExtractEncryptedPassword(Oid roleOid);
 static const char * CreateAlterRoleIfExistsCommand(AlterRoleStmt *stmt);
-static const char * CreateAlterRoleSetIfExistsCommand(AlterRoleSetStmt *stmt);
+static const char * CreateAlterRoleSetIfExistsCommand(AlterRoleSetStmt *stmt,
+													  const char *value);
 static char * CreateCreateOrAlterRoleCommand(const char *roleName,
 											 CreateRoleStmt *createRoleStmt,
 											 AlterRoleStmt *alterRoleStmt);
@@ -78,7 +79,7 @@ static char * GetDatabaseNameFromDbRoleSetting(HeapTuple tuple,
 static Node * makeIntConst(int val, int location);
 static Node * makeFloatConst(char *str, int location);
 static const char * WrapQueryInAlterRoleIfExistsCall(const char *query, RoleSpec *role);
-static VariableSetStmt * MakeVariableSetStmt(const char *config);
+static VariableSetStmt * MakeVariableSetStmt(char *name, char *value);
 static int ConfigGenericNameCompare(const void *lhs, const void *rhs);
 static List * RoleSpecToObjectAddress(RoleSpec *role, bool missing_ok);
 
@@ -250,9 +251,9 @@ CreateAlterRoleIfExistsCommand(AlterRoleStmt *stmt)
  * is sent to the workers as is.
  */
 static const char *
-CreateAlterRoleSetIfExistsCommand(AlterRoleSetStmt *stmt)
+CreateAlterRoleSetIfExistsCommand(AlterRoleSetStmt *stmt, const char *value)
 {
-	char *alterRoleSetQuery = DeparseTreeNode((Node *) stmt);
+	char *alterRoleSetQuery = DeparseAlterRoleSetStmtWithValue(stmt, value);
 
 	/* ALTER ROLE ALL .. SET queries should not be wrapped in a alter_role_if_exists() call */
 	if (stmt->role == NULL)
@@ -450,26 +451,25 @@ GenerateAlterRoleSetIfExistsCommandList(HeapTuple tuple,
 	for (i = 0; i < nconfigs; i++)
 	{
 		char *config = TextDatumGetCString(configs[i]);
-		stmt->setstmt = MakeVariableSetStmt(config);
+		char *name = NULL;
+		char *value = NULL;
+
+		ParseLongOption(config, &name, &value);
+		stmt->setstmt = MakeVariableSetStmt(name, value);
 		commandList = lappend(commandList,
-							  (void *) CreateAlterRoleSetIfExistsCommand(stmt));
+							  (void *) CreateAlterRoleSetIfExistsCommand(stmt, value));
 	}
 	return commandList;
 }
 
 
 /*
- * MakeVariableSetStmt takes a "some-option=some value" string and creates a
+ * MakeVariableSetStmt takes a configuration name and value and creates a
  * VariableSetStmt Node.
  */
 static VariableSetStmt *
-MakeVariableSetStmt(const char *config)
+MakeVariableSetStmt(char *name, char *value)
 {
-	char *name = NULL;
-	char *value = NULL;
-
-	ParseLongOption(config, &name, &value);
-
 	VariableSetStmt *variableSetStmt = makeNode(VariableSetStmt);
 	variableSetStmt->kind = VAR_SET_VALUE;
 	variableSetStmt->name = name;
@@ -802,8 +802,13 @@ MakeSetStatementArguments(char *configurationName, char *configurationValue)
 				if ((*matchingConfig)->flags & GUC_LIST_INPUT)
 				{
 					char *configurationValueCopy = pstrdup(configurationValue);
-					SplitIdentifierString(configurationValueCopy, ',',
-										  &configurationList);
+					if (!SplitIdentifierString(configurationValueCopy, ',',
+											   &configurationList))
+					{
+						ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+										errmsg("invalid list syntax for parameter \"%s\"",
+											   configurationName)));
+					}
 				}
 				else
 				{

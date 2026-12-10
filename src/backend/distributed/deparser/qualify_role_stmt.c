@@ -48,7 +48,8 @@ QualifyAlterRoleSetStmt(Node *node)
  * FROM CURRENT
  * into a
  * SET config_name TO 'config_value'
- * VariableSetStmt in place and hence makes it fully qualified.
+ * VariableSetStmt in place and hence makes it fully qualified. Empty lists
+ * remain FROM CURRENT for scoped replay by the deparser.
  */
 static void
 QualifyVarSetCurrent(VariableSetStmt *setStmt)
@@ -56,6 +57,6 @@ QualifyVarSetCurrent(VariableSetStmt *setStmt)
 	char *configurationName = setStmt->name;
 	char *configValue = GetConfigOptionByName(configurationName, NULL, false);
 
-	setStmt->kind = VAR_SET_VALUE;
-	setStmt->args = list_make1(MakeSetStatementArguments(configurationName, configValue));
+	setStmt->args = MakeSetStatementArguments(configurationName, configValue);
+	setStmt->kind = setStmt->args == NIL ? VAR_SET_CURRENT : VAR_SET_VALUE;
 }
