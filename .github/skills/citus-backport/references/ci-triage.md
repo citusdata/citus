@@ -8,14 +8,15 @@ no backport. Handle both before declaring a red "your fault".
 ## PG-version compat (the #1 non-obvious C-backport failure)
 `main` may support different PG majors than the release branches, so code `main` wrote unconditionally
 against a newer PG API breaks the older-PG build on a release branch. Check each branch's supported
-PG set in `.github/workflows/build_and_test.yml` (the `pgNN_version` params block). Today, these are the
-supported PG majors by main and two most recent release branches:
+PG set in `.github/ci-versions.json` (the `postgres` map), or in
+`.github/workflows/build_and_test.yml` on older release branches without that file. Today, these
+are the supported PG majors on `main` and the two most recent release branches:
 
 | Branch        | PG majors built      |
 |---------------|----------------------|
 | release-13.2  | **15**, 16, 17       |
 | release-14.0  | 16, 17, 18 (no 15)   |
-| main          | 16, 17, 18 (dropped 15) |
+| main          | 17, 18, 19 (no 16)   |
 
 **Concrete example (confirmed):** `Query.rteperminfos` was added in PG16. `main` sets
 `q->rteperminfos = NIL;` bare. On release-13.2 that is `error: 'Query' has no member named
