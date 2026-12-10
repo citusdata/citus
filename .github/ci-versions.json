@@ -1,0 +1,16 @@
+{
+  "the_process_branch": "master",
+  "the_process_sha": "c4c3b0509206835d514502e8a4d3e5515091760c",
+  "image_suffix": "-vc4c3b05",
+  "postgres": {
+    "17": "17.12",
+    "18": "18.7",
+    "19": "19.0"
+  },
+  "default_pg_major": "18",
+  "upgrade_test_pg": [
+    "17",
+    "18"
+  ],
+  "style_checker_tools_version": "0.8.33"
+}

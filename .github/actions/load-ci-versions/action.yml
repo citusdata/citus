@@ -1,0 +1,43 @@
+name: Load CI versions
+description: Load PostgreSQL versions and image tags from .github/ci-versions.json
+
+inputs:
+  file:
+    description: Path to the CI versions JSON file
+    default: .github/ci-versions.json
+  majors:
+    description: Optional comma-separated list of PostgreSQL majors to select
+    default: ""
+
+outputs:
+  image_suffix:
+    description: GHCR image tag suffix, such as -v68a2654 or -dev-1234567
+    value: ${{ steps.load-versions.outputs.image_suffix }}
+  style_checker_tools_version:
+    description: Version of the stylechecker container tools
+    value: ${{ steps.load-versions.outputs.style_checker_tools_version }}
+  default_pg_major:
+    description: Default PostgreSQL major version for this branch
+    value: ${{ steps.load-versions.outputs.default_pg_major }}
+  sql_snapshot_pg_version:
+    description: Full version of the default PostgreSQL major for SQL snapshot checks
+    value: ${{ steps.load-versions.outputs.sql_snapshot_pg_version }}
+  upgrade_pg_versions:
+    description: Dash-joined selected PostgreSQL versions for pgupgradetester
+    value: ${{ steps.load-versions.outputs.upgrade_pg_versions }}
+  json:
+    description: JSON bundle of PG versions, upgrade pairs, citus_upgrade_pg, and maps
+    value: ${{ steps.load-versions.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - id: load-versions
+      shell: bash
+      env:
+        CI_VERSIONS_FILE: ${{ inputs.file }}
+        PG_MAJORS: ${{ inputs.majors }}
+      run: |
+        python3 "${GITHUB_ACTION_PATH}/../../scripts/ci_versions.py" \
+          --file "${CI_VERSIONS_FILE}" \
+          --majors "${PG_MAJORS}"
