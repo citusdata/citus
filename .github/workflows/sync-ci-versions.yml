@@ -1,0 +1,90 @@
+name: Sync CI versions
+
+on:
+  repository_dispatch:
+    types:
+      - citus-ci-images-ready
+  workflow_dispatch:
+    inputs:
+      line:
+        description: Branch name in citusdata/the-process (for example master)
+        required: true
+        type: string
+      sha:
+        description: Full 40-character commit SHA in citusdata/the-process
+        required: true
+        type: string
+      tag_suffix:
+        description: Image tag suffix (-v<7> for release builds)
+        required: true
+        type: string
+
+concurrency:
+  group: sync-ci-versions-${{ github.event.client_payload.line || inputs.line }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  LINE: ${{ github.event.client_payload.line || inputs.line }}
+  SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+  TAG_SUFFIX: ${{ github.event.client_payload.tag_suffix || inputs.tag_suffix }}
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.discover-targets.outputs.targets }}
+      versions_json: ${{ steps.discover-targets.outputs.versions_json }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - name: Discover branches and verify images
+        id: discover-targets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/sync_ci_versions.py discover
+
+  sync:
+    needs: discover
+    if: needs.discover.outputs.targets != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.discover.outputs.targets) }}
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      # Check out scripts from main so older release branches use the current sync script.
+      - name: Checkout sync scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+          path: scripts-repo
+      - name: Checkout target branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.checkout_branch }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: target
+      - name: Apply CI version updates
+        id: apply-sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERSIONS_JSON: ${{ needs.discover.outputs.versions_json }}
+          SYNC_MODE: ${{ matrix.mode }}
+          BASE_BRANCH: ${{ matrix.base_branch }}
+          CHECKOUT_BRANCH: ${{ matrix.checkout_branch }}
+        run: python3 scripts-repo/.github/scripts/sync_ci_versions.py apply --repo-dir target
