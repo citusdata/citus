@@ -1,4 +1,4 @@
-"""Scenario tests for release-line CI version sync from citusdata/the-process."""
+"""Scenario tests for CI version sync and security-branch routing."""
 
 import json
 import subprocess
@@ -230,7 +230,7 @@ class SyncCiVersionsTests(unittest.TestCase):
         )
         inspected = []
         dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "release-14", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "release-14", NEW_SHA, "-vabcdef1"
         )
 
         plan = sync_ci_versions.discover_sync_targets(
@@ -305,7 +305,7 @@ class SyncCiVersionsTests(unittest.TestCase):
                 tmpdir, "main", base_config, dockerfile=SAMPLE_DOCKERFILE
             )
             first_dispatch = sync_ci_versions.validate_dispatch_inputs(
-                "master", NEW_SHA, "-vabcdef1"
+                sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
             )
             first_plan = sync_ci_versions.discover_sync_targets(
                 client, CITUS, first_dispatch, inspect_image=lambda _: None
@@ -337,7 +337,7 @@ class SyncCiVersionsTests(unittest.TestCase):
             _git(human_clone, "push", "origin", f"HEAD:refs/heads/{pr_branch}")
 
             second_dispatch = sync_ci_versions.validate_dispatch_inputs(
-                "master", NEXT_SHA, "-vfedcba0"
+                sync_ci_versions.EVENT_IMAGES_READY, "master", NEXT_SHA, "-vfedcba0"
             )
             second_plan = sync_ci_versions.discover_sync_targets(
                 client, CITUS, second_dispatch, inspect_image=lambda _: None
@@ -394,10 +394,10 @@ class SyncCiVersionsTests(unittest.TestCase):
             },
         )
         first_dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
         )
         second_dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEXT_SHA, "-vfedcba0"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEXT_SHA, "-vfedcba0"
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -443,7 +443,7 @@ class SyncCiVersionsTests(unittest.TestCase):
             compare_results={(THE_PROCESS, OLD_SHA, NEW_SHA): "ahead"},
         )
         dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -477,7 +477,7 @@ class SyncCiVersionsTests(unittest.TestCase):
             compare_results={(THE_PROCESS, OLD_SHA, NEW_SHA): "ahead"}
         )
         dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -518,7 +518,7 @@ class SyncCiVersionsTests(unittest.TestCase):
             branches={CITUS: ["main", "release-14.0", "release-12.1", "feature/other"]},
         )
         dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
         )
 
         plan = sync_ci_versions.discover_sync_targets(
@@ -529,7 +529,7 @@ class SyncCiVersionsTests(unittest.TestCase):
 
     def test_going_backwards_is_refused(self):
         dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
         )
         target = {
             "mode": "sync_pr",
@@ -597,7 +597,7 @@ class SyncCiVersionsTests(unittest.TestCase):
 
     def test_pg_major_change_is_refused(self):
         dispatch = sync_ci_versions.validate_dispatch_inputs(
-            "master", NEW_SHA, "-vabcdef1"
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
         )
         target = {
             "mode": "sync_pr",
@@ -648,6 +648,169 @@ class SyncCiVersionsTests(unittest.TestCase):
             default_pg_major="19",
         )
         self.assertIn("pgenv switch 18.8", unbuilt_default)
+
+    def test_open_security_pr_with_container_only_changes_gets_direct_update(self):
+        security_branch = sync_ci_versions.SECURITY_SYNC_BRANCH
+        same_versions = _the_process_versions(
+            postgres={"17": "17.12", "18": "18.7", "19": "19.0"},
+            upgrade_test_pg=["17", "18"],
+        )
+        main_config = _branch_config()
+        security_config = _branch_config(image_suffix="-dev-1111111")
+        client = _FakeGitHubClient(
+            files={
+                (THE_PROCESS, "versions.json", NEW_SHA): json.dumps(same_versions),
+                (CITUS, CI_VERSIONS, "main"): json.dumps(main_config),
+                (CITUS, CI_VERSIONS, security_branch): json.dumps(security_config),
+            },
+            branches={CITUS: ["main", security_branch]},
+            open_prs=[{"head": {"ref": security_branch}, "base": {"ref": "main"}}],
+            compare_results={(THE_PROCESS, OLD_SHA, NEW_SHA): "ahead"},
+        )
+        dispatch = sync_ci_versions.validate_dispatch_inputs(
+            sync_ci_versions.EVENT_IMAGES_READY, "master", NEW_SHA, "-vabcdef1"
+        )
+
+        plan = sync_ci_versions.discover_sync_targets(
+            client, CITUS, dispatch, inspect_image=lambda _: None
+        )
+        self.assertEqual(
+            plan["targets"],
+            [
+                {
+                    "mode": "direct_security_sync",
+                    "base_branch": "main",
+                    "checkout_branch": security_branch,
+                }
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            origin = _setup_git_repo(tmpdir, security_branch, security_config)
+            work = _clone_branch(origin, Path(tmpdir) / "work", security_branch)
+            outputs = sync_ci_versions.apply_sync_target(
+                client, CITUS, work, dispatch, plan["targets"][0], same_versions
+            )
+            pushed = json.loads(
+                _git(origin, "show", f"{security_branch}:{CI_VERSIONS}")
+            )
+
+        self.assertEqual(outputs["changed"], "true")
+        self.assertEqual(client.created_prs, [])
+        self.assertEqual(pushed["the_process_sha"], NEW_SHA)
+        self.assertEqual(pushed["image_suffix"], "-vabcdef1")
+
+        # Changing upgrade_test_pg opens a normal sync PR instead of routing.
+        changed_upgrade = _the_process_versions(
+            postgres={"17": "17.12", "18": "18.7", "19": "19.0"},
+            upgrade_test_pg=["18"],
+        )
+        client.files[(THE_PROCESS, "versions.json", NEW_SHA)] = json.dumps(
+            changed_upgrade
+        )
+        plan_after_change = sync_ci_versions.discover_sync_targets(
+            client, CITUS, dispatch, inspect_image=lambda _: None
+        )
+        self.assertEqual(plan_after_change["targets"][0]["mode"], "sync_pr")
+        self.assertEqual(plan_after_change["targets"][0]["checkout_branch"], "main")
+
+    def test_branch_sync_updates_only_image_suffix_on_security_branch(self):
+        security_branch = sync_ci_versions.SECURITY_SYNC_BRANCH
+        with self.assertRaises(ValueError):
+            sync_ci_versions.validate_dispatch_inputs(
+                sync_ci_versions.EVENT_BRANCH_SYNC,
+                "master",
+                NEW_SHA,
+                "-dev-abcdef1",
+                target_branch="main",
+            )
+
+        security_config = _branch_config(sha=OLD_SHA, image_suffix="-v68a2654")
+        client = _FakeGitHubClient(
+            files={(CITUS, CI_VERSIONS, security_branch): json.dumps(security_config)},
+            open_prs=[{"head": {"ref": security_branch}, "base": {"ref": "main"}}],
+            compare_results={
+                (THE_PROCESS, OLD_SHA, NEW_SHA): "ahead",
+                (THE_PROCESS, NEXT_SHA, NEW_SHA): "diverged",
+            },
+        )
+        dispatch = sync_ci_versions.validate_dispatch_inputs(
+            sync_ci_versions.EVENT_BRANCH_SYNC,
+            "master",
+            NEW_SHA,
+            "-dev-abcdef1",
+            target_branch=security_branch,
+        )
+
+        plan = sync_ci_versions.discover_sync_targets(client, CITUS, dispatch)
+        self.assertEqual(
+            plan["targets"],
+            [
+                {
+                    "mode": "direct_dev_sync",
+                    "base_branch": "main",
+                    "checkout_branch": security_branch,
+                }
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            origin = _setup_git_repo(tmpdir, security_branch, security_config)
+            work = _clone_branch(origin, Path(tmpdir) / "work", security_branch)
+            outputs = sync_ci_versions.apply_sync_target(
+                client, CITUS, work, dispatch, plan["targets"][0]
+            )
+            pushed = json.loads(
+                _git(origin, "show", f"{security_branch}:{CI_VERSIONS}")
+            )
+
+            # A late dev build must not overwrite a newer merged release suffix.
+            _commit_as(
+                work,
+                sync_ci_versions.BOT_GIT_NAME,
+                sync_ci_versions.BOT_GIT_EMAIL,
+                {
+                    CI_VERSIONS: json.dumps(
+                        _branch_config(sha=NEXT_SHA, image_suffix="-vfedcba0"), indent=2
+                    )
+                    + "\n"
+                },
+                "Sync release suffix onto security branch",
+            )
+            _git(work, "push", "origin", f"HEAD:refs/heads/{security_branch}")
+            tip_after_release = _git(origin, "rev-parse", security_branch).strip()
+
+            late_work = _clone_branch(
+                origin, Path(tmpdir) / "late_work", security_branch
+            )
+            late_outputs = sync_ci_versions.apply_sync_target(
+                client, CITUS, late_work, dispatch, plan["targets"][0]
+            )
+            after_late = json.loads(
+                _git(origin, "show", f"{security_branch}:{CI_VERSIONS}")
+            )
+            tip_after_late = _git(origin, "rev-parse", security_branch).strip()
+
+        self.assertEqual(outputs["changed"], "true")
+        self.assertEqual(client.created_prs, [])
+        self.assertEqual(pushed["image_suffix"], "-dev-abcdef1")
+        self.assertEqual(pushed["the_process_sha"], OLD_SHA)
+        self.assertEqual(late_outputs["changed"], "false")
+        self.assertEqual(tip_after_release, tip_after_late)
+        self.assertEqual(after_late["image_suffix"], "-vfedcba0")
+
+    def test_branch_sync_without_open_security_pr_does_nothing(self):
+        dispatch = sync_ci_versions.validate_dispatch_inputs(
+            sync_ci_versions.EVENT_BRANCH_SYNC,
+            "master",
+            NEW_SHA,
+            "-dev-abcdef1",
+            target_branch=sync_ci_versions.SECURITY_SYNC_BRANCH,
+        )
+        plan = sync_ci_versions.discover_sync_targets(
+            _FakeGitHubClient(open_prs=[]), CITUS, dispatch
+        )
+        self.assertEqual(plan["targets"], [])
 
 
 if __name__ == "__main__":

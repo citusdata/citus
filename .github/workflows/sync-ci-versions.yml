@@ -4,8 +4,16 @@ on:
   repository_dispatch:
     types:
       - citus-ci-images-ready
+      - citus-ci-branch-sync
   workflow_dispatch:
     inputs:
+      event_type:
+        description: Event to replay
+        type: choice
+        default: citus-ci-images-ready
+        options:
+          - citus-ci-images-ready
+          - citus-ci-branch-sync
       line:
         description: Branch name in citusdata/the-process (for example master)
         required: true
@@ -15,8 +23,13 @@ on:
         required: true
         type: string
       tag_suffix:
-        description: Image tag suffix (-v<7> for release builds)
+        description: Image tag suffix (-v<7> for release, -dev-<7> for branch sync)
         required: true
+        type: string
+      target_branch:
+        description: Target branch for citus-ci-branch-sync (automation/dependency-security-sync)
+        required: false
+        default: ""
         type: string
 
 concurrency:
@@ -29,9 +42,11 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  EVENT_TYPE: ${{ github.event.action || inputs.event_type }}
   LINE: ${{ github.event.client_payload.line || inputs.line }}
   SHA: ${{ github.event.client_payload.sha || inputs.sha }}
   TAG_SUFFIX: ${{ github.event.client_payload.tag_suffix || inputs.tag_suffix }}
+  TARGET_BRANCH: ${{ github.event.client_payload.target_branch || inputs.target_branch }}
 
 jobs:
   discover:

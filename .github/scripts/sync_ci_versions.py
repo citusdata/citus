@@ -18,6 +18,9 @@ import github_api  # noqa: E402
 THE_PROCESS_REPO = "citusdata/the-process"
 CI_VERSIONS_PATH = ".github/ci-versions.json"
 DEVCONTAINER_DOCKERFILE_PATH = ".devcontainer/Dockerfile"
+EVENT_IMAGES_READY = "citus-ci-images-ready"
+EVENT_BRANCH_SYNC = "citus-ci-branch-sync"
+SECURITY_SYNC_BRANCH = "automation/dependency-security-sync"
 PR_BRANCH_PREFIX = "automation/ci-versions-"
 BOT_GIT_NAME = "citus-bot"
 BOT_GIT_EMAIL = "citus-bot@users.noreply.github.com"
@@ -31,21 +34,45 @@ PGENV_SWITCH_RE = re.compile(
 )
 
 
-def validate_dispatch_inputs(line, sha, tag_suffix):
-    """Check required dispatch inputs for a release-line sync."""
+def validate_dispatch_inputs(event_type, line, sha, tag_suffix, target_branch=""):
+    """Check dispatch event type, required inputs, and target-branch rules."""
+    event_type = event_type.strip()
     line = line.strip()
     sha = sha.strip()
     tag_suffix = tag_suffix.strip()
+    target_branch = target_branch.strip()
+    if event_type not in (EVENT_IMAGES_READY, EVENT_BRANCH_SYNC):
+        raise ValueError(f"Unsupported event_type: {event_type!r}")
     for field_name, value in (("line", line), ("sha", sha), ("tag_suffix", tag_suffix)):
         if not value:
             raise ValueError(f"Missing required dispatch input: {field_name}")
-    if not tag_suffix.startswith("-v"):
-        raise ValueError(f"Release sync expects a '-v' tag_suffix, got {tag_suffix!r}")
+    if event_type == EVENT_IMAGES_READY:
+        if not tag_suffix.startswith("-v"):
+            raise ValueError(
+                f"{EVENT_IMAGES_READY} expects a '-v' tag_suffix, got {tag_suffix!r}"
+            )
+        if target_branch:
+            raise ValueError(
+                f"{EVENT_IMAGES_READY} does not accept target_branch "
+                f"({target_branch!r})"
+            )
+    else:
+        if not tag_suffix.startswith("-dev-"):
+            raise ValueError(
+                f"{EVENT_BRANCH_SYNC} expects a '-dev-' tag_suffix, got {tag_suffix!r}"
+            )
+        if target_branch != SECURITY_SYNC_BRANCH:
+            raise ValueError(
+                f"{EVENT_BRANCH_SYNC} only allows target_branch "
+                f"{SECURITY_SYNC_BRANCH!r}, got {target_branch!r}"
+            )
     return {
+        "event_type": event_type,
         "line": line,
         "sha": sha,
         "short_sha": sha[:7],
         "tag_suffix": tag_suffix,
+        "target_branch": target_branch,
     }
 
 
@@ -113,6 +140,19 @@ def ensure_same_pg_majors(current_postgres, new_postgres, branch):
         )
 
 
+def metadata_matches_branch(branch_config, versions):
+    """Return True when only image_suffix and the_process_sha would change."""
+    return (
+        "upgrade_test_pg" in branch_config
+        and branch_config["postgres"] == versions["postgres"]
+        and branch_config["default_pg_major"] == versions["default_pg_major"]
+        and sorted(branch_config["upgrade_test_pg"], key=int)
+        == sorted(versions.get("upgrade_test_pg", []), key=int)
+        and branch_config["style_checker_tools_version"]
+        == versions["style_checker_tools_version"]
+    )
+
+
 def _branch_sort_key(branch_name):
     if branch_name == "main":
         return (0, 0, 0)
@@ -127,6 +167,29 @@ def _fetch_json(client, repo, file_path, ref):
 
 def discover_sync_targets(client, citus_repo, dispatch, inspect_image=None):
     """Plan which Citus branches to update and verify required release images."""
+    if dispatch["event_type"] == EVENT_BRANCH_SYNC:
+        open_prs = client.list_open_prs(citus_repo, SECURITY_SYNC_BRANCH)
+        if not open_prs:
+            print(f"No open PR found for {SECURITY_SYNC_BRANCH}; skipping branch sync.")
+            return {"targets": [], "versions": None}
+        branch_config = _fetch_json(
+            client, citus_repo, CI_VERSIONS_PATH, SECURITY_SYNC_BRANCH
+        )
+        if branch_config is None:
+            raise ValueError(f"{CI_VERSIONS_PATH} not found on {SECURITY_SYNC_BRANCH}")
+        if branch_config["the_process_branch"] != dispatch["line"]:
+            return {"targets": [], "versions": None}
+        return {
+            "targets": [
+                {
+                    "mode": "direct_dev_sync",
+                    "base_branch": open_prs[0]["base"]["ref"],
+                    "checkout_branch": SECURITY_SYNC_BRANCH,
+                }
+            ],
+            "versions": None,
+        }
+
     versions = _fetch_json(client, THE_PROCESS_REPO, "versions.json", dispatch["sha"])
     if versions is None:
         raise ValueError(
@@ -150,11 +213,35 @@ def discover_sync_targets(client, citus_repo, dispatch, inspect_image=None):
         ],
         key=_branch_sort_key,
     )
+    security_prs = client.list_open_prs(citus_repo, SECURITY_SYNC_BRANCH)
+    security_pr_bases = {pr["base"]["ref"] for pr in security_prs}
+    security_config = (
+        _fetch_json(client, citus_repo, CI_VERSIONS_PATH, SECURITY_SYNC_BRANCH)
+        if security_pr_bases
+        else None
+    )
 
     targets = []
     for branch in candidate_branches:
         branch_config = _fetch_json(client, citus_repo, CI_VERSIONS_PATH, branch)
         if not branch_config or branch_config["the_process_branch"] != dispatch["line"]:
+            continue
+
+        route_to_security_pr = (
+            branch in security_pr_bases
+            and security_config is not None
+            and security_config["the_process_branch"] == dispatch["line"]
+            and metadata_matches_branch(branch_config, versions)
+            and metadata_matches_branch(security_config, versions)
+        )
+        if route_to_security_pr:
+            targets.append(
+                {
+                    "mode": "direct_security_sync",
+                    "base_branch": branch,
+                    "checkout_branch": SECURITY_SYNC_BRANCH,
+                }
+            )
             continue
 
         pr_branch = f"{PR_BRANCH_PREFIX}{branch}"
@@ -352,6 +439,91 @@ def _apply_sync_pr(
     return {"changed": "true", "mode": "sync_pr", "branch": pr_branch}
 
 
+def _apply_direct_security_sync(
+    client,
+    citus_repo,
+    repo_path,
+    dispatch,
+    mode,
+    base_branch,
+    checkout_branch,
+    versions,
+):
+    if checkout_branch != SECURITY_SYNC_BRANCH:
+        raise ValueError(
+            f"Direct push is only allowed on {SECURITY_SYNC_BRANCH!r}, "
+            f"got {checkout_branch!r}"
+        )
+    has_open_pr = bool(
+        client.list_open_prs(citus_repo, SECURITY_SYNC_BRANCH, base_branch=base_branch)
+    )
+    if not has_open_pr:
+        if mode == "direct_dev_sync":
+            print(f"No open PR for {SECURITY_SYNC_BRANCH}; skipping direct push.")
+            return {"changed": "false", "mode": mode, "branch": SECURITY_SYNC_BRANCH}
+        raise RuntimeError(
+            f"Open PR for {SECURITY_SYNC_BRANCH} targeting {base_branch} "
+            "closed during sync; rerun workflow to open a normal sync PR."
+        )
+
+    versions_file = repo_path / CI_VERSIONS_PATH
+    current_config = ci_versions.load_ci_versions(versions_file)
+    updated_config = dict(current_config)
+
+    if mode == "direct_dev_sync":
+        if current_config["the_process_sha"] == dispatch["sha"]:
+            return {"changed": "false", "mode": mode, "branch": SECURITY_SYNC_BRANCH}
+        status = client.compare_commits(
+            THE_PROCESS_REPO, current_config["the_process_sha"], dispatch["sha"]
+        )
+        if status != "ahead":
+            print(
+                f"Skipping {SECURITY_SYNC_BRANCH}: the-process@{dispatch['short_sha']} "
+                f"is {status} relative to {current_config['the_process_sha'][:7]}."
+            )
+            return {"changed": "false", "mode": mode, "branch": SECURITY_SYNC_BRANCH}
+        updated_config["image_suffix"] = dispatch["tag_suffix"]
+        commit_message = (
+            f"Update CI image suffix to {dispatch['tag_suffix']} for "
+            f"the-process@{dispatch['short_sha']}"
+        )
+    else:
+        base_config = _fetch_json(client, citus_repo, CI_VERSIONS_PATH, base_branch)
+        if base_config is None:
+            raise ValueError(f"{CI_VERSIONS_PATH} missing on {base_branch}")
+        ensure_not_regression(
+            client, base_config["the_process_sha"], dispatch["sha"], base_branch
+        )
+        ensure_not_regression(
+            client,
+            current_config["the_process_sha"],
+            dispatch["sha"],
+            SECURITY_SYNC_BRANCH,
+        )
+        ensure_same_pg_majors(
+            base_config["postgres"], versions["postgres"], base_branch
+        )
+        if not (
+            metadata_matches_branch(base_config, versions)
+            and metadata_matches_branch(current_config, versions)
+        ):
+            raise ValueError(
+                f"{SECURITY_SYNC_BRANCH} metadata diverged from {dispatch['line']}"
+            )
+        updated_config["the_process_sha"] = dispatch["sha"]
+        updated_config["image_suffix"] = dispatch["tag_suffix"]
+        commit_message = f"Sync CI image suffix to the-process@{dispatch['short_sha']}"
+
+    new_text = render_ci_versions_json(updated_config)
+    if versions_file.read_text(encoding="utf-8") == new_text:
+        return {"changed": "false", "mode": mode, "branch": SECURITY_SYNC_BRANCH}
+
+    versions_file.write_text(new_text, encoding="utf-8", newline="\n")
+    _commit_files(repo_path, [CI_VERSIONS_PATH], commit_message)
+    _run_git(repo_path, ["push", "origin", f"HEAD:refs/heads/{SECURITY_SYNC_BRANCH}"])
+    return {"changed": "true", "mode": mode, "branch": SECURITY_SYNC_BRANCH}
+
+
 def apply_sync_target(client, citus_repo, repo_dir, dispatch, target, versions=None):
     """Apply a discovered sync target inside a checked-out target repository."""
     repo_path = Path(repo_dir)
@@ -359,6 +531,17 @@ def apply_sync_target(client, citus_repo, repo_dir, dispatch, target, versions=N
     base_branch = target["base_branch"]
     checkout_branch = target["checkout_branch"]
 
+    if mode in ("direct_dev_sync", "direct_security_sync"):
+        return _apply_direct_security_sync(
+            client,
+            citus_repo,
+            repo_path,
+            dispatch,
+            mode,
+            base_branch,
+            checkout_branch,
+            versions,
+        )
     if mode == "sync_pr":
         return _apply_sync_pr(
             client,
@@ -390,9 +573,11 @@ def main(argv=None):
     citus_repo = os.environ["GITHUB_REPOSITORY"]
     github_output = os.environ.get("GITHUB_OUTPUT")
     dispatch = validate_dispatch_inputs(
+        os.environ.get("EVENT_TYPE", ""),
         os.environ.get("LINE", ""),
         os.environ.get("SHA", ""),
         os.environ.get("TAG_SUFFIX", ""),
+        target_branch=os.environ.get("TARGET_BRANCH", ""),
     )
     client = github_api.GitHubClient()
 
