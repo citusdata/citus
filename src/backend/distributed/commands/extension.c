@@ -13,6 +13,7 @@
 #include "access/genam.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension_d.h"
 #include "catalog/pg_foreign_data_wrapper.h"
@@ -48,6 +49,7 @@ static char * ExtractNewExtensionVersion(Node *parseTree);
 static void AddSchemaFieldIfMissing(CreateExtensionStmt *stmt);
 static List * FilterDistributedExtensions(List *extensionObjectList);
 static List * ExtensionNameListToObjectAddressList(List *extensionObjectList);
+static bool HasCurrentDistributedObjectSupport(const char *version);
 static void MarkExistingObjectDependenciesDistributedIfSupported(void);
 static List * GetAllViews(void);
 static bool ShouldPropagateExtensionCommand(Node *parseTree);
@@ -487,36 +489,80 @@ PreprocessAlterExtensionUpdateStmt(Node *node, const char *queryString,
 
 
 /*
- * PostprocessAlterExtensionCitusUpdateStmt is called after ALTER EXTENSION
- * citus UPDATE command is executed by standard utility hook.
- *
- * Actually, we do not need such a post process function for ALTER EXTENSION
- * UPDATE commands unless the extension is Citus itself. This is because we
- * need to mark existing objects that are not included in distributed object
- * infrastructure in older versions of Citus (but now should be) as distributed
- * if we really updated Citus to the available version successfully via standard
- * utility hook.
+ * CitusExtensionToBackfill checks the source catalog before PostgreSQL runs
+ * any migration scripts. Take the same lock as ALTER EXTENSION UPDATE so a
+ * concurrent updater cannot change that catalog between the read and ALTER.
  */
-void
-PostprocessAlterExtensionCitusUpdateStmt(Node *node)
+Oid
+CitusExtensionToBackfill(AlterExtensionStmt *stmt)
 {
-	bool citusIsUpdatedToLatestVersion = InstalledAndAvailableVersionsSame();
+	Relation relation = NULL;
+	ObjectAddress extension = get_object_address(OBJECT_EXTENSION,
+												 (Node *) makeString(stmt->extname),
+												 &relation, ShareUpdateExclusiveLock,
+												 false);
+	const char *sourceVersion = get_extension_version(extension.objectId);
+	return HasCurrentDistributedObjectSupport(sourceVersion) ? InvalidOid :
+		   extension.objectId;
+}
 
-	/*
-	 * Knowing that Citus version was different than the available version before
-	 * standard process utility runs ALTER EXTENSION command, we perform post
-	 * process operations if Citus is updated to that available version
-	 */
-	if (!citusIsUpdatedToLatestVersion)
+
+/*
+ * HasCurrentDistributedObjectSupport recognizes SQL catalogs past the last
+ * distributed-object support change (database propagation in Citus 13.1).
+ * Packages 13.1.0 and 13.1.1 both installed SQL version 13.1-1. Keep both
+ * on the backfill side: 13.2-1 is the first distinct released catalog.
+ *
+ * Advance the boundary when newly eligible objects need a backfill. Unknown
+ * labels do not establish that the database has crossed the boundary.
+ */
+static bool
+HasCurrentDistributedObjectSupport(const char *version)
+{
+	const int cutoff[] = { 13, 2, 1 };
+	const char separators[] = ".-";
+	int comparison = 0;
+
+	for (int i = 0; i < lengthof(cutoff); i++)
 	{
-		return;
+		char *end = NULL;
+		if (*version < '0' || *version > '9')
+		{
+			return false;
+		}
+
+		unsigned long component = strtoul(version, &end, 10);
+		if (component > INT_MAX || (*version == '0' && end != version + 1) ||
+			*end != separators[i])
+		{
+			return false;
+		}
+
+		if (comparison == 0)
+		{
+			comparison = (int) component - cutoff[i];
+		}
+		version = end + 1;
 	}
 
-	/*
-	 * Finally, mark existing objects that are not included in distributed object
-	 * infrastructure in older versions of Citus (but now should be) as distributed
-	 */
-	MarkExistingObjectDependenciesDistributedIfSupported();
+	return comparison >= 0;
+}
+
+
+/*
+ * The source may have unmarked dependencies. Reconcile on the first ALTER
+ * that actually reaches a catalog with current support, including an explicit
+ * non-default target. Never open modern Citus catalogs on an earlier step.
+ */
+void
+PostprocessAlterExtensionCitusUpdateStmt(Oid extensionId)
+{
+	const char *targetVersion = get_extension_version(extensionId);
+
+	if (HasCurrentDistributedObjectSupport(targetVersion))
+	{
+		MarkExistingObjectDependenciesDistributedIfSupported();
+	}
 }
 
 
@@ -789,7 +835,7 @@ IsCreateAlterExtensionUpdateCitusStmt(Node *parseTree)
 	 * Now that we have CreateExtensionStmt or AlterExtensionStmt,
 	 * check if it is run for/on citus
 	 */
-	return (strncasecmp(extensionName, "citus", NAMEDATALEN) == 0);
+	return strcmp(extensionName, "citus") == 0;
 }
 
 

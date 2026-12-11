@@ -857,21 +857,17 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 	{
 		IncrementUtilityHookCountersIfNecessary(parsetree);
 
-		/*
-		 * Check if we are running ALTER EXTENSION citus UPDATE (TO "<version>") command and
-		 * the available version is different than the current version of Citus. In this case,
-		 * ALTER EXTENSION citus UPDATE command can actually update Citus to a new version.
-		 */
 		bool isCreateAlterExtensionUpdateCitusStmt =
 			IsCreateAlterExtensionUpdateCitusStmt(parsetree);
 		bool isAlterExtensionUpdateCitusStmt = isCreateAlterExtensionUpdateCitusStmt &&
 											   IsA(parsetree, AlterExtensionStmt);
 
-		bool citusCanBeUpdatedToAvailableVersion = false;
+		Oid extensionToBackfill = InvalidOid;
 
 		if (isAlterExtensionUpdateCitusStmt)
 		{
-			citusCanBeUpdatedToAvailableVersion = !InstalledAndAvailableVersionsSame();
+			extensionToBackfill = CitusExtensionToBackfill(
+				castNode(AlterExtensionStmt, parsetree));
 
 			/*
 			 * Check whether need to install/drop citus_columnar when upgrade/downgrade citus
@@ -892,14 +888,9 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 			PostprocessAlterExtensionCitusStmtForCitusColumnar(parsetree);
 		}
 
-		/*
-		 * if we are running ALTER EXTENSION citus UPDATE (to "<version>") command, we may need
-		 * to mark existing objects as distributed depending on the "version" parameter if
-		 * specified in "ALTER EXTENSION citus UPDATE" command
-		 */
-		if (isAlterExtensionUpdateCitusStmt && citusCanBeUpdatedToAvailableVersion)
+		if (OidIsValid(extensionToBackfill))
 		{
-			PostprocessAlterExtensionCitusUpdateStmt(parsetree);
+			PostprocessAlterExtensionCitusUpdateStmt(extensionToBackfill);
 		}
 
 		PostStandardProcessUtility(parsetree);

@@ -2003,7 +2003,9 @@ WHERE
 (1 row)
 ```
 
-In rare cases, `pg_dist_object` is updated during Citus version upgrades. If you upgrade Citus from `version X` to `version Y`, and a certain object becomes a supported distributed object in `version Y` but wasn't in `version X`, Citus marks it as such during the `ALTER EXTENSION citus` command. The details can be found in the C function `PostprocessAlterExtensionCitusUpdateStmt()`.
+`ALTER EXTENSION citus UPDATE` backfills `pg_dist_object` when an older installation first reaches SQL version `13.2-1` or later. Citus packages 13.1.0 and 13.1.1 both report `13.1-1`, so both receive the conservative backfill on upgrade. An explicit `UPDATE TO` can cross this boundary even if its target is not the package default. A downgrade below the boundary makes the next crossing eligible again. An unrecognized version does not count as having crossed the boundary.
+
+Upgrades and downgrades within the newer versions still run their SQL scripts, but do not repair missing marks. This includes installations that crossed the boundary under an older binary without marking, for example by updating to an intermediate version instead of that package's default.
 
 ### How Are `pg_dist_object` and `pg_depend` Related?
 
