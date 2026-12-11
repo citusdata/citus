@@ -113,3 +113,12 @@ SELECT b FROM with_ties_table WHERE a=12 ORDER BY b OFFSET 1 FETCH FIRST 1 ROWS 
 --test other syntaxes
 SELECT a FROM with_ties_table ORDER BY a OFFSET 1 FETCH NEXT 2 ROW WITH TIES;
 SELECT a FROM with_ties_table ORDER BY a OFFSET 2 FETCH NEXT ROW WITH TIES;
+
+
+-- test FULL JOIN, where the ties come from the joined rows
+CREATE TABLE with_ties_table_3 (a INT, b INT);
+SELECT create_distributed_table('with_ties_table_3', 'a', colocate_with => 'with_ties_table');
+INSERT INTO with_ties_table_3 VALUES (12, 1), (12, 2);
+
+SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a ORDER BY t3.b FETCH FIRST 1 ROWS WITH TIES;
+SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a ORDER BY t3.b OFFSET 1 FETCH FIRST 4 ROWS WITH TIES;

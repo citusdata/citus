@@ -1568,6 +1568,7 @@ BuildSubqueryJobQuery(MultiNode *multiNode)
 	Node *havingQual = NULL;
 	Node *limitCount = NULL;
 	Node *limitOffset = NULL;
+	LimitOption limitOption = LIMIT_OPTION_COUNT;
 	bool hasAggregates = false;
 	List *distinctClause = NIL;
 	bool hasDistinctOn = false;
@@ -1616,6 +1617,7 @@ BuildSubqueryJobQuery(MultiNode *multiNode)
 
 		limitCount = extendedOp->limitCount;
 		limitOffset = extendedOp->limitOffset;
+		limitOption = extendedOp->limitOption;
 		sortClauseList = extendedOp->sortClauseList;
 		havingQual = extendedOp->havingQual;
 		distinctClause = extendedOp->distinctClause;
@@ -1665,6 +1667,7 @@ BuildSubqueryJobQuery(MultiNode *multiNode)
 	jobQuery->groupClause = groupClauseList;
 	jobQuery->limitOffset = limitOffset;
 	jobQuery->limitCount = limitCount;
+	jobQuery->limitOption = limitOption;
 	jobQuery->havingQual = havingQual;
 	jobQuery->hasAggs = hasAggregates;
 	jobQuery->hasDistinctOn = hasDistinctOn;
