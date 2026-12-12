@@ -164,3 +164,11 @@ test: insert_typmod_routing
 # the N-1 test matrix. Move back to operations_schedule at Citus 15.
 # ----------
 test: shard_move_after_modifications
+
+# ----------
+# background_rebalance_unlogged requires the coordinator to reject logical
+# transfers of unlogged tables before scheduling a job. The N-1 coordinator
+# library still schedules the job. Move back to operations_schedule once
+# the N-1 coordinator library has the fix.
+# ----------
+test: background_rebalance_unlogged
