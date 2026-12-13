@@ -1,0 +1,2 @@
+-- citus_columnar--15.0-1--16.0-1
+-- bump version to 16.0-1
