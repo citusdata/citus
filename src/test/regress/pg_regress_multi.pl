@@ -730,6 +730,7 @@ if($isolationtester)
    push(@pgOptions, "citus.defer_shard_delete_interval=-1");
    push(@pgOptions, "citus.stat_statements_purge_interval=-1");
    push(@pgOptions, "citus.background_task_queue_interval=-1");
+   push(@pgOptions, "citus.enable_cluster_version_tracking=off");
 }
 
 if($citusversion || $citusLibdir)
