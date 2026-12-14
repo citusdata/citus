@@ -3,6 +3,8 @@ run-name: Build & Test - ${{ github.event.pull_request.title || github.ref_name 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 on:
   workflow_dispatch:
     inputs:
@@ -30,17 +32,19 @@ jobs:
       fail_test_image_name: "ghcr.io/citusdata/failtester"
       pgupgrade_image_name: "ghcr.io/citusdata/pgupgradetester"
       style_checker_image_name: "ghcr.io/citusdata/stylechecker"
-      style_checker_tools_version: "0.8.18"
-      sql_snapshot_pg_version: "17.12"
-      image_suffix: "-dev-c21fd35"
-      pg15_version: '{ "major": "15", "full": "15.20" }'
-      pg16_version: '{ "major": "16", "full": "16.16" }'
-      pg17_version: '{ "major": "17", "full": "17.12" }'
-      upgrade_pg_versions: "15.20-16.16-17.12"
+      style_checker_tools_version: ${{ steps.load-versions.outputs.style_checker_tools_version }}
+      sql_snapshot_pg_version: ${{ steps.load-versions.outputs.sql_snapshot_pg_version }}
+      image_suffix: ${{ steps.load-versions.outputs.image_suffix }}
+      pg15_version: ${{ toJson(fromJson(steps.load-versions.outputs.json).pg_by_major['15']) }}
+      pg16_version: ${{ toJson(fromJson(steps.load-versions.outputs.json).pg_by_major['16']) }}
+      pg17_version: ${{ toJson(fromJson(steps.load-versions.outputs.json).pg_by_major['17']) }}
+      upgrade_pg_versions: ${{ steps.load-versions.outputs.upgrade_pg_versions }}
     steps:
-      # Since GHA jobs need at least one step we use a noop step here.
-      - name: Set up parameters
-        run: echo 'noop'
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - id: load-versions
+        uses: citusdata/citus/.github/actions/load-ci-versions@main
   check-sql-snapshots:
     needs: params
     runs-on: ubuntu-latest

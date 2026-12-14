@@ -1,0 +1,16 @@
+{
+  "the_process_branch": "release-13",
+  "the_process_sha": "c21fd35ad895c6d4865fcec5f9d927869c4a2409",
+  "image_suffix": "-dev-c21fd35",
+  "postgres": {
+    "15": "15.20",
+    "16": "16.16",
+    "17": "17.12"
+  },
+  "default_pg_major": "17",
+  "upgrade_test_pg": [
+    "15",
+    "16"
+  ],
+  "style_checker_tools_version": "0.8.18"
+}
