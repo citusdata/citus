@@ -41,8 +41,25 @@ class FakeDriftClient:
             ("citusdata/the-process", "release-14"): SHA_R14,
         }
         self.tags = {
-            "citusdata/citus": ["v15.0.0", "v14.4.0", "v14.4.1", "v15.0.0_rc1"],
+            "citusdata/citus": [
+                "v15.0.0",
+                "v14.4.0",
+                "v14.4.1",
+                "v13.6.0",
+                "v13.6.1",
+                "v13.5.0",
+                "v12.1.18",
+                "v11.3.0",
+                "v15.0.0_rc1",
+            ],
             "citusdata/docker": ["v15.0.0"],
+            "citusdata/tools": [
+                "v0.8.9",
+                "v0.8.42",
+                "vtest",
+                "v0.8.41-dev",
+                "v0.8.41",
+            ],
         }
         self.files = {
             ("citusdata/citus", ".github/ci-versions.json", "main"): json.dumps(
@@ -104,6 +121,7 @@ class FakeDriftClient:
                     "postgres": {"17": "17.12", "18": "18.7", "19": "19.0"},
                     "default_pg_major": "18",
                     "upgrade_test_pg": ["17", "18"],
+                    "upgrade_from": {"17": ["v13.6.0"], "18": ["v14.4.0"]},
                     "style_checker_tools_version": "0.8.33",
                 }
             ),
@@ -113,6 +131,10 @@ class FakeDriftClient:
                     "postgres": {"16": "16.16", "17": "17.12", "18": "18.7"},
                     "default_pg_major": "18",
                     "upgrade_test_pg": ["16", "17"],
+                    "upgrade_from": {
+                        "16": ["v12.1.18", "v13.6.0"],
+                        "17": ["v13.6.0"],
+                    },
                     "style_checker_tools_version": "0.8.33",
                 }
             ),
@@ -126,6 +148,22 @@ class FakeDriftClient:
             ),
             ("citusdata/docker", "README.md", "master"): (
                 "By default uses PostgreSQL 18.7.\n"
+            ),
+            (
+                "citusdata/packaging",
+                ".github/actions/setup-tools/action.yml",
+                "develop",
+            ): (
+                "runs:\n  steps:\n    - uses: "
+                "citusdata/tools/.github/actions/setup-tools@v0.8.42\n"
+            ),
+            (
+                "citusdata/docker",
+                ".github/actions/setup-tools/action.yml",
+                "master",
+            ): (
+                "runs:\n  steps:\n    - uses: "
+                "citusdata/tools/.github/actions/setup-tools@v0.8.42\n"
             ),
         }
         self.compares = {}
@@ -515,6 +553,53 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
         ):
             with self.assertRaises(drift.HttpFetchError):
                 drift.default_http_get("https://x")
+
+    def test_tools_pin_behind_and_upgrade_from_behind_are_flagged(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        client.files[
+            ("citusdata/packaging", ".github/actions/setup-tools/action.yml", "develop")
+        ] = "uses: citusdata/tools/.github/actions/setup-tools@v0.8.40\n"
+        master_versions = json.loads(
+            client.files[("citusdata/the-process", "versions.json", SHA_MASTER)]
+        )
+        master_versions["upgrade_from"] = {
+            "17": ["v13.6.0", "v13.6.0_rc1"],
+            "18": ["v14.2.0"],
+        }
+        client.files[("citusdata/the-process", "versions.json", SHA_MASTER)] = (
+            json.dumps(master_versions)
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(len(items), 3)
+        self.assertTrue(all(not item.could_not_check for item in items))
+        self.assertEqual(
+            {item.category for item in items}, {"Tools", "the-process upgrade_from"}
+        )
+        upgrade_items = [
+            item for item in items if item.category == "the-process upgrade_from"
+        ]
+        self.assertEqual(
+            {item.found for item in upgrade_items}, {"v13.6.0_rc1", "v14.2.0"}
+        )
+
+    def test_upgrade_from_allows_older_minor_baseline_when_newest_minor_present(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        master_versions = json.loads(
+            client.files[("citusdata/the-process", "versions.json", SHA_MASTER)]
+        )
+        master_versions["upgrade_from"] = {
+            "17": ["v11.3.0", "v13.5.0", "v13.6.0"],
+            "18": ["v14.4.0"],
+        }
+        client.files[("citusdata/the-process", "versions.json", SHA_MASTER)] = (
+            json.dumps(master_versions)
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(items, [])
 
     def test_dry_run_prints_report_without_mutating_issues(self):
         client = FakeDriftClient()

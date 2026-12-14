@@ -27,6 +27,7 @@ CITUS_REPO = "citusdata/citus"
 THE_PROCESS_REPO = sync_ci_versions.THE_PROCESS_REPO
 PACKAGING_REPO = "citusdata/packaging"
 DOCKER_REPO = "citusdata/docker"
+TOOLS_REPO = "citusdata/tools"
 
 ISSUE_TITLE = "Weekly release drift report"
 CLOSE_COMMENT = "All release checks match. Closing this report."
@@ -40,6 +41,7 @@ APT_PACKAGES_INDEX_URL = (
 )
 PGXN_CITUS_URL = "https://api.pgxn.org/dist/citus.json"
 DOCKER_HUB_TAG_URL = "https://hub.docker.com/v2/repositories/citusdata/citus/tags/{tag}"
+SETUP_TOOLS_ACTION_PATH = ".github/actions/setup-tools/action.yml"
 
 CATEGORY_ORDER = (
     "General",
@@ -48,6 +50,8 @@ CATEGORY_ORDER = (
     "Packages",
     "PGXN",
     "Docker",
+    "Tools",
+    "the-process upgrade_from",
 )
 
 DOCKERFILE_FROM_PG_RE = re.compile(
@@ -57,6 +61,13 @@ DOCKERFILE_FROM_PG_RE = re.compile(
 README_PG_VERSION_RE = re.compile(
     r"PostgreSQL ([0-9]+(?:\.[0-9]+|(?:alpha|beta|rc)[0-9]+))(?![0-9]|\.[0-9])"
 )
+SETUP_TOOLS_PIN_RE = re.compile(
+    r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?"
+    r"citusdata/tools/\.github/actions/setup-tools@([^'\"\s#]+)['\"]?",
+    re.MULTILINE,
+)
+TOOLS_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+THE_PROCESS_LINE_BRANCH_RE = re.compile(r"^(?:master|release-(\d+)(?:\.(\d+))?)$")
 CITUS_RELEASE_BRANCH_RE = re.compile(r"^release-(\d+)\.(\d+)$")
 RELEASE_SUFFIX_RE = re.compile(r"^-v([0-9a-f]{7,40})$")
 
@@ -845,6 +856,184 @@ def check_docker(client, stable_tags, newest_stable, http_get, apt_packages=None
     return items
 
 
+def _the_process_branch_sort_key(branch):
+    if branch == "master":
+        return (0, 0, 0)
+    match = THE_PROCESS_LINE_BRANCH_RE.match(branch)
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    return (1, -major, -minor)
+
+
+def _load_latest_tools_tag(client):
+    raw_tags = _call_source(
+        "tools release tags", TOOLS_REPO, client.list_tags, TOOLS_REPO
+    )
+    release_tags = [
+        ((int(m.group(1)), int(m.group(2)), int(m.group(3))), tag)
+        for tag in raw_tags
+        if (m := TOOLS_RELEASE_TAG_RE.match(tag))
+    ]
+    if not release_tags:
+        raise _SourceError("tools release tags", TOOLS_REPO, "no vX.Y.Z tags found")
+    return max(release_tags, key=lambda pair: pair[0])[1]
+
+
+def _check_tools_pin(client, repo, branch, latest_tools_tag):
+    where = f"{repo}@{branch}:{SETUP_TOOLS_ACTION_PATH}"
+    content = _require_repo_file(
+        client, repo, SETUP_TOOLS_ACTION_PATH, branch, f"setup-tools pin in {repo}"
+    )
+    match = SETUP_TOOLS_PIN_RE.search(content)
+    if not match:
+        raise _SourceError(
+            f"setup-tools pin in {repo}", where, "setup-tools reference not found"
+        )
+    pinned_ref = match.group(1)
+    if pinned_ref == latest_tools_tag:
+        return []
+    return [
+        _drift(
+            "Tools",
+            f"setup-tools pin in {repo}",
+            where,
+            latest_tools_tag,
+            pinned_ref,
+            f"Update {SETUP_TOOLS_ACTION_PATH} on {repo}@{branch} to "
+            f"{latest_tools_tag}",
+        )
+    ]
+
+
+def check_tools_pins(client):
+    """Verify setup-tools action pins in packaging and docker match newest tools tag."""
+    latest_tools_tag, load_items = _read_source("Tools", _load_latest_tools_tag, client)
+    if load_items:
+        return load_items
+
+    items = []
+    for repo, branch in ((PACKAGING_REPO, "develop"), (DOCKER_REPO, "master")):
+        items.extend(
+            _capture_source(
+                "Tools", _check_tools_pin, client, repo, branch, latest_tools_tag
+            )
+        )
+    return items
+
+
+def _check_upgrade_from_branch(branch, versions, stable_by_major):
+    where = f"{THE_PROCESS_REPO}@{branch}:versions.json"
+    upgrade_from = versions.get("upgrade_from") or {}
+
+    items = []
+    for pg_major in sorted(upgrade_from, key=int):
+        # Group by Citus major so older upgrade baselines alongside an entry
+        # from that major's newest minor are allowed.
+        by_citus_major = {}
+        for raw_tag in upgrade_from[pg_major]:
+            parsed = release_parsers.parse_citus_tag(str(raw_tag))
+            if parsed is None:
+                items.append(
+                    _cannot_check(
+                        "the-process upgrade_from",
+                        f"upgrade_from entry for PG {pg_major} on {branch}",
+                        where,
+                        f"unrecognized Citus tag {raw_tag!r}",
+                    )
+                )
+                continue
+            by_citus_major.setdefault(parsed.major, []).append(parsed)
+
+        for citus_major in sorted(by_citus_major):
+            entries = by_citus_major[citus_major]
+            prereleases = [tag for tag in entries if tag.is_prerelease]
+            stables = [tag for tag in entries if not tag.is_prerelease]
+            newest_stable = stable_by_major.get(citus_major)
+            if newest_stable is None:
+                items.append(
+                    _cannot_check(
+                        "the-process upgrade_from",
+                        f"upgrade_from entry for PG {pg_major} on {branch}",
+                        where,
+                        f"no stable Citus {citus_major}.x tag found",
+                    )
+                )
+                continue
+            expected_minor = f"v{newest_stable.line}.x"
+            newest_in_list = (
+                max(stables, key=lambda tag: tag.release_tuple) if stables else None
+            )
+            stable_mismatch = newest_in_list is not None and (
+                newest_in_list.minor != newest_stable.minor
+                or newest_in_list.release_tuple > newest_stable.release_tuple
+            )
+            if prereleases or newest_in_list is None or stable_mismatch:
+                found_tags = [tag.tag for tag in prereleases]
+                if stable_mismatch:
+                    found_tags.append(newest_in_list.tag)
+                items.append(
+                    _drift(
+                        "the-process upgrade_from",
+                        f"upgrade_from tag for PostgreSQL {pg_major} "
+                        f"(Citus {citus_major}.x) on {branch}",
+                        where,
+                        f"stable {expected_minor} (newest: {newest_stable.tag})",
+                        ", ".join(found_tags),
+                        f"Update upgrade_from for PostgreSQL {pg_major} in "
+                        f"{where} so Citus {citus_major}.x uses stable tags "
+                        f"covering {expected_minor}",
+                    )
+                )
+    return items
+
+
+def check_the_process_upgrade_from(client, stable_by_major, the_process_cache):
+    """Verify upgrade_from covers the newest minor per listed Citus major."""
+    all_branches, load_items = _read_source(
+        "the-process upgrade_from",
+        _call_source,
+        "the-process branch list",
+        THE_PROCESS_REPO,
+        client.list_branches,
+        THE_PROCESS_REPO,
+    )
+    if load_items:
+        return load_items
+
+    line_branches = sorted(
+        (b for b in all_branches if THE_PROCESS_LINE_BRANCH_RE.match(b)),
+        key=_the_process_branch_sort_key,
+    )
+
+    items = []
+    for branch in line_branches:
+        already_loaded = branch in the_process_cache
+        line = _load_the_process_line(client, branch, the_process_cache)
+        where = f"{THE_PROCESS_REPO}@{branch}:versions.json"
+
+        if line.missing_file and branch != "master":
+            continue
+        if line.versions is None:
+            if not already_loaded:
+                reason = "versions.json not found" if line.missing_file else line.error
+                items.append(
+                    _cannot_check(
+                        "the-process upgrade_from",
+                        f"the-process versions on {branch}",
+                        where,
+                        reason,
+                    )
+                )
+            continue
+
+        if stable_by_major:
+            items.extend(
+                _check_upgrade_from_branch(branch, line.versions, stable_by_major)
+            )
+
+    return items
+
+
 def run_all_checks(client, citus_repo=CITUS_REPO, http_get=default_http_get):
     """Run all weekly release drift checks and return the list of DriftItem findings."""
     tag_info, items = _read_source("General", _load_citus_tags, client, citus_repo)
@@ -870,6 +1059,10 @@ def run_all_checks(client, citus_repo=CITUS_REPO, http_get=default_http_get):
     items.extend(
         check_docker(client, stable_tags, newest_stable, http_get, apt_packages)
     )
+    items.extend(check_tools_pins(client))
+    items.extend(
+        check_the_process_upgrade_from(client, stable_by_major, the_process_cache)
+    )
     return items
 
 
@@ -880,7 +1073,8 @@ def render_report(items):
 
     lines = [
         "Automated weekly check of Citus release versions across `citus`, "
-        "`the-process`, `packaging`, `docker`, packagecloud, PGXN, and Docker Hub.",
+        "`the-process`, `packaging`, `docker`, `tools`, packagecloud, PGXN, "
+        "and Docker Hub.",
         "",
         f"Guide: [{DRIFT_GUIDE_PATH}]({DRIFT_GUIDE_URL})",
         "",
