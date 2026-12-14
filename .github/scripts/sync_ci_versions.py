@@ -165,6 +165,18 @@ def _fetch_json(client, repo, file_path, ref):
     return json.loads(raw) if raw is not None else None
 
 
+def list_citus_branches(client, citus_repo):
+    """Return citus main and release-X.Y branches ordered main first, newest first."""
+    return sorted(
+        (
+            branch
+            for branch in client.list_branches(citus_repo)
+            if CITUS_SYNC_BRANCH_RE.match(branch)
+        ),
+        key=_branch_sort_key,
+    )
+
+
 def discover_sync_targets(client, citus_repo, dispatch, inspect_image=None):
     """Plan which Citus branches to update and verify required release images."""
     if dispatch["event_type"] == EVENT_BRANCH_SYNC:
@@ -205,14 +217,7 @@ def discover_sync_targets(client, citus_repo, dispatch, inspect_image=None):
         inspect_image=inspect_image,
     )
 
-    candidate_branches = sorted(
-        [
-            branch
-            for branch in client.list_branches(citus_repo)
-            if CITUS_SYNC_BRANCH_RE.match(branch)
-        ],
-        key=_branch_sort_key,
-    )
+    candidate_branches = list_citus_branches(client, citus_repo)
     security_prs = client.list_open_prs(citus_repo, SECURITY_SYNC_BRANCH)
     security_pr_bases = {pr["base"]["ref"] for pr in security_prs}
     security_config = (

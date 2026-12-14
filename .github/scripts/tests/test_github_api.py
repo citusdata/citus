@@ -47,6 +47,48 @@ class GitHubApiTests(unittest.TestCase):
             ["main", "release-14.0", "release-13.2"],
         )
 
+    def test_tag_exists_returns_false_on_404(self):
+        def fake_gh(args):
+            if args[-1].endswith("/v15.0.0"):
+                return 0, json.dumps({"ref": "refs/tags/v15.0.0"}), ""
+            return 1, "", "gh: Not Found (HTTP 404)\n"
+
+        client = github_api.GitHubClient(run_gh=fake_gh)
+
+        self.assertTrue(client.tag_exists("citusdata/docker", "v15.0.0"))
+        self.assertFalse(client.tag_exists("citusdata/docker", "v99.0.0"))
+
+    def test_list_open_issues_excludes_prs_and_filters_title_and_creator(self):
+        pages = [
+            [
+                {
+                    "number": 20,
+                    "title": "Weekly release drift report",
+                    "user": {"login": "github-actions[bot]"},
+                    "pull_request": {"url": "https://example.invalid/pr/20"},
+                },
+                {
+                    "number": 12,
+                    "title": "Weekly release drift report",
+                    "user": {"login": "external-user"},
+                },
+                {
+                    "number": 15,
+                    "title": "Weekly release drift report",
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ],
+            [{"number": 10, "title": "Unrelated issue", "user": {"login": "dev"}}],
+        ]
+        client = github_api.GitHubClient(run_gh=lambda _: (0, json.dumps(pages), ""))
+
+        matched = client.list_open_issues(
+            "citusdata/citus",
+            title="Weekly release drift report",
+            creator="github-actions[bot]",
+        )
+        self.assertEqual([item["number"] for item in matched], [15])
+
 
 if __name__ == "__main__":
     unittest.main()
