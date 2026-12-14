@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,21 +20,44 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import ci_versions  # noqa: E402
 import github_api  # noqa: E402
+import release_parsers  # noqa: E402
 import sync_ci_versions  # noqa: E402
 
 CITUS_REPO = "citusdata/citus"
 THE_PROCESS_REPO = sync_ci_versions.THE_PROCESS_REPO
+PACKAGING_REPO = "citusdata/packaging"
+DOCKER_REPO = "citusdata/docker"
 
 ISSUE_TITLE = "Weekly release drift report"
 CLOSE_COMMENT = "All release checks match. Closing this report."
 DRIFT_GUIDE_PATH = ".github/skills/citus-release-process/references/drift-report.md"
 DRIFT_GUIDE_URL = f"https://github.com/citusdata/citus/blob/main/{DRIFT_GUIDE_PATH}"
 
+# Copied from citusdata/tools packaging_automation/docker_release_policy.py (owner).
+APT_PACKAGES_INDEX_URL = (
+    "https://packagecloud.io/citusdata/community/debian/dists/trixie/"
+    "main/binary-amd64/Packages"
+)
+PGXN_CITUS_URL = "https://api.pgxn.org/dist/citus.json"
+DOCKER_HUB_TAG_URL = "https://hub.docker.com/v2/repositories/citusdata/citus/tags/{tag}"
+
 CATEGORY_ORDER = (
+    "General",
     "CI versions",
     "Devcontainer",
+    "Packages",
+    "PGXN",
+    "Docker",
 )
 
+DOCKERFILE_FROM_PG_RE = re.compile(
+    r"^FROM[ \t]+postgres:(?P<major>[0-9]+)(?:\.[0-9]+|(?:alpha|beta|rc)[0-9]+)",
+    re.MULTILINE,
+)
+README_PG_VERSION_RE = re.compile(
+    r"PostgreSQL ([0-9]+(?:\.[0-9]+|(?:alpha|beta|rc)[0-9]+))(?![0-9]|\.[0-9])"
+)
+CITUS_RELEASE_BRANCH_RE = re.compile(r"^release-(\d+)\.(\d+)$")
 RELEASE_SUFFIX_RE = re.compile(r"^-v([0-9a-f]{7,40})$")
 
 # Copied from citusdata/the-process .github/workflows/build-test-images.yml
@@ -44,6 +70,10 @@ THE_PROCESS_IMAGE_PATHS = (
     ".github/workflows/reusable-build-test-images.yml",
 )
 THE_PROCESS_IMAGE_PREFIX = "circleci/images/"
+
+
+class HttpFetchError(RuntimeError):
+    """Raised when a public HTTP endpoint cannot be read."""
 
 
 class _SourceError(RuntimeError):
@@ -75,6 +105,22 @@ class _TheProcessLine:
     versions: dict | None = None
     missing_file: bool = False
     error: str | None = None
+
+
+def default_http_get(url, timeout=30):
+    """Fetch a public HTTP URL and return (status_code, body_text) for 200 or 404."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "citus-weekly-release-drift"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return 404, ""
+        raise HttpFetchError(f"HTTP {exc.code} from {url}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise HttpFetchError(f"request to {url} failed: {exc}") from exc
 
 
 def _fix(step):
@@ -111,11 +157,28 @@ def _read_source(category, fn, *args):
         return None, [_cannot_check(category, exc.what, exc.where, exc.reason)]
 
 
-def _call_source(what, where, fn, *args, errors=(github_api.GitHubApiError,)):
+def _call_source(
+    what, where, fn, *args, errors=(github_api.GitHubApiError, HttpFetchError)
+):
     try:
         return fn(*args)
     except errors as exc:
         raise _SourceError(what, where, str(exc)) from exc
+
+
+def _require_repo_file(client, repo, path, ref, what):
+    where = f"{repo}@{ref}:{path}"
+    content = _call_source(what, where, client.fetch_file, repo, path, ref)
+    if content is None:
+        raise _SourceError(what, where, "file not found")
+    return content
+
+
+def _require_http_200(http_get, url, what):
+    status, body = _call_source(what, url, http_get, url)
+    if status != 200:
+        raise _SourceError(what, url, f"HTTP {status}")
+    return body
 
 
 def _touches_the_process_images(filenames):
@@ -444,14 +507,367 @@ def check_devcontainers(client, citus_repo, branch_configs):
     return items
 
 
-def run_all_checks(client, citus_repo=CITUS_REPO):
+def _load_citus_tags(client, citus_repo):
+    raw_tags = _call_source(
+        "Citus release tags", citus_repo, client.list_tags, citus_repo
+    )
+    stable_tags = []
+    stable_by_major = {}
+    for raw_tag in raw_tags:
+        parsed = release_parsers.parse_citus_tag(raw_tag)
+        if parsed is None or parsed.is_prerelease:
+            continue
+        stable_tags.append(parsed)
+        current = stable_by_major.get(parsed.major)
+        if current is None or parsed.release_tuple > current.release_tuple:
+            stable_by_major[parsed.major] = parsed
+    if not stable_by_major:
+        raise _SourceError(
+            "Citus release tags", citus_repo, "no stable vX.Y.Z tags found"
+        )
+    newest_stable = max(stable_by_major.values(), key=lambda tag: tag.release_tuple)
+    return stable_tags, stable_by_major, newest_stable
+
+
+def _supported_citus_majors(branch_configs):
+    """Return {major: sorted_pg_majors} for citus release branches with CI files."""
+    best_by_major = {}
+    for branch, config in branch_configs:
+        match = CITUS_RELEASE_BRANCH_RE.match(branch)
+        if not match:
+            continue
+        major, minor = int(match.group(1)), int(match.group(2))
+        pg_majors = sorted(config["postgres"], key=int)
+        if major not in best_by_major or minor > best_by_major[major][0]:
+            best_by_major[major] = (minor, pg_majors)
+    return {major: pg_majors for major, (_, pg_majors) in best_by_major.items()}
+
+
+def _fetch_apt_packages(http_get):
+    body = _require_http_200(
+        http_get, APT_PACKAGES_INDEX_URL, "Packagecloud Debian APT index"
+    )
+    packages = release_parsers.parse_apt_packages_index(body)
+    if not packages:
+        raise _SourceError(
+            "Packagecloud Debian APT index",
+            APT_PACKAGES_INDEX_URL,
+            "empty package index",
+        )
+    return packages
+
+
+# Package name and version format follow citusdata/packaging and citusdata/tools
+# (owners).
+def _package_revisions(apt_packages, pg_major, release_line, version):
+    pkg_name = f"postgresql-{pg_major}-citus-{release_line}"
+    rev_re = re.compile(rf"^{re.escape(version)}\.citus-([1-9]\d*)$")
+    return [
+        int(match.group(1))
+        for ver in apt_packages.get(pkg_name, ())
+        if (match := rev_re.match(ver))
+    ]
+
+
+def check_packages(branch_configs, stable_by_major, apt_packages):
+    """Verify newest stable release of each supported Citus major is on packagecloud."""
+    supported = _supported_citus_majors(branch_configs)
+    if not supported or not stable_by_major or apt_packages is None:
+        return []
+
+    items = []
+    for major in sorted(supported, reverse=True):
+        release = stable_by_major.get(major)
+        if release is None:
+            continue
+
+        missing = [
+            f"postgresql-{pg}-citus-{release.line}"
+            for pg in supported[major]
+            if not _package_revisions(
+                apt_packages, pg, release.line, release.base_version
+            )
+        ]
+        if missing:
+            items.append(
+                _drift(
+                    "Packages",
+                    f"Packagecloud packages for Citus {release.base_version}",
+                    APT_PACKAGES_INDEX_URL,
+                    f"{', '.join(missing)} at {release.base_version}.citus-*",
+                    "missing from Debian trixie APT index",
+                    f"Run citus-release.yml on {PACKAGING_REPO}@develop for "
+                    f"{release.tag} and check packagecloud uploads",
+                )
+            )
+
+    return items
+
+
+def _check_pgxn_version(newest_stable, http_get):
+    body = _require_http_200(http_get, PGXN_CITUS_URL, "PGXN Citus version")
+    data = _call_source(
+        "PGXN Citus version",
+        PGXN_CITUS_URL,
+        json.loads,
+        body,
+        errors=(json.JSONDecodeError,),
+    )
+    pgxn_version = data.get("version") if isinstance(data, dict) else None
+    if not isinstance(pgxn_version, str) or not pgxn_version:
+        raise _SourceError(
+            "PGXN Citus version", PGXN_CITUS_URL, "missing version field"
+        )
+    if pgxn_version == newest_stable.base_version:
+        return []
+    return [
+        _drift(
+            "PGXN",
+            "PGXN Citus version",
+            PGXN_CITUS_URL,
+            newest_stable.base_version,
+            pgxn_version,
+            f"Run citus-release.yml on {PACKAGING_REPO}@develop for "
+            f"{newest_stable.tag} and merge the pgxn-citus PR",
+        )
+    ]
+
+
+def check_pgxn(newest_stable, http_get):
+    """Verify PGXN's current Citus version matches the newest stable release."""
+    if newest_stable is None:
+        return []
+    return _capture_source("PGXN", _check_pgxn_version, newest_stable, http_get)
+
+
+# Copied from citusdata/tools packaging_automation/docker_release_policy.py
+# decide_docker_release (owner). If only tools changes this policy, this check
+# under-reports and never false-alarms.
+def _check_docker_version_rule(docker_tag, stable_tags, newest_stable):
+    where = f"{DOCKER_REPO}@master:Dockerfile"
+    if newest_stable.major > docker_tag.major:
+        return [
+            _drift(
+                "Docker",
+                "Docker Citus major line",
+                where,
+                f"Citus {newest_stable.major}.x ({newest_stable.base_version}); "
+                "needs a manual Docker PR",
+                docker_tag.version,
+                f"Open a manual PR in {DOCKER_REPO} using "
+                f"update_docker --prj_ver {newest_stable.base_version} --exec_path DIR",
+            )
+        ]
+
+    same_major_minors = [
+        tag for tag in stable_tags if tag.major == docker_tag.major and tag.patch == 0
+    ]
+    if not same_major_minors:
+        return []
+
+    newest_minor = max(same_major_minors, key=lambda tag: tag.release_tuple)
+    if docker_tag.sort_key < newest_minor.sort_key:
+        return [
+            _drift(
+                "Docker",
+                "Docker Citus minor version",
+                where,
+                newest_minor.base_version,
+                docker_tag.version,
+                f"Run citus-release.yml on {PACKAGING_REPO}@develop for "
+                f"{newest_minor.tag} or update {DOCKER_REPO}",
+            )
+        ]
+    return []
+
+
+def _load_docker_release(client):
+    dockerfile_text = _require_repo_file(
+        client, DOCKER_REPO, "Dockerfile", "master", "Docker Dockerfile"
+    )
+    docker_version, docker_revision = _call_source(
+        "Docker Dockerfile",
+        f"{DOCKER_REPO}@master:Dockerfile",
+        release_parsers.parse_dockerfile_release,
+        dockerfile_text,
+        errors=(ValueError,),
+    )
+    return dockerfile_text, docker_version, docker_revision
+
+
+def _check_docker_hub_tag(http_get, docker_version):
+    hub_url = DOCKER_HUB_TAG_URL.format(tag=docker_version)
+    status, _ = _call_source("Docker Hub image tag", hub_url, http_get, hub_url)
+    if status == 404:
+        return [
+            _drift(
+                "Docker",
+                "Docker Hub image tag",
+                hub_url,
+                f"citusdata/citus:{docker_version}",
+                "tag not found on Docker Hub (HTTP 404)",
+                f"Run publish_docker_images_on_manual.yml on {DOCKER_REPO} "
+                f"for tag v{docker_version}",
+            )
+        ]
+    if status != 200:
+        raise _SourceError("Docker Hub image tag", hub_url, f"HTTP {status}")
+    return []
+
+
+def _check_docker_git_tag(client, docker_version):
+    expected_git_tag = f"v{docker_version}"
+    has_git_tag = _call_source(
+        "Docker git tag", DOCKER_REPO, client.tag_exists, DOCKER_REPO, expected_git_tag
+    )
+    if has_git_tag:
+        return []
+    return [
+        _drift(
+            "Docker",
+            "Docker git tag",
+            DOCKER_REPO,
+            f"git tag {expected_git_tag}",
+            "tag not found",
+            f"Tag the release commit as {expected_git_tag} in "
+            f"{DOCKER_REPO} or re-run publish_docker_images_on_push.yml",
+        )
+    ]
+
+
+def _check_docker_readme_pg(client, default_pg_major):
+    pkgvars_text = _require_repo_file(
+        client, DOCKER_REPO, "pkgvars", "master", "Docker pkgvars"
+    )
+    expected_pg = release_parsers.parse_pkgvars_text(pkgvars_text).get(
+        f"postgres_{default_pg_major}_version"
+    )
+    if not expected_pg:
+        raise _SourceError(
+            "Docker pkgvars default PostgreSQL version",
+            f"{DOCKER_REPO}@master:pkgvars",
+            f"postgres_{default_pg_major}_version not found",
+        )
+
+    readme_text = _require_repo_file(
+        client, DOCKER_REPO, "README.md", "master", "Docker README.md"
+    )
+    found_versions = README_PG_VERSION_RE.findall(readme_text)
+    if not found_versions:
+        raise _SourceError(
+            "Docker README default PostgreSQL version",
+            f"{DOCKER_REPO}@master:README.md",
+            "no PostgreSQL minor version found in README.md",
+        )
+    mismatched = sorted({ver for ver in found_versions if ver != expected_pg})
+    if not mismatched:
+        return []
+    return [
+        _drift(
+            "Docker",
+            "Docker README default PostgreSQL version",
+            f"{DOCKER_REPO}@master:README.md",
+            f"PostgreSQL {expected_pg} "
+            f"(from pkgvars postgres_{default_pg_major}_version)",
+            ", ".join(f"PostgreSQL {ver}" for ver in mismatched),
+            f"Update the default PostgreSQL version in {DOCKER_REPO}@master:"
+            f"README.md to {expected_pg}",
+        )
+    ]
+
+
+def _check_docker_package_revision(
+    docker_tag, docker_revision, default_pg_major, apt_packages
+):
+    if apt_packages is None:
+        return []
+    published = _package_revisions(
+        apt_packages, default_pg_major, docker_tag.line, docker_tag.version
+    )
+    if not published or docker_revision >= max(published):
+        return []
+    latest_rev = max(published)
+    return [
+        _drift(
+            "Docker",
+            "Docker Citus package revision",
+            f"{DOCKER_REPO}@master:Dockerfile",
+            f"{docker_tag.version}.citus-{latest_rev}",
+            f"{docker_tag.version}.citus-{docker_revision}",
+            f"Run update_version.yml on {DOCKER_REPO}@master for "
+            f"v{docker_tag.version} with package_revision={latest_rev}",
+        )
+    ]
+
+
+def check_docker(client, stable_tags, newest_stable, http_get, apt_packages=None):
+    """Check Docker version, package revision, Docker Hub, git tag, and README PG."""
+    loaded, load_items = _read_source("Docker", _load_docker_release, client)
+    if load_items:
+        return load_items
+
+    dockerfile_text, docker_version, docker_revision = loaded
+    docker_tag = release_parsers.parse_citus_tag(f"v{docker_version}")
+    items = []
+
+    if newest_stable is not None:
+        items.extend(_check_docker_version_rule(docker_tag, stable_tags, newest_stable))
+    items.extend(
+        _capture_source("Docker", _check_docker_hub_tag, http_get, docker_version)
+    )
+    items.extend(
+        _capture_source("Docker", _check_docker_git_tag, client, docker_version)
+    )
+
+    from_match = DOCKERFILE_FROM_PG_RE.search(dockerfile_text)
+    if not from_match:
+        items.append(
+            _cannot_check(
+                "Docker",
+                "Docker default PostgreSQL major",
+                f"{DOCKER_REPO}@master:Dockerfile",
+                "could not find FROM postgres:<version>",
+            )
+        )
+    else:
+        default_pg_major = from_match.group("major")
+        items.extend(
+            _check_docker_package_revision(
+                docker_tag, docker_revision, default_pg_major, apt_packages
+            )
+        )
+        items.extend(
+            _capture_source("Docker", _check_docker_readme_pg, client, default_pg_major)
+        )
+
+    return items
+
+
+def run_all_checks(client, citus_repo=CITUS_REPO, http_get=default_http_get):
     """Run all weekly release drift checks and return the list of DriftItem findings."""
-    branch_configs, items = discover_citus_branch_configs(client, citus_repo)
+    tag_info, items = _read_source("General", _load_citus_tags, client, citus_repo)
+    stable_tags, stable_by_major, newest_stable = tag_info or ([], {}, None)
+
+    branch_configs, discovery_items = discover_citus_branch_configs(client, citus_repo)
+    items.extend(discovery_items)
+
+    apt_packages = None
+    if stable_by_major:
+        apt_packages, apt_items = _read_source(
+            "Packages", _fetch_apt_packages, http_get
+        )
+        items.extend(apt_items)
+
     the_process_cache = {}
     items.extend(
         check_ci_versions(client, citus_repo, branch_configs, the_process_cache)
     )
     items.extend(check_devcontainers(client, citus_repo, branch_configs))
+    items.extend(check_packages(branch_configs, stable_by_major, apt_packages))
+    items.extend(check_pgxn(newest_stable, http_get))
+    items.extend(
+        check_docker(client, stable_tags, newest_stable, http_get, apt_packages)
+    )
     return items
 
 
@@ -461,8 +877,8 @@ def render_report(items):
     unreadable_count = sum(1 for item in items if item.could_not_check)
 
     lines = [
-        "Automated weekly check of Citus release versions across `citus` and "
-        "`the-process`.",
+        "Automated weekly check of Citus release versions across `citus`, "
+        "`the-process`, `packaging`, `docker`, packagecloud, PGXN, and Docker Hub.",
         "",
         f"Guide: [{DRIFT_GUIDE_PATH}]({DRIFT_GUIDE_URL})",
         "",

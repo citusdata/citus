@@ -1,11 +1,14 @@
 """Scenario tests for the weekly release drift check."""
 
+import http.client
 import io
 import json
 import sys
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
@@ -36,6 +39,10 @@ class FakeDriftClient:
         self.branch_heads = {
             ("citusdata/the-process", "master"): SHA_MASTER,
             ("citusdata/the-process", "release-14"): SHA_R14,
+        }
+        self.tags = {
+            "citusdata/citus": ["v15.0.0", "v14.4.0", "v14.4.1", "v15.0.0_rc1"],
+            "citusdata/docker": ["v15.0.0"],
         }
         self.files = {
             ("citusdata/citus", ".github/ci-versions.json", "main"): json.dumps(
@@ -109,6 +116,17 @@ class FakeDriftClient:
                     "style_checker_tools_version": "0.8.33",
                 }
             ),
+            ("citusdata/docker", "Dockerfile", "master"): (
+                "FROM postgres:18.7\n"
+                "ARG VERSION=15.0.0\n"
+                "ENV CITUS_VERSION=${VERSION}.citus-1\n"
+            ),
+            ("citusdata/docker", "pkgvars", "master"): (
+                "postgres_18_version=18.7\npostgres_17_version=17.12\n"
+            ),
+            ("citusdata/docker", "README.md", "master"): (
+                "By default uses PostgreSQL 18.7.\n"
+            ),
         }
         self.compares = {}
         self.file_errors = {}
@@ -120,6 +138,12 @@ class FakeDriftClient:
 
     def list_branches(self, repo):
         return list(self.branches[repo])
+
+    def list_tags(self, repo):
+        return list(self.tags[repo])
+
+    def tag_exists(self, repo, tag_name):
+        return tag_name in self.tags.get(repo, [])
 
     def get_branch_head_sha(self, repo, branch):
         return self.branch_heads.get((repo, branch))
@@ -169,9 +193,53 @@ class FakeDriftClient:
         return {"number": issue_number, "state": "closed"}
 
 
+class FakeHttp:
+    """In-memory HTTP stub for packagecloud, PGXN, and Docker Hub."""
+
+    def __init__(self):
+        self.responses = {
+            drift.APT_PACKAGES_INDEX_URL: (
+                200,
+                "\n".join(
+                    [
+                        "Package: postgresql-17-citus-15.0",
+                        "Version: 15.0.0.citus-1",
+                        "",
+                        "Package: postgresql-18-citus-15.0",
+                        "Version: 15.0.0.citus-1",
+                        "",
+                        "Package: postgresql-19-citus-15.0",
+                        "Version: 15.0.0.citus-1",
+                        "",
+                        "Package: postgresql-16-citus-14.4",
+                        "Version: 14.4.1.citus-1",
+                        "",
+                        "Package: postgresql-17-citus-14.4",
+                        "Version: 14.4.1.citus-1",
+                        "",
+                        "Package: postgresql-18-citus-14.4",
+                        "Version: 14.4.1.citus-1",
+                        "",
+                    ]
+                ),
+            ),
+            drift.PGXN_CITUS_URL: (200, json.dumps({"version": "15.0.0"})),
+            drift.DOCKER_HUB_TAG_URL.format(tag="15.0.0"): (200, '{"name": "15.0.0"}'),
+        }
+
+    def __call__(self, url):
+        value = self.responses.get(url)
+        if value is None:
+            return 404, ""
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
 class WeeklyReleaseDriftTests(unittest.TestCase):
     def test_all_clear_closes_existing_open_issue_with_comment(self):
         client = FakeDriftClient()
+        http = FakeHttp()
         client.open_issues.append(
             {
                 "number": 42,
@@ -181,7 +249,7 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
             }
         )
 
-        items = drift.run_all_checks(client)
+        items = drift.run_all_checks(client, http_get=http)
         self.assertEqual(items, [])
 
         result = drift.sync_drift_issue(
@@ -193,18 +261,13 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
 
     def test_one_item_behind_opens_issue_and_second_run_updates_same_issue(self):
         client = FakeDriftClient()
-        main_cfg = json.loads(
-            client.files[("citusdata/citus", ".github/ci-versions.json", "main")]
-        )
-        main_cfg["style_checker_tools_version"] = "0.8.32"
-        client.files[("citusdata/citus", ".github/ci-versions.json", "main")] = (
-            json.dumps(main_cfg)
-        )
+        http = FakeHttp()
+        http.responses[drift.PGXN_CITUS_URL] = (200, json.dumps({"version": "14.4.1"}))
 
-        items = drift.run_all_checks(client)
+        items = drift.run_all_checks(client, http_get=http)
         self.assertEqual(len(items), 1)
         self.assertFalse(items[0].could_not_check)
-        self.assertEqual(items[0].category, "CI versions")
+        self.assertEqual(items[0].category, "PGXN")
 
         first = drift.sync_drift_issue(client, "citusdata/citus", items)
         self.assertEqual(first["action"], "opened")
@@ -214,8 +277,8 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
             ".github/skills/citus-release-process/references/drift-report.md",
             client.created_issues[0]["body"],
         )
-        self.assertIn("0.8.33", client.created_issues[0]["body"])
-        self.assertIn("0.8.32", client.created_issues[0]["body"])
+        self.assertIn("15.0.0", client.created_issues[0]["body"])
+        self.assertIn("14.4.1", client.created_issues[0]["body"])
 
         # A second run with an additional drift item updates the same open issue.
         client.files[("citusdata/citus", ".devcontainer/Dockerfile", "main")] = (
@@ -223,7 +286,7 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
             "RUN MAKEFLAGS='-j' pgenv build 18.3\n"
             "RUN pgenv switch 18.3\n"
         )
-        items_second = drift.run_all_checks(client)
+        items_second = drift.run_all_checks(client, http_get=http)
         second = drift.sync_drift_issue(client, "citusdata/citus", items_second)
         self.assertEqual(second["action"], "updated")
         self.assertEqual(second["issue_number"], first["issue_number"])
@@ -233,19 +296,21 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
 
     def test_unreachable_source_reports_could_not_check(self):
         client = FakeDriftClient()
-        client.file_errors[("citusdata/citus", ".devcontainer/Dockerfile", "main")] = (
-            "HTTP 503 Service Unavailable"
+        http = FakeHttp()
+        http.responses[drift.PGXN_CITUS_URL] = drift.HttpFetchError(
+            "HTTP 503 from https://api.pgxn.org/dist/citus.json"
         )
 
-        items = drift.run_all_checks(client)
+        items = drift.run_all_checks(client, http_get=http)
         self.assertEqual(len(items), 1)
         self.assertTrue(items[0].could_not_check)
         body = drift.render_report(items)
         self.assertIn("could not check", body)
-        self.assertIn("Devcontainer on main", body)
+        self.assertIn("PGXN Citus version", body)
 
     def test_dev_image_suffix_and_ci_version_drift_are_flagged(self):
         client = FakeDriftClient()
+        http = FakeHttp()
         main_cfg = json.loads(
             client.files[("citusdata/citus", ".github/ci-versions.json", "main")]
         )
@@ -255,13 +320,14 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
             json.dumps(main_cfg)
         )
 
-        items = drift.run_all_checks(client)
+        items = drift.run_all_checks(client, http_get=http)
         self.assertEqual(len(items), 2)
         self.assertTrue(all(not item.could_not_check for item in items))
         self.assertEqual({item.found for item in items}, {"-dev-68a2654", "0.8.32"})
 
     def test_the_process_docs_only_commit_ignored_while_image_commit_flagged(self):
         client = FakeDriftClient()
+        http = FakeHttp()
         client.branch_heads[("citusdata/the-process", "master")] = SHA_MASTER_NEWER
         client.files[("citusdata/the-process", "versions.json", SHA_MASTER_NEWER)] = (
             client.files[("citusdata/the-process", "versions.json", SHA_MASTER)]
@@ -271,7 +337,7 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
             "status": "ahead",
             "files": ["README.md"],
         }
-        self.assertEqual(drift.run_all_checks(client), [])
+        self.assertEqual(drift.run_all_checks(client, http_get=http), [])
 
         for changed_path in (
             "circleci/images/extbuilder/Dockerfile",
@@ -284,7 +350,7 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
                     "status": "ahead",
                     "files": [changed_path],
                 }
-                items = drift.run_all_checks(client)
+                items = drift.run_all_checks(client, http_get=http)
                 self.assertEqual(len(items), 2)
                 self.assertTrue(all(not item.could_not_check for item in items))
                 self.assertEqual(
@@ -300,27 +366,140 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
 
     def test_devcontainer_drift_is_flagged(self):
         client = FakeDriftClient()
+        http = FakeHttp()
         client.files[("citusdata/citus", ".devcontainer/Dockerfile", "main")] = (
             "RUN MAKEFLAGS='-j' pgenv build 17.7\n"
             "RUN MAKEFLAGS='-j' pgenv build 18.3\n"
             "RUN pgenv switch 18.3\n"
         )
 
-        items = drift.run_all_checks(client)
+        items = drift.run_all_checks(client, http_get=http)
         self.assertEqual(len(items), 1)
         self.assertFalse(items[0].could_not_check)
         self.assertEqual(items[0].category, "Devcontainer")
         self.assertIn("18.7", items[0].expected)
         self.assertIn("18.3", items[0].found)
 
+    def test_missing_patch_from_docker_is_not_flagged(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        client.tags["citusdata/citus"].append("v15.0.1")
+        http.responses[drift.PGXN_CITUS_URL] = (200, json.dumps({"version": "15.0.1"}))
+        http.responses[drift.APT_PACKAGES_INDEX_URL] = (
+            200,
+            http.responses[drift.APT_PACKAGES_INDEX_URL][1]
+            + "\nPackage: postgresql-17-citus-15.0\nVersion: 15.0.1.citus-1\n"
+            + "\nPackage: postgresql-18-citus-15.0\nVersion: 15.0.1.citus-1\n"
+            + "\nPackage: postgresql-19-citus-15.0\nVersion: 15.0.1.citus-1\n",
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(items, [])
+
+    def test_newer_major_is_flagged_as_manual_docker_pr(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        client.files[("citusdata/docker", "Dockerfile", "master")] = (
+            "FROM postgres:18.7\n"
+            "ARG VERSION=14.4.0\n"
+            "ENV CITUS_VERSION=${VERSION}.citus-1\n"
+        )
+        client.tags["citusdata/docker"] = ["v14.4.0"]
+        http.responses[drift.DOCKER_HUB_TAG_URL.format(tag="14.4.0")] = (
+            200,
+            '{"name": "14.4.0"}',
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].could_not_check)
+        self.assertEqual(items[0].category, "Docker")
+        self.assertIn("needs a manual Docker PR", items[0].expected)
+
+    def test_docker_minor_revision_hub_tag_git_tag_and_readme_drift(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        client.tags["citusdata/citus"].append("v15.1.0")
+        client.tags["citusdata/docker"] = []
+        client.files[("citusdata/docker", "README.md", "master")] = (
+            "By default uses PostgreSQL 18.6.\n"
+        )
+        http.responses[drift.PGXN_CITUS_URL] = (200, json.dumps({"version": "15.1.0"}))
+        http.responses[drift.DOCKER_HUB_TAG_URL.format(tag="15.0.0")] = (404, "")
+        http.responses[drift.APT_PACKAGES_INDEX_URL] = (
+            200,
+            http.responses[drift.APT_PACKAGES_INDEX_URL][1]
+            + "\nPackage: postgresql-18-citus-15.0\nVersion: 15.0.0.citus-2\n"
+            + "\nPackage: postgresql-17-citus-15.1\nVersion: 15.1.0.citus-1\n"
+            + "\nPackage: postgresql-18-citus-15.1\nVersion: 15.1.0.citus-1\n"
+            + "\nPackage: postgresql-19-citus-15.1\nVersion: 15.1.0.citus-1\n",
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(len(items), 5)
+        self.assertTrue(all(not item.could_not_check for item in items))
+        whats = {item.what for item in items}
+        self.assertEqual(
+            whats,
+            {
+                "Docker Citus minor version",
+                "Docker Citus package revision",
+                "Docker Hub image tag",
+                "Docker git tag",
+                "Docker README default PostgreSQL version",
+            },
+        )
+
+    def test_missing_packagecloud_package_is_flagged(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        http.responses[drift.APT_PACKAGES_INDEX_URL] = (
+            200,
+            "\n".join(
+                [
+                    "Package: postgresql-17-citus-15.0",
+                    "Version: 15.0.0.citus-1",
+                    "",
+                    "Package: postgresql-18-citus-15.0",
+                    "Version: 15.0.0.citus-1",
+                    "",
+                    "Package: postgresql-19-citus-15.0",
+                    "Version: 15.0.0.citus-1",
+                    "",
+                    "Package: postgresql-16-citus-14.4",
+                    "Version: 14.4.0.citus-1",
+                    "",
+                ]
+            ),
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].could_not_check)
+        self.assertEqual(items[0].category, "Packages")
+        self.assertIn("14.4.1", items[0].what)
+
+    def test_default_http_get_returns_404_and_wraps_transport_errors(self):
+        err_404 = urllib.error.HTTPError("https://x", 404, "Not Found", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err_404):
+            self.assertEqual(drift.default_http_get("https://x"), (404, ""))
+
+        err_500 = urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err_500):
+            with self.assertRaises(drift.HttpFetchError):
+                drift.default_http_get("https://x")
+
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"part")
+        ):
+            with self.assertRaises(drift.HttpFetchError):
+                drift.default_http_get("https://x")
+
     def test_dry_run_prints_report_without_mutating_issues(self):
         client = FakeDriftClient()
-        client.files[("citusdata/citus", ".devcontainer/Dockerfile", "main")] = (
-            "RUN MAKEFLAGS='-j' pgenv build 17.7\n"
-            "RUN MAKEFLAGS='-j' pgenv build 18.3\n"
-            "RUN pgenv switch 18.3\n"
-        )
-        items = drift.run_all_checks(client)
+        http = FakeHttp()
+        http.responses[drift.PGXN_CITUS_URL] = (200, json.dumps({"version": "14.4.1"}))
+        items = drift.run_all_checks(client, http_get=http)
         self.assertEqual(len(items), 1)
         self.assertFalse(items[0].could_not_check)
 
@@ -334,7 +513,7 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
         self.assertEqual(client.created_issues, [])
         self.assertEqual(client.updated_issues, [])
         self.assertIn(drift.ISSUE_TITLE, buf.getvalue())
-        self.assertIn("Devcontainer", buf.getvalue())
+        self.assertIn("PGXN", buf.getvalue())
 
 
 if __name__ == "__main__":
