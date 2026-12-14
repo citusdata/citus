@@ -1436,9 +1436,9 @@ UpdateStripeMetadataRow(uint64 storageId, uint64 stripeId, uint64 fileOffset,
 	bool indexOk = OidIsValid(indexId);
 
 	void *state;
-	HeapTuple tuple;
+	HeapTuple oldTuple;
 	systable_inplace_update_begin(columnarStripes, indexId, indexOk, NULL,
-								  2, scanKey, &tuple, &state);
+								  2, scanKey, &oldTuple, &state);
 
 	static bool loggedSlowMetadataAccessWarning = false;
 	if (!indexOk && !loggedSlowMetadataAccessWarning)
@@ -1447,7 +1447,7 @@ UpdateStripeMetadataRow(uint64 storageId, uint64 stripeId, uint64 fileOffset,
 		loggedSlowMetadataAccessWarning = true;
 	}
 
-	if (!HeapTupleIsValid(tuple))
+	if (!HeapTupleIsValid(oldTuple))
 	{
 		ereport(ERROR, (errmsg("attempted to modify an unexpected stripe, "
 							   "columnar storage with id=" UINT64_FORMAT
@@ -1474,20 +1474,20 @@ UpdateStripeMetadataRow(uint64 storageId, uint64 stripeId, uint64 fileOffset,
 	newValues[Anum_columnar_stripe_row_count - 1] = UInt64GetDatum(rowCount);
 	newValues[Anum_columnar_stripe_chunk_count - 1] = Int32GetDatum(chunkCount);
 
+	HeapTuple tuple = heap_modify_tuple(oldTuple,
+										tupleDescriptor,
+										newValues,
+										newNulls,
+										update);
+
+	systable_inplace_update_finish(state, tuple);
+
 	/*
 	 * Read MVCC state from the original heap tuple. heap_modify_tuple returns
 	 * a new tuple whose header contains Datum fields, not valid MVCC fields.
 	 */
 	StripeMetadata *modifiedStripeMetadata = BuildStripeMetadata(columnarStripes,
-																 tuple);
-
-	tuple = heap_modify_tuple(tuple,
-							  tupleDescriptor,
-							  newValues,
-							  newNulls,
-							  update);
-
-	systable_inplace_update_finish(state, tuple);
+																 oldTuple);
 
 	modifiedStripeMetadata->fileOffset = fileOffset;
 	modifiedStripeMetadata->dataLength = dataLength;
@@ -1498,6 +1498,7 @@ UpdateStripeMetadataRow(uint64 storageId, uint64 stripeId, uint64 fileOffset,
 	CommandCounterIncrement();
 
 	heap_freetuple(tuple);
+	heap_freetuple(oldTuple);
 	table_close(columnarStripes, AccessShareLock);
 
 	pfree(newValues);
