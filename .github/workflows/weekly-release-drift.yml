@@ -1,0 +1,38 @@
+name: Weekly release drift check
+
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the report without opening, updating, or closing an issue
+        type: boolean
+        default: false
+
+concurrency:
+  group: weekly-release-drift
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  check-drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - name: Check release drift
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CITUS_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: python3 .github/scripts/check_release_drift.py
