@@ -4,6 +4,39 @@ This guide covers updating PostgreSQL minor versions and CI container images in 
 
 Agents: follow the rules in [SKILL.md](../SKILL.md) (ask the user before starting any build or sync workflow or pushing commits, and never move or delete a published git tag).
 
+## PostgreSQL minor release checklist
+
+Follow these steps in order when updating a PostgreSQL minor version (for example `18.7` to `18.8`) across the Citus repositories:
+
+1. **`citusdata/the-process` (every matching branch)**: find every branch (`master` and each `release-*` branch) whose root version file `versions.json` (read by the CI image build workflow `.github/workflows/build-test-images.yml`) lists that PostgreSQL major. List branches and inspect `versions.json` on each one:
+
+   ```bash
+   for branch in $(
+     gh api --paginate repos/citusdata/the-process/branches --jq '.[].name' \
+       | grep -E '^(master|release-[0-9]+(\.[0-9]+)?)$'
+   ); do
+     if body=$(
+       gh api -H "Accept: application/vnd.github.raw+json" \
+         "repos/citusdata/the-process/contents/versions.json?ref=${branch}" 2>/dev/null
+     ); then
+       echo "=== ${branch} ==="
+       printf '%s\n' "${body}"
+     fi
+   done
+   ```
+
+   Open one PR per matching branch updating `versions.json`, validate each file locally with the `the-process` validator script `python3 .github/scripts/versions.py validate versions.json`, and merge.
+
+2. **`citusdata/citus` (automatic sync PRs, before Docker)**: after each `the-process` PR merges, `build-test-images.yml` publishes new CI images and triggers the sync workflow `.github/workflows/sync-ci-versions.yml` in `citusdata/citus`. Review and merge the `automation/ci-versions-<citus-branch>` PR opened for every `citus` branch (`main` and `release-X.Y`) whose `.github/ci-versions.json` (read by Citus CI workflows) follows that `the-process` line. Each sync PR updates `.github/ci-versions.json` and the `pgenv` PostgreSQL installer lines in `.devcontainer/Dockerfile` (the Citus devcontainer setup file). Wait for the full Citus test suite on each sync PR before updating `citusdata/docker`.
+   - If a sync PR shows a real break that needs a Citus code change, push the fix onto the open sync PR (see [Pushing fixes onto an open sync PR](#pushing-fixes-onto-an-open-sync-pr)), and ship it as a normal Citus patch release (see [release.md](release.md)).
+   - If the new minor breaks the Citus version currently shipped by `citusdata/docker` (on Docker's current Citus major, so a patch release such as `15.0.1` is needed), do not bump the PostgreSQL version file `pkgvars` in `citusdata/docker` to that minor until the patch packages exist on packagecloud, otherwise the moving Docker images (`latest`, `alpine`, `postgres_NN`) would ship the new PostgreSQL minor with the broken Citus. Ship them together: run the Docker update workflow `.github/workflows/update_version.yml` for the patch tag with `force_docker=true` (patches are skipped by default; see [docker.md#updating-docker-for-a-citus-release-or-forcing-a-patch](docker.md#updating-docker-for-a-citus-release-or-forcing-a-patch)), and bump `pkgvars`, update `README.md` if bumping Docker's default major, and re-render in the same or the following Docker PR.
+
+3. **`citusdata/docker` (`master`, one PR)**: once Citus CI passes on the new minor (and any needed Citus patch packages are live) and the official Docker Hub `postgres:<X.Y>` image exists (plus `postgres:<X.Y>-alpine` when bumping Docker's default PostgreSQL major), update `pkgvars` (read by the Dockerfile render script), update the default PostgreSQL minor mentions in `README.md` if that major is Docker's default, and re-render the generated Dockerfiles using the `update_docker` script from `citusdata/tools` with `--render_only` in one PR (see [docker.md#updating-postgresql-minor-versions-in-docker](docker.md#updating-postgresql-minor-versions-in-docker)). Docker's Debian images install the existing Citus package on top of the new `postgres:<X.Y>` base, and the Alpine image builds the existing Citus release source tag on top of `postgres:<X.Y>-alpine`.
+
+4. **`citusdata/packaging` and `citusdata/tools` (no changes needed)**: Citus OS packages are built per PostgreSQL major, not per minor. On `citusdata/packaging` (`all-citus`), the Debian control template `debian/control.in` produces `postgresql-<major>-citus` packages (suffixed with Citus `<X.Y>` for releases, such as `postgresql-18-citus-15.0`) depending on `postgresql-<major>`, the PostgreSQL version list `debian/pgversions` is overwritten at build time from the PostgreSQL compatibility file `postgres-matrix.yml` with majors only, the RPM spec file `citus.spec` uses majors only, and neither Citus package builds in `citusdata/packaging` nor release scripts in `citusdata/tools` pin any PostgreSQL minor version. PostgreSQL keeps its extension binary interface stable within a major, so a Citus build for `18.x` loads into any `18.x`. In the rare case that a PostgreSQL minor breaks the extension binary interface, publish a new Citus package revision instead (see [release.md#packaging-content-fix-after-packages-were-uploaded](release.md#packaging-content-fix-after-packages-were-uploaded)).
+
+5. **Monday drift report check**: the weekly report script `.github/scripts/check_release_drift.py` (run by `.github/workflows/weekly-release-drift.yml` on `citusdata/citus` `main`; see [drift-report.md](drift-report.md)) flags missed `citus` sync PRs (`.github/ci-versions.json` behind `versions.json` on its `the-process` branch), `.devcontainer/Dockerfile` `pgenv` lines that do not match `.github/ci-versions.json`, and `citusdata/docker` `README.md` default PostgreSQL mentions that do not match `citusdata/docker` `pkgvars`. It does not check whether `the-process` `versions.json` or `citusdata/docker` `pkgvars` itself was bumped to a new upstream PostgreSQL minor, so confirm steps 1 and 3 directly.
+
 ## Files and ownership
 
 - `versions.json` at the root of each branch in `citusdata/the-process` (such as `master`, `release-14`, `release-13`, `release-12`) is the source of truth for that line's CI container images. The image build workflow `.github/workflows/build-test-images.yml` and its helper script `.github/scripts/versions.py` in `the-process` read it.
@@ -23,12 +56,12 @@ Agents: follow the rules in [SKILL.md](../SKILL.md) (ask the user before startin
 
 ## Normal PostgreSQL minor bump or style checker update
 
-1. Open a PR against the target branch in `citusdata/the-process` updating `versions.json`. Validate it locally with `python3 .github/scripts/versions.py validate versions.json`.
+1. For a PostgreSQL minor bump, find every branch in `citusdata/the-process` (`master` and each `release-*` branch) whose `versions.json` lists that PostgreSQL major (see [PostgreSQL minor release checklist](#postgresql-minor-release-checklist)) and open one PR per matching branch. For a style checker update, open a PR against each branch whose `style_checker_tools_version` is changing. Validate each edited file locally with `python3 .github/scripts/versions.py validate versions.json`.
 2. When the PR merges, `build-test-images.yml` builds and pushes the CI images to GitHub Container Registry (`ghcr.io/citusdata/`) with suffix `-v<first 7 chars of the-process SHA>` and sends the `citus-ci-images-ready` repository dispatch event to `citusdata/citus`.
 3. In `citusdata/citus`, the version sync workflow `.github/workflows/sync-ci-versions.yml` (backed by `.github/scripts/sync_ci_versions.py`) finds every `citus` branch (`main` and `release-X.Y`) whose `.github/ci-versions.json` sets `the_process_branch` to that line. It verifies every required image exists in `ghcr.io/citusdata/`, refuses to move `the_process_sha` backwards, refuses changes to the set of PostgreSQL majors, and opens or updates one PR on branch `automation/ci-versions-<citus-branch>` updating `.github/ci-versions.json` and the PostgreSQL `pgenv` lines in `.devcontainer/Dockerfile`.
 4. Review CI on each sync PR and merge it.
 
-Docker's PostgreSQL minor versions are stored separately in `citusdata/docker` `pkgvars`; see [docker.md](docker.md).
+For the full cross-repository PostgreSQL minor sequence including `citusdata/docker`, see [PostgreSQL minor release checklist](#postgresql-minor-release-checklist) and [docker.md#updating-postgresql-minor-versions-in-docker](docker.md#updating-postgresql-minor-versions-in-docker).
 
 ## Pushing fixes onto an open sync PR
 

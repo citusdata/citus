@@ -37,10 +37,19 @@ Required input: `source_tag`. Optional inputs: `package_revision` (defaults to `
 
 ## Updating PostgreSQL minor versions in Docker
 
-PostgreSQL minor versions for Docker images live in the `pkgvars` file at the root of `citusdata/docker` (`master`), with entries like `postgres_18_version=18.7`. `README.md` in `citusdata/docker` also states the default PostgreSQL minor version and must match `pkgvars`.
+PostgreSQL minor versions for Docker images live in the `pkgvars` file at the root of `citusdata/docker` (`master`), with entries like `postgres_18_version=18.7`. `README.md` in `citusdata/docker` also states the default PostgreSQL minor version (for both the default image and the `alpine` image) and must match `pkgvars`.
 
-1. On a branch of `citusdata/docker`, update the PostgreSQL minor version(s) in `pkgvars` and update the default PostgreSQL minor version in `README.md` to match.
-2. Re-render all generated Dockerfiles from templates using `packaging_automation/update_docker.py` from `citusdata/tools` (with `citusdata/tools` available on `PYTHONPATH` as `tools`, after installing `packaging_automation/requirements.txt`):
+Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so the new minor passes Citus CI before updating Docker (see [postgres-versions.md#postgresql-minor-release-checklist](postgres-versions.md#postgresql-minor-release-checklist)).
+
+1. Confirm that the official `postgres:<X.Y>` image exists on Docker Hub before bumping, plus `postgres:<X.Y>-alpine` when updating Docker's default PostgreSQL major (used by `alpine/Dockerfile`), otherwise the Docker build fails:
+
+```bash
+docker manifest inspect postgres:18.8 >/dev/null
+docker manifest inspect postgres:18.8-alpine >/dev/null
+```
+
+2. On a branch of `citusdata/docker`, update the PostgreSQL minor version(s) in `pkgvars` and update both default PostgreSQL minor mentions in `README.md` if that major is Docker's default.
+3. Re-render all generated Dockerfiles (`Dockerfile`, `alpine/Dockerfile`, each `postgres-<major>/Dockerfile`, and `docker-compose.yml`) from templates using `packaging_automation/update_docker.py` from `citusdata/tools` (with `citusdata/tools` available on `PYTHONPATH` as `tools`, after installing `packaging_automation/requirements.txt`):
 
 ```bash
 python -m tools.packaging_automation.update_docker \
@@ -48,9 +57,11 @@ python -m tools.packaging_automation.update_docker \
   --render_only
 ```
 
-`--render_only` updates the generated Dockerfiles without editing the repository's `CHANGELOG.md` file.
+`--render_only` updates the generated Dockerfiles without editing `CHANGELOG.md`. Past `citusdata/docker` `CHANGELOG.md` entries record PostgreSQL minor bumps inside the next Citus release entry rather than adding a standalone changelog entry.
 
-3. Review the diff and open a PR against `citusdata/docker` `master`.
+4. Review the diff and open a PR against `citusdata/docker` `master`.
+
+When a PostgreSQL-minor-only PR merges to `citusdata/docker` `master`, the push publish workflow `.github/workflows/publish_docker_images_on_push.yml` rebuilds and republishes only the moving Docker Hub tags (`latest`, `alpine`, `postgres_17`, `postgres_18`, `postgres_19`, and `nightly`). Versioned tags (such as `15.0.0`, `15.0.0-alpine`, `15.0.0-pg18`) keep the old PostgreSQL minor until the next Citus release, because the release tagging script `scripts/tag_release.py` in `citusdata/docker` sees no change to `ARG VERSION` or the Debian package revision in the root `Dockerfile` and skips the `publish_tagged_images` job.
 
 ## Moving Docker to a new Citus major
 

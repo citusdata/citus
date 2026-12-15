@@ -11,7 +11,7 @@ This skill covers releasing Citus, updating PostgreSQL and CI image versions, ma
 
 1. Ask the user for confirmation before starting any release, build, or publish workflow, pushing commits, or pushing git tags.
 2. Never move or delete a published git tag in any repository. For a packaging fix after upload, use the next package revision (see [references/release.md](references/release.md)). For a tools fix after tagging, tag the next version (see [references/tools.md](references/tools.md)).
-3. Open only the reference file below that matches the user's task.
+3. Open only the reference files below that apply to the user's task (follow links between references when a task spans repositories, such as a PostgreSQL minor release).
 
 ## Repositories involved
 
@@ -29,6 +29,7 @@ Five GitHub repositories participate in the release lifecycle:
 
 | Task | Reference |
 |---|---|
+| PostgreSQL minor release (for example `18.8`) across all repositories | [references/postgres-versions.md#postgresql-minor-release-checklist](references/postgres-versions.md#postgresql-minor-release-checklist) |
 | Release Citus (new minor, patch, older line, beta, package revision, or new major), check the tracking issue, verify uploads, or recover after a failure | [references/release.md](references/release.md) |
 | Bump PostgreSQL or style checker versions in `the-process`, work on Citus CI sync PRs, run the weekly security sync, add or remove a PostgreSQL major, or split a release line | [references/postgres-versions.md](references/postgres-versions.md) |
 | Follow the Docker release rule, force a patch onto Docker, update Docker PostgreSQL minors, move Docker to a new Citus major, or run manual Docker image builds | [references/docker.md](references/docker.md) |
