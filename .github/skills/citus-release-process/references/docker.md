@@ -37,27 +37,33 @@ Required input: `source_tag`. Optional inputs: `package_revision` (defaults to `
 
 ## Updating PostgreSQL minor versions in Docker
 
-PostgreSQL minor versions for Docker images live in the `pkgvars` file at the root of `citusdata/docker` (`master`), with entries like `postgres_18_version=18.7`. `README.md` in `citusdata/docker` also states the default PostgreSQL minor version (for both the default image and the `alpine` image) and must match `pkgvars`.
+PostgreSQL minor versions for Docker images live in the `pkgvars` file at the root of `citusdata/docker` (`master`), with entries like `postgres_18_version=18.7`. Docker's default PostgreSQL major is the one in the root `Dockerfile` `FROM postgres:<X.Y>` line in `citusdata/docker` (PostgreSQL 18 today), and `alpine/Dockerfile` uses that same major, so a minor bump of Docker's default PostgreSQL major also needs `postgres:<X.Y>-alpine` on Docker Hub and updates to both default PostgreSQL minor mentions in `README.md` (for the default image and the `alpine` image).
 
-Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so the new minor passes Citus CI before updating Docker (see [postgres-versions.md#postgresql-minor-release-checklist](postgres-versions.md#postgresql-minor-release-checklist)).
+Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so all required checks on each Citus sync PR (primarily the Citus build and test workflow `.github/workflows/build_and_test.yml`) pass before updating Docker (see [postgres-versions.md#postgresql-minor-release-checklist](postgres-versions.md#postgresql-minor-release-checklist)).
 
-1. Confirm that the official `postgres:<X.Y>` image exists on Docker Hub before bumping, plus `postgres:<X.Y>-alpine` when updating Docker's default PostgreSQL major (used by `alpine/Dockerfile`), otherwise the Docker build fails:
+1. Confirm that the official `postgres:<X.Y>` image exists on Docker Hub before bumping, plus `postgres:<X.Y>-alpine` for a minor bump of Docker's default PostgreSQL major, otherwise the Docker build fails:
 
-```bash
-docker manifest inspect postgres:18.8 >/dev/null
-docker manifest inspect postgres:18.8-alpine >/dev/null
-```
+   ```bash
+   docker manifest inspect postgres:18.8 >/dev/null
+   docker manifest inspect postgres:18.8-alpine >/dev/null
+   ```
 
-2. On a branch of `citusdata/docker`, update the PostgreSQL minor version(s) in `pkgvars` and update both default PostgreSQL minor mentions in `README.md` if that major is Docker's default.
-3. Re-render all generated Dockerfiles (`Dockerfile`, `alpine/Dockerfile`, each `postgres-<major>/Dockerfile`, and `docker-compose.yml`) from templates using `packaging_automation/update_docker.py` from `citusdata/tools` (with `citusdata/tools` available on `PYTHONPATH` as `tools`, after installing `packaging_automation/requirements.txt`):
+2. On a branch of `citusdata/docker`, update the PostgreSQL minor version(s) in `pkgvars`, and for a minor bump of Docker's default PostgreSQL major also update both default PostgreSQL minor mentions in `README.md`.
+3. Re-render all generated Dockerfiles (`Dockerfile`, `alpine/Dockerfile`, each `postgres-<major>/Dockerfile`, and `docker-compose.yml`) from templates using `packaging_automation/update_docker.py` from `citusdata/tools`. Use the exact `citusdata/tools` tag pinned in `citusdata/docker`'s wrapper action `.github/actions/setup-tools/action.yml` (the CI render check `.github/workflows/check_dockerfiles.yml` uses that pin, so a different `citusdata/tools` version can render differently). Clone `citusdata/tools` at that tag into a folder named `tools`, install its Python dependencies from `tools/packaging_automation/requirements.txt` into a temporary virtual environment (on Linux, installing `pycurl` needs `libcurl4-openssl-dev` and `libssl-dev`, as installed by `citusdata/tools` `.github/actions/setup-tools/action.yml`), and set `PYTHONPATH` to the parent folder of `tools`:
 
-```bash
-python -m tools.packaging_automation.update_docker \
-  --exec_path /path/to/docker \
-  --render_only
-```
+   ```bash
+   git clone --branch <pinned-tag> --depth 1 \
+     https://github.com/citusdata/tools.git /tmp/citus-tools/tools
+   python3 -m venv /tmp/citus-tools/venv
+   /tmp/citus-tools/venv/bin/python -m pip install \
+     -r /tmp/citus-tools/tools/packaging_automation/requirements.txt
+   PYTHONPATH=/tmp/citus-tools /tmp/citus-tools/venv/bin/python \
+     -m tools.packaging_automation.update_docker \
+     --exec_path /path/to/docker \
+     --render_only
+   ```
 
-`--render_only` updates the generated Dockerfiles without editing `CHANGELOG.md`. Past `citusdata/docker` `CHANGELOG.md` entries record PostgreSQL minor bumps inside the next Citus release entry rather than adding a standalone changelog entry.
+   `--render_only` updates the generated Dockerfiles without editing `CHANGELOG.md`. Past `citusdata/docker` `CHANGELOG.md` entries record PostgreSQL minor bumps inside the next Citus release entry rather than adding a standalone changelog entry.
 
 4. Review the diff and open a PR against `citusdata/docker` `master`.
 
