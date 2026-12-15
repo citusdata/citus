@@ -22,6 +22,7 @@
 
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
@@ -290,6 +291,9 @@ static bool ShardAllowedOnNode(uint64 shardId, WorkerNode *workerNode, void *con
 static float4 NodeCapacity(WorkerNode *workerNode, void *context);
 static ShardCost GetShardCost(uint64 shardId, void *context);
 static List * NonColocatedDistRelationIdList(void);
+static void ErrorIfRebalanceMovesUnloggedTablesLogically(List *placementUpdateList,
+														 char shardTransferMode);
+static void ErrorIfUnloggedTableInLogicalTransfer(Oid relationId);
 static List * CollectCitusTableIdsForPlacementUpdates(List *placementUpdateList);
 static void RebalanceTableShards(RebalanceOptions *options, Oid shardReplicationModeOid);
 static int64 RebalanceTableShardsBackground(RebalanceOptions *options, Oid
@@ -2514,7 +2518,31 @@ RebalanceTableShardsBackground(RebalanceOptions *options, Oid shardReplicationMo
 		ErrorIfTablesCannotUseReplicaIdentityFull(relationIdList);
 	}
 
+	ErrorIfRebalanceMovesUnloggedTablesLogically(placementUpdateList, shardTransferMode);
 	DropOrphanedResourcesInSeparateTransaction();
+
+	List *referenceTableIdList = NIL;
+	bool copyReferenceTables = HasNodesWithMissingReferenceTables(&referenceTableIdList);
+	if (copyReferenceTables)
+	{
+		if (shardTransferMode == TRANSFER_MODE_AUTOMATIC)
+		{
+			VerifyTablesHaveReplicaIdentity(referenceTableIdList);
+		}
+		else if (shardTransferMode == TRANSFER_MODE_FORCE_LOGICAL_AUTO_IDENTITY)
+		{
+			ErrorIfTablesCannotUseReplicaIdentityFull(referenceTableIdList);
+		}
+
+		Oid referenceTableId = InvalidOid;
+		foreach_declared_oid(referenceTableId, referenceTableIdList)
+		{
+			if (CanUseLogicalReplication(referenceTableId, shardTransferMode))
+			{
+				ErrorIfUnloggedTableInLogicalTransfer(referenceTableId);
+			}
+		}
+	}
 
 	/* find the name of the shard transfer mode to interpolate in the scheduled command */
 	Datum shardTranferModeLabelDatum =
@@ -2528,21 +2556,11 @@ RebalanceTableShardsBackground(RebalanceOptions *options, Oid shardReplicationMo
 	StringInfoData buf = { 0 };
 	initStringInfo(&buf);
 
-	List *referenceTableIdList = NIL;
 	int64 *refTablesDepTaskIds = NULL;
 	int refTablesDepTaskIdsCount = 0;
 
-	if (HasNodesWithMissingReferenceTables(&referenceTableIdList))
+	if (copyReferenceTables)
 	{
-		if (shardTransferMode == TRANSFER_MODE_AUTOMATIC)
-		{
-			VerifyTablesHaveReplicaIdentity(referenceTableIdList);
-		}
-		else if (shardTransferMode == TRANSFER_MODE_FORCE_LOGICAL_AUTO_IDENTITY)
-		{
-			ErrorIfTablesCannotUseReplicaIdentityFull(referenceTableIdList);
-		}
-
 		/*
 		 * Reference tables need to be copied to (newly-added) nodes, this needs to be the
 		 * first task before we can move any other table.
@@ -2625,6 +2643,83 @@ RebalanceTableShardsBackground(RebalanceOptions *options, Oid shardReplicationMo
 					 "citus_rebalance_status();")));
 
 	return jobId;
+}
+
+
+/*
+ * ErrorIfRebalanceMovesUnloggedTablesLogically rejects planned logical moves
+ * that include an unlogged table before a background job is created.
+ */
+static void
+ErrorIfRebalanceMovesUnloggedTablesLogically(List *placementUpdateList,
+											 char shardTransferMode)
+{
+	if (shardTransferMode == TRANSFER_MODE_BLOCK_WRITES)
+	{
+		return;
+	}
+
+	HTAB *seenColocationIds = CreateSimpleHashSet(uint32);
+	HTAB *seenRelationIds = CreateSimpleHashSet(Oid);
+
+	PlacementUpdateEvent *move = NULL;
+	foreach_declared_ptr(move, placementUpdateList)
+	{
+		uint32 colocationId = INVALID_COLOCATION_ID;
+		Oid relationId = RelationIdAndColocationIdForShard(move->shardId, &colocationId);
+
+		if (!CanUseLogicalReplication(relationId, shardTransferMode))
+		{
+			continue;
+		}
+
+		bool alreadyChecked = false;
+		if (colocationId == INVALID_COLOCATION_ID)
+		{
+			/* Multiple unrelated tables can share the same colocationId which is INVALID_COLOCATION_ID. */
+			hash_search(seenRelationIds, &relationId, HASH_ENTER, &alreadyChecked);
+			if (!alreadyChecked)
+			{
+				ErrorIfUnloggedTableInLogicalTransfer(relationId);
+			}
+			continue;
+		}
+
+		hash_search(seenColocationIds, &colocationId, HASH_ENTER, &alreadyChecked);
+		if (alreadyChecked)
+		{
+			continue;
+		}
+
+		List *colocatedTableList = ColocatedTableList(relationId);
+		Oid colocatedTableId = InvalidOid;
+		foreach_declared_oid(colocatedTableId, colocatedTableList)
+		{
+			ErrorIfUnloggedTableInLogicalTransfer(colocatedTableId);
+		}
+
+		list_free(colocatedTableList);
+	}
+	hash_destroy(seenRelationIds);
+	hash_destroy(seenColocationIds);
+}
+
+
+/* Partitioned parents are omitted from logical replication publications. */
+static void
+ErrorIfUnloggedTableInLogicalTransfer(Oid relationId)
+{
+	if (get_rel_relkind(relationId) != RELKIND_PARTITIONED_TABLE &&
+		get_rel_persistence(relationId) == RELPERSISTENCE_UNLOGGED)
+	{
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot move shards of unlogged table %s using "
+							   "logical replication",
+							   generate_qualified_relation_name(relationId)),
+						errhint("Retry citus_rebalance_start() with "
+								"shard_transfer_mode => 'block_writes' to block "
+								"writes during shard copies.")));
+	}
 }
 
 
