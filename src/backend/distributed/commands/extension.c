@@ -13,6 +13,7 @@
 #include "access/genam.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension_d.h"
 #include "catalog/pg_foreign_data_wrapper.h"
@@ -48,6 +49,7 @@ static char * ExtractNewExtensionVersion(Node *parseTree);
 static void AddSchemaFieldIfMissing(CreateExtensionStmt *stmt);
 static List * FilterDistributedExtensions(List *extensionObjectList);
 static List * ExtensionNameListToObjectAddressList(List *extensionObjectList);
+static bool HasCurrentDistributedObjectSupport(const char *version);
 static void MarkExistingObjectDependenciesDistributedIfSupported(void);
 static List * GetAllViews(void);
 static bool ShouldPropagateExtensionCommand(Node *parseTree);
@@ -487,6 +489,59 @@ PreprocessAlterExtensionUpdateStmt(Node *node, const char *queryString,
 
 
 /*
+ * ShouldMarkObjectsOnCitusUpdate checks whether updating to the available
+ * version could require marking newly supported distributed objects.
+ */
+bool
+ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt)
+{
+	/* prevent a concurrent update from changing the source version under us */
+	Relation relation = NULL;
+	ObjectAddress extension = get_object_address(OBJECT_EXTENSION,
+												 (Node *) makeString(stmt->extname),
+												 &relation, ShareUpdateExclusiveLock,
+												 false);
+	const char *installedVersion = get_extension_version(extension.objectId);
+
+	return !HasCurrentDistributedObjectSupport(installedVersion) &&
+		   !InstalledAndAvailableVersionsSame();
+}
+
+
+/*
+ * HasCurrentDistributedObjectSupport checks for SQL version 13.1-1 or later.
+ * Database propagation was the last addition. Advance the cutoff when a new
+ * object type needs marking on upgrade. Unknown labels keep the old behavior.
+ */
+static bool
+HasCurrentDistributedObjectSupport(const char *version)
+{
+	const int cutoff[] = { 13, 1, 1 };
+	const char separators[] = { '.', '-', '\0' };
+	int comparison = 0;
+
+	for (int i = 0; i < lengthof(cutoff); i++)
+	{
+		char *end = NULL;
+		unsigned long component = strtoul(version, &end, 10);
+		if (*version < '0' || *version > '9' || component > INT_MAX ||
+			(*version == '0' && end != version + 1) || *end != separators[i])
+		{
+			return false;
+		}
+
+		if (comparison == 0)
+		{
+			comparison = (int) component - cutoff[i];
+		}
+		version = end + 1;
+	}
+
+	return comparison >= 0;
+}
+
+
+/*
  * PostprocessAlterExtensionCitusUpdateStmt is called after ALTER EXTENSION
  * citus UPDATE command is executed by standard utility hook.
  *
@@ -789,7 +844,7 @@ IsCreateAlterExtensionUpdateCitusStmt(Node *parseTree)
 	 * Now that we have CreateExtensionStmt or AlterExtensionStmt,
 	 * check if it is run for/on citus
 	 */
-	return (strncasecmp(extensionName, "citus", NAMEDATALEN) == 0);
+	return strcmp(extensionName, "citus") == 0;
 }
 
 
