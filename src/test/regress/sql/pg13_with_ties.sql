@@ -122,3 +122,14 @@ INSERT INTO with_ties_table_3 VALUES (12, 1), (12, 2);
 
 SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a ORDER BY t3.b FETCH FIRST 1 ROWS WITH TIES;
 SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a ORDER BY t3.b OFFSET 1 FETCH FIRST 4 ROWS WITH TIES;
+
+-- Workers should fetch OFFSET + count (5) plus ties, not the entire join.
+SELECT bool_and(line ~ 'FETCH FIRST .*\m5\M.* ROWS WITH TIES') AS worker_fetch_with_ties
+FROM public.explain_filter($$
+    EXPLAIN (VERBOSE, COSTS OFF)
+    SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a
+    ORDER BY t3.b OFFSET 1 FETCH FIRST 4 ROWS WITH TIES
+$$, keep_numbers => true) AS plan(line)
+WHERE ltrim(line) LIKE 'Query: %';
+
+DROP TABLE with_ties_table_3, with_ties_table_2, with_ties_table;
