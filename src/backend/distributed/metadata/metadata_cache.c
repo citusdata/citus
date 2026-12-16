@@ -53,6 +53,7 @@
 #include "utils/rel.h"
 #include "utils/relmapper.h"
 #include "utils/resowner.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -2310,8 +2311,19 @@ CitusHasBeenLoaded(void)
 
 			/*
 			 * Make sure the maintenance daemon is running if it was not already.
+			 *
+			 * Skip it in logical decoding callbacks, which get here when the
+			 * invalidations they decode reset the cache. They run with a
+			 * historic snapshot, under which non-catalog tables like
+			 * pg_dist_node cannot be read (PG19 errors out), while the startup
+			 * reads pg_dist_node to generate the global PID. The WAL senders
+			 * of our subscriptions already ran it for the query that the
+			 * subscriber runs before it starts streaming.
 			 */
-			StartupCitusBackend();
+			if (!HistoricSnapshotActive())
+			{
+				StartupCitusBackend();
+			}
 
 			/*
 			 * This needs to be initialized so we can receive foreign relation graph
