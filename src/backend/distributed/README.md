@@ -2003,9 +2003,9 @@ WHERE
 (1 row)
 ```
 
-`ALTER EXTENSION citus UPDATE` backfills `pg_dist_object` when an older installation first reaches SQL version `13.2-1` or later. Citus packages 13.1.0 and 13.1.1 both report `13.1-1`, so both receive the conservative backfill on upgrade. An explicit `UPDATE TO` can cross this boundary even if its target is not the package default. A downgrade below the boundary makes the next crossing eligible again. An unrecognized version does not count as having crossed the boundary.
+When `ALTER EXTENSION citus UPDATE` changes the installed version to the `default_version` in `citus.control`, Citus can scan existing objects to populate `pg_dist_object`. Citus skips this scan if the starting SQL version is `13.1-1` or later. Citus 13.1 added database propagation, and no later release has added an object type that needs this scan. Unrecognized starting versions remain eligible for marking.
 
-Upgrades and downgrades within the newer versions still run their SQL scripts, but do not repair missing marks. This includes installations that crossed the boundary under an older binary without marking, for example by updating to an intermediate version instead of that package's default.
+An explicit `UPDATE TO` an intermediate version still runs its SQL scripts without marking objects. If that step reaches `13.1-1` or later, a subsequent update to the default also skips the scan. These updates do not repair missing `pg_dist_object` entries.
 
 ### How Are `pg_dist_object` and `pg_depend` Related?
 

@@ -862,11 +862,11 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		bool isAlterExtensionUpdateCitusStmt = isCreateAlterExtensionUpdateCitusStmt &&
 											   IsA(parsetree, AlterExtensionStmt);
 
-		Oid extensionToBackfill = InvalidOid;
+		bool shouldMarkObjects = false;
 
 		if (isAlterExtensionUpdateCitusStmt)
 		{
-			extensionToBackfill = CitusExtensionToBackfill(
+			shouldMarkObjects = ShouldMarkObjectsOnCitusUpdate(
 				castNode(AlterExtensionStmt, parsetree));
 
 			/*
@@ -886,11 +886,11 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 			 * citus_columnar
 			 */
 			PostprocessAlterExtensionCitusStmtForCitusColumnar(parsetree);
-		}
 
-		if (OidIsValid(extensionToBackfill))
-		{
-			PostprocessAlterExtensionCitusUpdateStmt(extensionToBackfill);
+			if (shouldMarkObjects)
+			{
+				PostprocessAlterExtensionCitusUpdateStmt(parsetree);
+			}
 		}
 
 		PostStandardProcessUtility(parsetree);

@@ -489,51 +489,43 @@ PreprocessAlterExtensionUpdateStmt(Node *node, const char *queryString,
 
 
 /*
- * CitusExtensionToBackfill checks the source catalog before PostgreSQL runs
- * any migration scripts. Take the same lock as ALTER EXTENSION UPDATE so a
- * concurrent updater cannot change that catalog between the read and ALTER.
+ * ShouldMarkObjectsOnCitusUpdate checks whether updating to the available
+ * version could require marking newly supported distributed objects.
  */
-Oid
-CitusExtensionToBackfill(AlterExtensionStmt *stmt)
+bool
+ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt)
 {
+	/* prevent a concurrent update from changing the source version under us */
 	Relation relation = NULL;
 	ObjectAddress extension = get_object_address(OBJECT_EXTENSION,
 												 (Node *) makeString(stmt->extname),
 												 &relation, ShareUpdateExclusiveLock,
 												 false);
-	const char *sourceVersion = get_extension_version(extension.objectId);
-	return HasCurrentDistributedObjectSupport(sourceVersion) ? InvalidOid :
-		   extension.objectId;
+	const char *installedVersion = get_extension_version(extension.objectId);
+
+	return !HasCurrentDistributedObjectSupport(installedVersion) &&
+		   !InstalledAndAvailableVersionsSame();
 }
 
 
 /*
- * HasCurrentDistributedObjectSupport recognizes SQL catalogs past the last
- * distributed-object support change (database propagation in Citus 13.1).
- * Packages 13.1.0 and 13.1.1 both installed SQL version 13.1-1. Keep both
- * on the backfill side: 13.2-1 is the first distinct released catalog.
- *
- * Advance the boundary when newly eligible objects need a backfill. Unknown
- * labels do not establish that the database has crossed the boundary.
+ * HasCurrentDistributedObjectSupport checks for SQL version 13.1-1 or later.
+ * Database propagation was the last addition. Advance the cutoff when a new
+ * object type needs marking on upgrade. Unknown labels keep the old behavior.
  */
 static bool
 HasCurrentDistributedObjectSupport(const char *version)
 {
-	const int cutoff[] = { 13, 2, 1 };
-	const char separators[] = ".-";
+	const int cutoff[] = { 13, 1, 1 };
+	const char separators[] = { '.', '-', '\0' };
 	int comparison = 0;
 
 	for (int i = 0; i < lengthof(cutoff); i++)
 	{
 		char *end = NULL;
-		if (*version < '0' || *version > '9')
-		{
-			return false;
-		}
-
 		unsigned long component = strtoul(version, &end, 10);
-		if (component > INT_MAX || (*version == '0' && end != version + 1) ||
-			*end != separators[i])
+		if (*version < '0' || *version > '9' || component > INT_MAX ||
+			(*version == '0' && end != version + 1) || *end != separators[i])
 		{
 			return false;
 		}
@@ -550,19 +542,36 @@ HasCurrentDistributedObjectSupport(const char *version)
 
 
 /*
- * The source may have unmarked dependencies. Reconcile on the first ALTER
- * that actually reaches a catalog with current support, including an explicit
- * non-default target. Never open modern Citus catalogs on an earlier step.
+ * PostprocessAlterExtensionCitusUpdateStmt is called after ALTER EXTENSION
+ * citus UPDATE command is executed by standard utility hook.
+ *
+ * Actually, we do not need such a post process function for ALTER EXTENSION
+ * UPDATE commands unless the extension is Citus itself. This is because we
+ * need to mark existing objects that are not included in distributed object
+ * infrastructure in older versions of Citus (but now should be) as distributed
+ * if we really updated Citus to the available version successfully via standard
+ * utility hook.
  */
 void
-PostprocessAlterExtensionCitusUpdateStmt(Oid extensionId)
+PostprocessAlterExtensionCitusUpdateStmt(Node *node)
 {
-	const char *targetVersion = get_extension_version(extensionId);
+	bool citusIsUpdatedToLatestVersion = InstalledAndAvailableVersionsSame();
 
-	if (HasCurrentDistributedObjectSupport(targetVersion))
+	/*
+	 * Knowing that Citus version was different than the available version before
+	 * standard process utility runs ALTER EXTENSION command, we perform post
+	 * process operations if Citus is updated to that available version
+	 */
+	if (!citusIsUpdatedToLatestVersion)
 	{
-		MarkExistingObjectDependenciesDistributedIfSupported();
+		return;
 	}
+
+	/*
+	 * Finally, mark existing objects that are not included in distributed object
+	 * infrastructure in older versions of Citus (but now should be) as distributed
+	 */
+	MarkExistingObjectDependenciesDistributedIfSupported();
 }
 
 

@@ -306,8 +306,8 @@ extern List * PreprocessAlterExtensionUpdateStmt(Node *stmt,
 												 const char *queryString,
 												 ProcessUtilityContext
 												 processUtilityContext);
-extern Oid CitusExtensionToBackfill(AlterExtensionStmt *stmt);
-extern void PostprocessAlterExtensionCitusUpdateStmt(Oid extensionId);
+extern bool ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt);
+extern void PostprocessAlterExtensionCitusUpdateStmt(Node *node);
 extern List * PreprocessAlterExtensionContentsStmt(Node *node,
 												   const char *queryString,
 												   ProcessUtilityContext
