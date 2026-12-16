@@ -70,6 +70,62 @@ def citus_finish_pg_upgrade(pg_path, node_ports):
         utils.psql(pg_path, port, "SELECT citus_finish_pg_upgrade();")
 
 
+def prepare_shard_id_sequence_tests(pg_path, coordinator_port, worker_ports):
+    # This user table must survive prepare, including the second (idempotent) call.
+    # Record the coordinator's real high-water mark, including rolled-back shards.
+    utils.psql(
+        pg_path,
+        coordinator_port,
+        """CREATE TABLE public.pg_dist_shardid_seq AS
+           SELECT last_value, is_called FROM pg_catalog.pg_dist_shardid_seq;""",
+    )
+    # Exercise the catalog floor and an uncalled sequence on separate workers.
+    utils.psql(
+        pg_path,
+        worker_ports[0],
+        """
+        CREATE TABLE public.pg_dist_shardid_seq AS
+        SELECT MAX(shardid) + 1 AS last_value, false AS is_called
+        FROM pg_catalog.pg_dist_shard;
+        SELECT setval('pg_catalog.pg_dist_shardid_seq', last_value - 1, true)
+        FROM public.pg_dist_shardid_seq;
+        """,
+    )
+    utils.psql(
+        pg_path,
+        worker_ports[1],
+        """
+        CREATE TABLE public.pg_dist_shardid_seq AS
+        SELECT GREATEST(MAX(shardid), (SELECT last_value FROM pg_catalog.pg_dist_shardid_seq))
+               + 1000 AS last_value, false AS is_called
+        FROM pg_catalog.pg_dist_shard;
+        SELECT setval('pg_catalog.pg_dist_shardid_seq', last_value, is_called)
+        FROM public.pg_dist_shardid_seq;
+        """,
+    )
+
+
+def verify_shard_id_sequence_tests(pg_path, node_ports):
+    for port in node_ports:
+        utils.psql(
+            pg_path,
+            port,
+            """
+            DO $test$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT FROM public.pg_dist_shardid_seq
+                    JOIN pg_catalog.pg_dist_shardid_seq USING (last_value, is_called)
+                ) THEN
+                    RAISE EXCEPTION 'shard ID sequence state was not preserved';
+                END IF;
+            END;
+            $test$;
+            DROP TABLE public.pg_dist_shardid_seq;
+            """,
+        )
+
+
 def stop_all_databases(old_bindir, new_bindir, old_datadir, new_datadir, config):
     common.stop_databases(
         old_bindir, old_datadir, config.node_name_to_ports, config.name
@@ -105,6 +161,9 @@ def main(config):
         ),
     )
 
+    prepare_shard_id_sequence_tests(
+        config.old_bindir, config.coordinator_port(), config.worker_ports
+    )
     citus_prepare_pg_upgrade(config.old_bindir, config.node_name_to_ports.values())
     # prepare should be idempotent, calling it a second time should never fail.
     citus_prepare_pg_upgrade(config.old_bindir, config.node_name_to_ports.values())
@@ -133,6 +192,9 @@ def main(config):
         {},
     )
     citus_finish_pg_upgrade(config.new_bindir, config.node_name_to_ports.values())
+    verify_shard_id_sequence_tests(
+        config.new_bindir, config.node_name_to_ports.values()
+    )
 
     common.run_pg_regress(
         config.new_bindir,

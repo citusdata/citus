@@ -25,6 +25,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/regproc.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
 
@@ -107,9 +108,6 @@ static bool RelationHasUpdateOrDeletePublication(MultiConnection *connection,
 												 char *qualifiedRelationName);
 static bool TryDropIndexOutsideTransaction(char *qualifiedIndexName, char *nodeName,
 										   int nodePort);
-
-static CleanupRecord * GetCleanupRecordByNameAndType(char *objectName,
-													 CleanupObject type);
 
 /* Functions for cleanup infrastructure */
 static CleanupRecord * TupleToCleanupRecord(HeapTuple heapTuple,
@@ -1241,17 +1239,14 @@ TryDropIndexOutsideTransaction(char *qualifiedIndexName, char *nodeName, int nod
 void
 ErrorIfCleanupRecordForShardExists(char *shardName)
 {
-	CleanupRecord *record =
-		GetCleanupRecordByNameAndType(shardName, CLEANUP_OBJECT_SHARD_PLACEMENT);
-
-	if (record == NULL)
+	if (!CleanupRecordForShardExists(shardName))
 	{
 		return;
 	}
 
 	ereport(ERROR, (errmsg("shard move failed as the orphaned shard %s leftover "
 						   "from the previous move could not be cleaned up",
-						   record->objectName)));
+						   shardName)));
 }
 
 
@@ -1420,20 +1415,21 @@ ListCleanupRecordsForCurrentOperation(void)
 
 
 /*
- * GetCleanupRecordByNameAndType returns the cleanup record with given name and type,
- * if any, returns NULL otherwise.
+ * Check for a pending placement even if the shard is gone. The session that
+ * wrote the record may have used a different quote_all_identifiers setting.
  */
-static CleanupRecord *
-GetCleanupRecordByNameAndType(char *objectName, CleanupObject type)
+bool
+CleanupRecordForShardExists(char *shardName)
 {
-	CleanupRecord *objectFound = NULL;
+	List *shardIdentifiers = stringToQualifiedNameList(shardName, NULL);
+	bool found = false;
 
 	Relation pgDistCleanup = table_open(DistCleanupRelationId(), AccessShareLock);
 	TupleDesc tupleDescriptor = RelationGetDescr(pgDistCleanup);
 
 	ScanKeyData scanKey[1];
 	ScanKeyInit(&scanKey[0], Anum_pg_dist_cleanup_object_type, BTEqualStrategyNumber,
-				F_INT4EQ, Int32GetDatum(type));
+				F_INT4EQ, Int32GetDatum(CLEANUP_OBJECT_SHARD_PLACEMENT));
 
 	int scanKeyCount = 1;
 	Oid scanIndexId = InvalidOid;
@@ -1446,9 +1442,9 @@ GetCleanupRecordByNameAndType(char *objectName, CleanupObject type)
 	while (HeapTupleIsValid(heapTuple = systable_getnext(scanDescriptor)))
 	{
 		CleanupRecord *record = TupleToCleanupRecord(heapTuple, tupleDescriptor);
-		if (strcmp(record->objectName, objectName) == 0)
+		if (equal(stringToQualifiedNameList(record->objectName, NULL), shardIdentifiers))
 		{
-			objectFound = record;
+			found = true;
 			break;
 		}
 	}
@@ -1456,7 +1452,7 @@ GetCleanupRecordByNameAndType(char *objectName, CleanupObject type)
 	systable_endscan(scanDescriptor);
 	table_close(pgDistCleanup, NoLock);
 
-	return objectFound;
+	return found;
 }
 
 

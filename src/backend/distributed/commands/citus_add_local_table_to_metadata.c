@@ -48,6 +48,7 @@
 #include "distributed/multi_partitioning_utils.h"
 #include "distributed/namespace_utils.h"
 #include "distributed/reference_table_utils.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/worker_protocol.h"
 #include "distributed/worker_shard_visibility.h"
 
@@ -369,7 +370,18 @@ CreateCitusLocalTable(Oid relationId, bool cascadeViaForeignKeys, bool autoConve
 	 * from scratch, below we simply recreate the shell table executing them
 	 * via process utility.
 	 */
-	ExecuteAndLogUtilityCommandList(shellTableDDLEvents);
+	TableDDLCommand *shellCommand = NULL;
+	foreach_declared_ptr(shellCommand, shellTableDDLEvents)
+	{
+		if (shellCommand->type == TABLE_DDL_COMMAND_ACL)
+		{
+			ExecuteTableDDLCommandLocally(shellCommand);
+		}
+		else
+		{
+			ExecuteAndLogUtilityCommand(GetTableDDLCommand(shellCommand));
+		}
+	}
 
 	/*
 	 * Execute the view creation commands with the shell table.
@@ -774,17 +786,14 @@ GetShellTableDDLEventsForCitusLocalTable(Oid relationId)
 														  includeIdentityDefaults,
 														  creatingShellTableOnRemoteNode);
 
-	List *shellTableDDLEvents = NIL;
-	TableDDLCommand *tableDDLCommand = NULL;
-	foreach_declared_ptr(tableDDLCommand, tableDDLCommands)
+	char *foreignKey = NULL;
+	foreach_declared_ptr(foreignKey, foreignConstraintCommands)
 	{
-		Assert(CitusIsA(tableDDLCommand, TableDDLCommand));
-		shellTableDDLEvents = lappend(shellTableDDLEvents,
-									  GetTableDDLCommand(tableDDLCommand));
+		tableDDLCommands = lappend(tableDDLCommands, makeTableDDLCommandString(foreignKey)
+								   );
 	}
-	shellTableDDLEvents = list_concat(shellTableDDLEvents, foreignConstraintCommands);
 
-	return shellTableDDLEvents;
+	return tableDDLCommands;
 }
 
 

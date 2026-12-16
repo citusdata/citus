@@ -15,6 +15,7 @@
 
 #include "distributed/citus_nodefuncs.h"
 #include "distributed/citus_safe_lib.h"
+#include "distributed/coordinator_protocol.h"
 #include "distributed/listutils.h"
 #include "distributed/multi_server_executor.h"
 
@@ -318,6 +319,13 @@ CopyTaskQuery(Task *newnode, Task *from)
 		case TASK_QUERY_TEXT_LIST:
 		{
 			COPY_STRING_LIST(taskQuery.data.queryStringList);
+			break;
+		}
+
+		case TASK_QUERY_TABLE_DDL:
+		{
+			newnode->taskQuery.data.tableDDLCommands =
+				CopyTableDDLCommandList(from->taskQuery.data.tableDDLCommands);
 			break;
 		}
 

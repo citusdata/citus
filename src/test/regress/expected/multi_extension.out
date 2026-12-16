@@ -1943,7 +1943,11 @@ SELECT * FROM multi_extension.print_extension_changes();
 ---------------------------------------------------------------------
  function worker_adjust_identity_column_seq_ranges(regclass) void |
  function worker_apply_sequence_command(text,regtype) void        |
-(2 rows)
+                                                                  | function citus_internal.worker_apply_table_acl(text,aclitem[],text,bigint) void
+                                                                  | function citus_internal.worker_consume_table_acl() void
+                                                                  | function citus_internal.worker_prepare_table_acl(text,text,bigint,integer) record
+                                                                  | function citus_internal.worker_publish_table_acl(bigint,uuid,integer,text) void
+(6 rows)
 
 -- In 15.0-1, citus_tables view left joins with table_sizes, so Postgres removes
 -- the join and doesn't call citus_shard_sizes() when the query doesn't use table_size.

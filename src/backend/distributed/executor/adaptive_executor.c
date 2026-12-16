@@ -176,6 +176,7 @@
 #include "distributed/sorted_merge.h"
 #include "distributed/stats/stat_counters.h"
 #include "distributed/subplan_execution.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/transaction_identifier.h"
 #include "distributed/transaction_management.h"
 #include "distributed/tuple_destination.h"
@@ -4275,6 +4276,23 @@ SendNextQuery(TaskPlacementExecution *placementExecution,
 
 	Assert(queryIndex < task->queryCount);
 	char *queryString = NULL;
+
+	/* prepare ACL snapshots before the generic SQL path to preserve grantors */
+	if (task->taskQuery.queryType == TASK_QUERY_TABLE_DDL)
+	{
+		TableDDLCommand *command =
+			list_nth(task->taskQuery.data.tableDDLCommands, queryIndex);
+		if (command->type == TABLE_DDL_COMMAND_ACL)
+		{
+			queryString = PrepareRemoteTableAcl(connection, command->acl);
+			if (SendRemoteCommand(connection, queryString) == 0)
+			{
+				connection->connectionState = MULTI_CONNECTION_LOST;
+				return false;
+			}
+			return SetRemoteRowMode(connection);
+		}
+	}
 
 	/*
 	 * Must be attempted before the paramListInfo path below: a fast-path task

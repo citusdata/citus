@@ -546,6 +546,12 @@ static void WriteTaskQuery(OUTFUNC_ARGS) {
 			break;
 		}
 
+		case TASK_QUERY_TABLE_DDL:
+		{
+			WRITE_NODE_FIELD(taskQuery.data.tableDDLCommands);
+			break;
+		}
+
 		default:
 		{
 			break;
@@ -626,6 +632,15 @@ OutTableDDLCommand(OUTFUNC_ARGS)
 
 	switch (node->type)
 	{
+		case TABLE_DDL_COMMAND_ACL:
+		{
+			WRITE_STRING_FIELD(acl->relationName);
+			WRITE_STRING_FIELD(acl->attributeName);
+			WRITE_STRING_FIELD(acl->acl);
+			WRITE_UINT64_FIELD(acl->shardId);
+			break;
+		}
+
 		case TABLE_DDL_COMMAND_STRING:
 		{
 			WRITE_STRING_FIELD(commandStr);

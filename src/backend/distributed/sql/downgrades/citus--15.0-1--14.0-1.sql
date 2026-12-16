@@ -48,3 +48,11 @@ DROP FUNCTION IF EXISTS citus_internal.distribute_object(oid, oid, int, boolean)
 
 -- restore the false default for parallel_transfer_colocated_shards
 #include "../udfs/citus_rebalance_start/13.2-1.sql"
+
+DROP FUNCTION IF EXISTS citus_internal.worker_apply_table_acl(text, aclitem[], text, bigint);
+DROP FUNCTION IF EXISTS citus_internal.worker_prepare_table_acl(text, text, bigint, integer);
+DROP FUNCTION IF EXISTS citus_internal.worker_publish_table_acl(bigint, uuid, integer, text);
+DROP FUNCTION IF EXISTS citus_internal.worker_consume_table_acl();
+
+#include "../udfs/citus_prepare_pg_upgrade/14.0-1.sql"
+#include "../udfs/citus_finish_pg_upgrade/14.0-1.sql"
