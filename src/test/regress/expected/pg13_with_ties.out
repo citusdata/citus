@@ -278,3 +278,47 @@ SELECT a FROM with_ties_table ORDER BY a OFFSET 2 FETCH NEXT ROW WITH TIES;
  12
 (4 rows)
 
+-- test FULL JOIN, where the ties come from the joined rows
+CREATE TABLE with_ties_table_3 (a INT, b INT);
+SELECT create_distributed_table('with_ties_table_3', 'a', colocate_with => 'with_ties_table');
+ create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+INSERT INTO with_ties_table_3 VALUES (12, 1), (12, 2);
+SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a ORDER BY t3.b FETCH FIRST 1 ROWS WITH TIES;
+ a  | b
+---------------------------------------------------------------------
+ 12 | 1
+ 12 | 1
+ 12 | 1
+ 12 | 1
+(4 rows)
+
+SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a ORDER BY t3.b OFFSET 1 FETCH FIRST 4 ROWS WITH TIES;
+ a  | b
+---------------------------------------------------------------------
+ 12 | 1
+ 12 | 1
+ 12 | 1
+ 12 | 2
+ 12 | 2
+ 12 | 2
+ 12 | 2
+(7 rows)
+
+-- Workers should fetch OFFSET + count (5) plus ties, not the entire join.
+SELECT bool_and(line ~ 'FETCH FIRST .*\m5\M.* ROWS WITH TIES') AS worker_fetch_with_ties
+FROM public.explain_filter($$
+    EXPLAIN (VERBOSE, COSTS OFF)
+    SELECT t3.a, t3.b FROM with_ties_table_3 t3 FULL JOIN with_ties_table t ON t3.a = t.a
+    ORDER BY t3.b OFFSET 1 FETCH FIRST 4 ROWS WITH TIES
+$$, keep_numbers => true) AS plan(line)
+WHERE ltrim(line) LIKE 'Query: %';
+ worker_fetch_with_ties
+---------------------------------------------------------------------
+ t
+(1 row)
+
+DROP TABLE with_ties_table_3, with_ties_table_2, with_ties_table;
