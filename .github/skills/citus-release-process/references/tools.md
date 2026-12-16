@@ -18,11 +18,11 @@ git fetch origin --tags
 git tag --list 'v*.*.*' --sort=-v:refname | head -n 5
 ```
 
-3. Ask the user for confirmation, then create and push an annotated tag on `develop` for the next version. Never move or delete an existing tag; if a fix is needed after tagging, merge the fix and tag the next patch version.
+3. Ask the user for confirmation, then create and push an annotated tag on `develop` for the next version. Replace `vX.Y.Z` with the next version after the newest tag found in step 2 (normally the next patch). Never move or delete an existing tag; if a fix is needed after tagging, merge the fix and tag the next patch version.
 
 ```bash
-git tag -a v0.8.44 -m "Release v0.8.44"
-git push origin v0.8.44
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin vX.Y.Z
 ```
 
 ## Step 2: Update the one-line pin in `packaging` and `docker`
