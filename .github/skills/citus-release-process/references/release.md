@@ -26,13 +26,13 @@ In `citusdata/packaging`, the `all-citus` branch builds OS packages for packagec
 
 The release workflow `.github/workflows/citus-release.yml` (shown as `Citus Release`) lives on the `develop` branch of `citusdata/packaging`. It reads the target tag and `pkgvars` version files on the `all-citus` and `pgxn-citus` branches, opens or updates the needed PRs, and creates or updates one tracking issue.
 
-Ask the user before running:
+Ask the user before running (replace `vX.Y.Z` with the Citus release tag on `citusdata/citus`, such as a stable tag or a prerelease tag using an underscore before `beta` or `rc`):
 
 ```bash
 gh workflow run citus-release.yml \
   --repo citusdata/packaging \
   --ref develop \
-  -f citus_tag=v15.1.0 \
+  -f citus_tag=vX.Y.Z \
   -f package_revision=1 \
   -f changelog_name="Your Name" \
   -f changelog_email="you@example.com" \
@@ -69,17 +69,17 @@ When a `pgxn-citus` PR is opened, merging it triggers the PGXN release workflow 
 ## Step 3: Verify the release
 
 1. Confirm that `build-package.yml` on `citusdata/packaging` (`all-citus`) passed every job, including packagecloud upload and the post-upload `test-package-installation.yml` smoke check.
-2. To run a full live installation check across supported OS targets from packagecloud, run `.github/workflows/test-package-installation.yml` on `citusdata/packaging` (`develop`):
+2. To run a full live installation check across supported OS targets from packagecloud, run `.github/workflows/test-package-installation.yml` on `citusdata/packaging` (`develop`), replacing `X.Y.Z` with the Citus version and `N` with the package revision:
 
 ```bash
 gh workflow run test-package-installation.yml \
   --repo citusdata/packaging \
   --ref develop \
-  -f citus_version=15.1.0.citus-1 \
+  -f citus_version=X.Y.Z.citus-N \
   -f channel=community
 ```
 
-For a beta release, pass the beta package version itself (for example `-f citus_version=15.1.0_beta1.citus-1`); beta package naming is inferred automatically from `citus_version` (`rpm_beta=true` is only for `community-nightlies` runs).
+For a beta release, pass the beta package version itself using an underscore before `beta` (for example `-f citus_version=X.Y.Z_betaN.citus-N`, where the first `N` is the beta number and the second `N` is the package revision); beta package naming is inferred automatically from `citus_version` (`rpm_beta=true` is only for `community-nightlies` runs).
 
 3. If a `pgxn-citus` PR was merged, confirm `build_package.yml` succeeded on `pgxn-citus` and that the public PGXN metadata endpoint `https://api.pgxn.org/dist/citus.json` returns the new version.
 4. If the release updates Docker, review and merge the `docker` PR and check Docker Hub (see [docker.md](docker.md)).

@@ -11,7 +11,7 @@ The Docker release rule lives in the shared policy module `packaging_automation/
 The root `Dockerfile` on `citusdata/docker` `master` records the current Citus version in `ARG VERSION` and the Debian package revision in `ENV CITUS_VERSION` (for example `${VERSION}.citus-1`). Compared to the major line of `ARG VERSION`:
 
 - **New minor on the current major** (`X.Y.0`): updates Dockerfiles automatically.
-- **Same version with a higher package revision** (`citus-2` after `citus-1`): updates Dockerfiles automatically.
+- **Same version with a higher package revision** (for example `citus-2` after `citus-1`): updates Dockerfiles automatically.
 - **Patch on the current major** (`X.Y.Z`, `Z > 0`): skipped by default; pass input `force_docker=true` to the Docker update workflow (`update_version.yml`) to include a patch.
 - **Older major or prerelease** (`beta` / `rc`): skipped by default, and rejected if `force_docker=true` is set.
 - **Newer Citus major** (for example `16.0.0` while `Dockerfile` is on `15.x`): fails on purpose; move Docker to the new major with a manual PR first.
@@ -20,20 +20,20 @@ The root `Dockerfile` on `citusdata/docker` `master` records the current Citus v
 
 Merging a release PR to the `all-citus` branch of `citusdata/packaging` automatically dispatches the Docker update workflow `.github/workflows/update_version.yml` (shown as `Update Version on Docker Files`) on `citusdata/docker` `master` with `force_docker=false` (see [release.md](release.md)). That workflow runs the `update_docker` script from `citusdata/tools` and opens or updates a PR on branch `release/docker-<source_tag>` when files change.
 
-To run it manually, or to force a patch release onto Docker, ask the user and run:
+To run it manually, or to force a patch release on Docker's current Citus major onto Docker, ask the user and run (replace `vX.Y.Z` with the target Citus release tag):
 
 ```bash
 gh workflow run update_version.yml \
   --repo citusdata/docker \
   --ref master \
-  -f source_tag=v15.0.1 \
+  -f source_tag=vX.Y.Z \
   -f package_revision=1 \
   -f force_docker=true \
   -f changelog_name="Your Name" \
   -f changelog_email="you@example.com"
 ```
 
-Required input: `source_tag`. Optional inputs: `package_revision` (defaults to `1`), `force_docker` (defaults to `false`), `changelog_name`, and `changelog_email` (both default to the user who started the run).
+Required input: `source_tag`. Optional inputs: `package_revision` (defaults to `1`), `force_docker` (defaults to `false`; set `true` to force a patch release on Docker's current Citus major), `changelog_name`, and `changelog_email` (both default to the user who started the run).
 
 ## Updating PostgreSQL minor versions in Docker
 
@@ -41,11 +41,11 @@ PostgreSQL minor versions for Docker images live in the `pkgvars` file at the ro
 
 Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so all required checks on each Citus sync PR (primarily the Citus build and test workflow `.github/workflows/build_and_test.yml`) pass before updating Docker (see [postgres-versions.md#postgresql-minor-release-checklist](postgres-versions.md#postgresql-minor-release-checklist)).
 
-1. Confirm that the official `postgres:<X.Y>` image exists on Docker Hub before bumping, plus `postgres:<X.Y>-alpine` for a minor bump of Docker's default PostgreSQL major, otherwise the Docker build fails:
+1. Confirm that the official `postgres:<X.Y>` image exists on Docker Hub before bumping (where `<X.Y>` is the new PostgreSQL major.minor version), plus `postgres:<X.Y>-alpine` for a minor bump of Docker's default PostgreSQL major, otherwise the Docker build fails:
 
    ```bash
-   docker manifest inspect postgres:18.8 >/dev/null
-   docker manifest inspect postgres:18.8-alpine >/dev/null
+   docker manifest inspect postgres:<X.Y> >/dev/null
+   docker manifest inspect postgres:<X.Y>-alpine >/dev/null
    ```
 
 2. On a branch of `citusdata/docker`, update the PostgreSQL minor version(s) in `pkgvars`, and for a minor bump of Docker's default PostgreSQL major also update both default PostgreSQL minor mentions in `README.md`.
@@ -67,19 +67,19 @@ Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so a
 
 4. Review the diff and open a PR against `citusdata/docker` `master`.
 
-When a PostgreSQL-minor-only PR merges to `citusdata/docker` `master`, the push publish workflow `.github/workflows/publish_docker_images_on_push.yml` rebuilds and republishes only the moving Docker Hub tags (`latest`, `alpine`, `postgres_17`, `postgres_18`, `postgres_19`, and `nightly`). Versioned tags (such as `15.0.0`, `15.0.0-alpine`, `15.0.0-pg18`) keep the old PostgreSQL minor until the next Citus release, because the release tagging script `scripts/tag_release.py` in `citusdata/docker` sees no change to `ARG VERSION` or the Debian package revision in the root `Dockerfile` and skips the `publish_tagged_images` job.
+When a PostgreSQL-minor-only PR merges to `citusdata/docker` `master`, the push publish workflow `.github/workflows/publish_docker_images_on_push.yml` rebuilds and republishes only the moving Docker Hub tags (`latest`, `alpine`, `postgres_NN`, and `nightly`). Versioned tags (for example `15.0.0`, `15.0.0-alpine`, `15.0.0-pg18`) keep the old PostgreSQL minor until the next Citus release, because the release tagging script `scripts/tag_release.py` in `citusdata/docker` sees no change to `ARG VERSION` or the Debian package revision in the root `Dockerfile` and skips the `publish_tagged_images` job.
 
 ## Moving Docker to a new Citus major
 
 After packages for the new Citus major (`X.0.0`) are published on packagecloud (see [release.md](release.md)):
 
 1. On a branch of `citusdata/docker`, update `pkgvars` and `README.md` first if supported PostgreSQL majors also changed (along with the default `FROM postgres:<major>` in root `Dockerfile`, workflow matrices, and any added or removed `postgres-<major>/` directories).
-2. Run `update_docker` with `--prj_ver` (direct write mode for moving to a new major; add `--package-revision <N>` if the revision is not `1`):
+2. Run `update_docker` with `--prj_ver` (direct write mode for moving to the new Citus major `X.0.0`; add `--package-revision <N>` if the revision is not `1`):
 
 ```bash
 python -m tools.packaging_automation.update_docker \
   --exec_path /path/to/docker \
-  --prj_ver 16.0.0
+  --prj_ver X.0.0
 ```
 
 (If you adjust `pkgvars` later, re-run with `--render_only` so the render check passes.)
@@ -94,7 +94,7 @@ Every PR and push to `citusdata/docker` `master` runs the render-check workflow 
 
 Merging a PR to `citusdata/docker` `master` triggers the push publish workflow `.github/workflows/publish_docker_images_on_push.yml`:
 
-1. Builds and pushes the moving Docker Hub tags (`latest`, `alpine`, `postgres_17`, `postgres_18`, `postgres_19`, and `nightly` in its own job).
+1. Builds and pushes the moving Docker Hub tags (`latest`, `alpine`, `postgres_NN`, and `nightly` in its own job).
 2. Runs the release tagging script `scripts/tag_release.py` in `citusdata/docker`, which reads `ARG VERSION` and `ENV CITUS_VERSION` from the root `Dockerfile`:
    - Skips prereleases.
    - Creates and pushes annotated git tag `v<VERSION>` if it does not exist yet (never moves an existing tag).
@@ -117,7 +117,7 @@ gh workflow run publish_docker_images_on_manual.yml \
   --repo citusdata/docker \
   --ref master \
   -f trigger_type=tags \
-  -f tag_name=v15.0.0
+  -f tag_name=vX.Y.Z
 
 # Republish the nightly image
 gh workflow run publish_docker_images_on_manual.yml \
@@ -126,4 +126,4 @@ gh workflow run publish_docker_images_on_manual.yml \
   -f trigger_type=nightly
 ```
 
-`trigger_type` is required (`main`, `tags`, or `nightly`). `tag_name` is required when `trigger_type=tags` (must be a stable tag like `v15.0.0`) and must be omitted for `main` and `nightly`.
+`trigger_type` is required (`main`, `tags`, or `nightly`). `tag_name` is required when `trigger_type=tags` (must be a stable tag like `vX.Y.Z`) and must be omitted for `main` and `nightly`.
