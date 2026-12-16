@@ -37,7 +37,7 @@ Required input: `source_tag`. Optional inputs: `package_revision` (defaults to `
 
 ## Updating PostgreSQL minor versions in Docker
 
-PostgreSQL minor versions for Docker images live in the `pkgvars` file at the root of `citusdata/docker` (`master`), with entries like `postgres_18_version=18.7`. Docker's default PostgreSQL major is the one in the root `Dockerfile` `FROM postgres:<X.Y>` line in `citusdata/docker` (PostgreSQL 18 today), and `alpine/Dockerfile` uses that same major, so a minor bump of Docker's default PostgreSQL major also needs `postgres:<X.Y>-alpine` on Docker Hub and updates to both default PostgreSQL minor mentions in `README.md` (for the default image and the `alpine` image).
+PostgreSQL minor versions for Docker images live in the `pkgvars` file at the root of `citusdata/docker` (`master`), with entries like `postgres_18_version=18.7`. Docker's default PostgreSQL major is the one in the root `Dockerfile` `FROM postgres:<X.Y>` line in `citusdata/docker`, and `alpine/Dockerfile` uses that same major, so a minor bump of Docker's default PostgreSQL major also needs `postgres:<X.Y>-alpine` on Docker Hub and updates to both default PostgreSQL minor mentions in `README.md` (for the default image and the `alpine` image).
 
 Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so all required checks on each Citus sync PR (primarily the Citus build and test workflow `.github/workflows/build_and_test.yml`) pass before updating Docker (see [postgres-versions.md#postgresql-minor-release-checklist](postgres-versions.md#postgresql-minor-release-checklist)).
 
