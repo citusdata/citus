@@ -1,6 +1,6 @@
 # Docker images
 
-This guide covers how `citusdata/docker` updates Dockerfiles after Citus and PostgreSQL releases, how automatic tagging and publishing work, and how to trigger manual builds.
+This guide covers how `citusdata/docker` updates Dockerfiles after Citus and PostgreSQL releases, how automatic tagging and publishing work, how to trigger manual builds, and how to roll back a bad release.
 
 Agents: follow the rules in [SKILL.md](../SKILL.md) (ask the user before starting any update or publish workflow or pushing commits, and never move or delete a published git tag).
 
@@ -67,7 +67,7 @@ Complete the `citusdata/the-process` and `citusdata/citus` sync steps first so a
 
 4. Review the diff and open a PR against `citusdata/docker` `master`.
 
-When a PostgreSQL-minor-only PR merges to `citusdata/docker` `master`, the push publish workflow `.github/workflows/publish_docker_images_on_push.yml` rebuilds and republishes only the moving Docker Hub tags (`latest`, `alpine`, `postgres_NN`, and `nightly`). Versioned tags (for example `15.0.0`, `15.0.0-alpine`, `15.0.0-pg18`) keep the old PostgreSQL minor until the next Citus release, because the release tagging script `scripts/tag_release.py` in `citusdata/docker` sees no change to `ARG VERSION` or the Debian package revision in the root `Dockerfile` and skips the `publish_tagged_images` job.
+When a PostgreSQL-minor-only PR merges to `citusdata/docker` `master`, the push publish workflow `.github/workflows/publish_docker_images_on_push.yml` rebuilds and republishes only the moving Docker Hub tags (`latest`, `alpine`, `postgres_NN`, and `nightly`). Existing versioned tags (for example `15.0.0`, `15.0.0-alpine`, `15.0.0-pg18`) keep the PostgreSQL minor they were released with (the next Citus release publishes its own versioned tags with the updated minor, and only a new package revision of the current release republishes its existing versioned tags), because the release tagging script `scripts/tag_release.py` in `citusdata/docker` compares Docker Hub's versioned tags only against the Citus version and package revision in the Dockerfiles, sees they already match, and skips the `publish_tagged_images` job.
 
 ## Moving Docker to a new Citus major
 
@@ -88,18 +88,23 @@ python -m tools.packaging_automation.update_docker \
 
 ## Dockerfile render check
 
-Every PR and push to `citusdata/docker` `master` runs the render-check workflow `.github/workflows/check_dockerfiles.yml`. It executes `update_docker --exec_path "${GITHUB_WORKSPACE}" --render_only` and fails if any committed Dockerfile differs from the rendered output. Always edit `pkgvars` or the templates and re-render instead of hand-editing generated Dockerfiles.
+Every PR and push to `citusdata/docker` `master` runs the render-check workflow `.github/workflows/check_dockerfiles.yml`. It executes `update_docker --exec_path "${GITHUB_WORKSPACE}" --render_only` and fails if any committed Dockerfile differs from the rendered output. Always edit `pkgvars` or the templates and re-render instead of hand-editing generated Dockerfiles. On pull requests, the same workflow also runs the rollback check script `scripts/warn_version_rollback.py` in `citusdata/docker`, which prints a non-blocking warning if the PR moves the Citus version, package revision, or any PostgreSQL minor version backwards.
 
 ## Automatic tagging and publishing on merge
 
-Merging a PR to `citusdata/docker` `master` triggers the push publish workflow `.github/workflows/publish_docker_images_on_push.yml`:
+Docker Hub follows the newest commit on `citusdata/docker` `master`. Every branch-based publish checks the live tip of `origin/master` before building or pushing, including the push publish workflow `.github/workflows/publish_docker_images_on_push.yml`, its reusable tag publish workflow `.github/workflows/publish_docker_images_on_tag.yml`, the daily scheduled publish workflow `.github/workflows/publish_docker_images_cron.yml`, and manual `main` and `nightly` runs of the manual publish workflow `.github/workflows/publish_docker_images_on_manual.yml`. A run for an older commit (for example a re-run of an earlier workflow run) prints a warning and stops without building or pushing.
+
+Merging a PR to `citusdata/docker` `master` triggers `.github/workflows/publish_docker_images_on_push.yml`:
 
 1. Builds and pushes the moving Docker Hub tags (`latest`, `alpine`, `postgres_NN`, and `nightly` in its own job).
 2. Runs the release tagging script `scripts/tag_release.py` in `citusdata/docker`, which reads `ARG VERSION` and `ENV CITUS_VERSION` from the root `Dockerfile`:
-   - Skips prereleases.
-   - Creates and pushes annotated git tag `v<VERSION>` if it does not exist yet (never moves an existing tag).
-   - Decides whether versioned images need publishing: true when the tag was just created, points to the current commit, or `(ARG VERSION, package_revision)` changed compared to the previous commit (for example a `citus-2` bump).
-3. When `scripts/tag_release.py` marks publishing needed, the `publish_tagged_images` job in `publish_docker_images_on_push.yml` calls the reusable tag publish workflow `.github/workflows/publish_docker_images_on_tag.yml` to publish versioned tags (`X`, `X.Y`, `X.Y.Z` and their `-alpine` and `-pgNN` variants, such as `15.1.0-pg18`).
+   - Checks that the commit is still the live tip of `origin/master` and skips prereleases.
+   - Calls the versioned tag check in the Docker publish script `packaging_automation/publish_docker.py` (in `citusdata/tools`) to inspect Docker Hub's `X`, `X.Y`, and `X.Y.Z` tags across every regular image type (`latest`, `alpine`, and each `postgres_NN`), comparing them against the Citus version and package revision in each image's Dockerfile (Alpine images have no package revision).
+   - Creates and pushes annotated git tag `vX.Y.Z` if it does not exist yet (never moves an existing tag).
+   - Marks versioned images as needing publish whenever any `X`, `X.Y`, or `X.Y.Z` tag on Docker Hub is missing or does not match the Dockerfile's Citus version and package revision. Because this compares against Docker Hub instead of the previous commit, a package-revision or release run cancelled in the queue is published by the next run on `master`.
+3. When `scripts/tag_release.py` marks publishing needed, the `publish_tagged_images` job in `publish_docker_images_on_push.yml` calls `.github/workflows/publish_docker_images_on_tag.yml` at the current commit to publish the versioned tags (`X`, `X.Y`, `X.Y.Z` and their `-alpine` and `-pgNN` variants, such as `15.1.0-pg18`).
+
+If Docker Hub cannot be read during the check (for example due to a rate limit or login problem), the publish stops with an error; re-run the workflow after the problem clears.
 
 ## Manual Docker image publish
 
@@ -127,3 +132,21 @@ gh workflow run publish_docker_images_on_manual.yml \
 ```
 
 `trigger_type` is required (`main`, `tags`, or `nightly`). `tag_name` is required when `trigger_type=tags` (must be a stable tag like `vX.Y.Z`) and must be omitted for `main` and `nightly`.
+
+- **`main` and `nightly` runs** check the live tip of `origin/master` first and stop without building or pushing if the checked-out commit is older than the live tip.
+- **`tags` runs and hand-pushed git tags** (`.github/workflows/publish_docker_images_on_tag.yml`) write `X`, `X.Y`, and `X.Y.Z` only when the tag's commit is the live tip of `origin/master`. For any release that is not `master`'s current commit, the workflow writes only that release's exact `X.Y.Z` images (and `-alpine` and `-pgNN` variants) and refuses if Docker Hub already holds a newer Citus version or package revision there; the shared `X`, `X.Y`, and moving tags stay under `master`'s control.
+- If Docker Hub cannot be read (for example due to a rate limit or login problem), the publish stops with an error; re-run it after the problem clears.
+
+## Rolling back a bad Docker release
+
+There is no override flag to publish an older commit directly. To roll back Docker Hub to an older release, move `citusdata/docker` `master` back through a normal PR:
+
+1. Open a reviewed PR against `citusdata/docker` `master` that puts the older version back: revert the release or package-revision commit, or set the older PostgreSQL minor version in `pkgvars` (plus both default PostgreSQL minor mentions in `README.md` if reverting a minor bump of Docker's default PostgreSQL major) and re-render the Dockerfiles with `update_docker --render_only`.
+2. Expect the non-blocking rollback warning on that PR: `.github/workflows/check_dockerfiles.yml` runs `scripts/warn_version_rollback.py` and warns that the PR moves a version backwards, without failing the check.
+3. Merge the PR to `master`. `.github/workflows/publish_docker_images_on_push.yml` publishes the older release to the moving tags (`latest`, `alpine`, `postgres_NN`, and `nightly`) and, when the Citus version or package revision differs from Docker Hub, republishes `X`, `X.Y`, and `X.Y.Z` (and their `-alpine` and `-pgNN` variants) to match `master`.
+
+Notes:
+
+- **PostgreSQL minor versions and versioned tags**: versioned tags keep the PostgreSQL minor they were released with; a PostgreSQL minor bump or revert in `pkgvars` with no Citus change updates only the moving tags (`latest`, `alpine`, `postgres_NN`). If a Citus release shipped with a bad PostgreSQL minor, reverting `pkgvars` fixes the moving tags, while that release's versioned tags keep the bad minor until a new package revision of that release republishes them.
+- **Older commits before this publishing rule**: do not hand-push new `v*` git tags onto `citusdata/docker` commits from before this change, because GitHub runs the tagged commit's own older `.github/workflows/publish_docker_images_on_tag.yml` workflow without the tip-of-`master` checks.
+- **Alpine narrow known case**: a manual `tags` publish from an old tag commit can overwrite an Alpine-only fix at the same Citus version, because Alpine images build from source and have no package revision for the Docker Hub comparison.
