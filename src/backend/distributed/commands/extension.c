@@ -63,8 +63,8 @@ static List * GenerateGrantCommandsOnExtensionDependentFDWs(Oid extensionId);
 /*
  * ErrorIfUnstableCreateOrAlterExtensionStmt compares CITUS_EXTENSIONVERSION
  * and version given CREATE/ALTER EXTENSION statement will create/update to. If
- * they are not same in major or minor version numbers, this function errors
- * out. It ignores the schema version.
+ * they are not same in major version number, this function errors out. It
+ * ignores the minor and schema versions.
  */
 void
 ErrorIfUnstableCreateOrAlterExtensionStmt(Node *parseTree)
