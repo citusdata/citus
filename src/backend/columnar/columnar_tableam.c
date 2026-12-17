@@ -3101,8 +3101,8 @@ ParseVersionComponent(const char *version, char **endPtr)
 
 /*
  * MinorVersionsCompatibleRelaxedColumnar checks if two versions have the same major
- * version and their minor versions differ by at most 1. The schema version
- * (after '-') is ignored. Returns true if compatible, false otherwise.
+ * version. The minor version and the schema version (after '-') are ignored.
+ * Returns true if compatible, false otherwise.
  *
  * Version format expected: "major.minor-schema" (e.g., "13.1-2")
  */
@@ -3115,17 +3115,7 @@ MinorVersionsCompatibleRelaxedColumnar(char *leftVersion, char *rightVersion)
 	int leftMajor = ParseVersionComponent(leftVersion, &leftSep);
 	int rightMajor = ParseVersionComponent(rightVersion, &rightSep);
 
-	if (leftMajor != rightMajor)
-	{
-		return false;
-	}
-
-	int leftMinor = (*leftSep == '.') ? ParseVersionComponent(leftSep + 1, &leftSep) : 0;
-	int rightMinor = (*rightSep == '.') ? ParseVersionComponent(rightSep + 1, &rightSep) :
-					 0;
-
-	int diff = leftMinor - rightMinor;
-	return diff >= -1 && diff <= 1;
+	return leftMajor == rightMajor;
 }
 
 
