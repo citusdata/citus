@@ -87,8 +87,19 @@ How the citus upgrade test work:
 -   It installs the given citus version from `citus-pre-tar`.
 -   It creates a citus cluster(1 coordinator 2 workers).
 -   It reports the initial versions.
+-   In non-mixed runs, it creates a pristine companion database with both
+    extensions from the old package, before the regression schedules run.
 -   It installs the checked out citus version from `citus-post-tar`.
 -   It restarts the database and runs `ALTER EXTENSION citus UPGRADE`.
+-   It upgrades both extensions in the companion database and compares its
+    extension-owned function definitions (including `SET` configuration),
+    owners, ACLs and comments with a fresh installation of the new package.
+    Differences fail with a catalog diff and require a forward migration.
+    The baseline is the installed `citus-pre-tar`, not historical SQL regenerated
+    from the new checkout. Source comments and unused historical changes do not
+    cause failures. This is not a general schema/data equivalence test: aggregates,
+    tables, types and other non-function objects are not compared. Mixed runs
+    retain the old coordinator library and therefore do not run this comparison.
 -   It runs `after_citus_upgrade` schedule to verify that the upgrade is successful.
 -   It stops the cluster.
 

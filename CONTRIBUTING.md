@@ -201,6 +201,11 @@ Our coding conventions are documented in [STYLEGUIDE.md](STYLEGUIDE.md).
 
 ### Making SQL changes
 
+Product major.minor and both `citus` and `citus_columnar` SQL default versions
+must agree, including development versions. Product patch releases may retain
+the current SQL version. Keep the corresponding columnar upgrade and downgrade
+transitions in sync. Run `python3 ci/check_release_versions.py` to check this.
+
 Sometimes you need to make change to the SQL that the citus extension runs upon
 creations. The way this is done is by changing the last file in
 `src/backend/distributed/sql`, or creating it if the last file is from a
@@ -229,6 +234,13 @@ style `#include` statements like this:
 ```
 #include "udfs/myudf/9.0-1.sql"
 ```
+
+Changing an already released snapshot does not replay it on installed databases.
+Include the new definition in a forward migration reachable from the previous
+release's SQL version. Upgrade tests compare actual extension-owned function
+definitions, configuration, privileges and comments against a fresh installation.
+Historical parity additions and source comments are not rejected merely because
+they change old files.
 
 #### Other SQL
 

@@ -53,6 +53,10 @@ jobs:
       options: --user root
     steps:
     - uses: actions/checkout@v5
+    - name: Check release SQL versions
+      run: |
+        python3 -m unittest discover -s ci -p 'test_release_versions.py'
+        python3 ci/check_release_versions.py
     - name: Check Snapshots
       run: |
         git config --global --add safe.directory ${GITHUB_WORKSPACE}

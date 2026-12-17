@@ -1,5 +1,49 @@
 import psycopg
 import pytest
+from upgrade.catalog import FUNCTION_CATALOG_QUERY, assert_same_function_catalog
+
+
+@pytest.mark.parametrize(
+    "change, routine",
+    [
+        (
+            "ALTER PROCEDURE citus_finish_citus_upgrade() SET search_path = public",
+            "citus_finish_citus_upgrade",
+        ),
+        ("ALTER FUNCTION citus_version() IMMUTABLE", "citus_version"),
+        ("REVOKE EXECUTE ON FUNCTION citus_version() FROM PUBLIC", "citus_version"),
+    ],
+)
+def test_upgrade_catalog_detects_routine_drift(coord, change, routine):
+    with coord.cur() as cur:
+        cur.execute("BEGIN; SET LOCAL search_path = pg_catalog")
+        try:
+            cur.execute(FUNCTION_CATALOG_QUERY)
+            before = cur.fetchone()[0]
+            cur.execute(change)
+            cur.execute(FUNCTION_CATALOG_QUERY)
+            after = cur.fetchone()[0]
+            with pytest.raises(RuntimeError, match=routine):
+                assert_same_function_catalog(before, after)
+        finally:
+            cur.execute("ROLLBACK")
+
+
+def test_upgrade_catalog_ignores_unowned_functions_and_source_comments(coord):
+    with coord.cur() as cur:
+        cur.execute("BEGIN; SET LOCAL search_path = pg_catalog")
+        try:
+            cur.execute(FUNCTION_CATALOG_QUERY)
+            before = cur.fetchone()[0]
+            cur.execute(
+                "-- Historical SQL comments do not change the function catalog.\n"
+                "CREATE FUNCTION public.not_an_extension_function() RETURNS int "
+                "LANGUAGE sql AS 'SELECT 1'"
+            )
+            cur.execute(FUNCTION_CATALOG_QUERY)
+            assert_same_function_catalog(before, cur.fetchone()[0])
+        finally:
+            cur.execute("ROLLBACK")
 
 
 def test_create_drop_citus(coord):
