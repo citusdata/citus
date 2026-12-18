@@ -25,7 +25,7 @@ Follow these steps in order when updating a PostgreSQL minor version (for exampl
    done
    ```
 
-   Open one PR per matching branch updating `versions.json`, validate each file locally with the `the-process` validator script `python3 .github/scripts/versions.py validate versions.json`, and merge.
+   Open one PR per matching branch updating `versions.json`, validate each file locally (on `master`, run `python3 .github/scripts/versions.py validate versions.json`; on a release branch, fetch `versions.py` from `origin/master` first as shown in [Shared version scripts and compatibility checks](#shared-version-scripts-and-compatibility-checks)), and merge.
 
 2. **`citusdata/citus` (automatic sync PRs, before Docker)**: after each `the-process` PR merges, `build-test-images.yml` publishes new CI images and triggers the sync workflow `.github/workflows/sync-ci-versions.yml` in `citusdata/citus`. Review and merge the `automation/ci-versions-<citus-branch>` PR opened for every `citus` branch (`main` and `release-X.Y`) whose `.github/ci-versions.json` (read by Citus CI workflows) follows that `the-process` line. Each sync PR updates `.github/ci-versions.json` and the `pgenv` PostgreSQL installer lines in `.devcontainer/Dockerfile` (the Citus devcontainer setup file). Wait for all required checks on each sync PR (primarily the main build and test workflow `.github/workflows/build_and_test.yml`, which reports the aggregate `CI` check on `main` and `release-13.2` and newer) to pass before updating `citusdata/docker`.
    - If a sync PR shows a real break that needs a Citus code change, push the fix onto the open sync PR (see [Pushing fixes onto an open sync PR](#pushing-fixes-onto-an-open-sync-pr)), and ship it as a normal Citus patch release (see [release.md](release.md)).
@@ -39,8 +39,8 @@ Follow these steps in order when updating a PostgreSQL minor version (for exampl
 
 ## Files and ownership
 
-- `versions.json` at the root of each branch in `citusdata/the-process` (such as `master`, `release-14`, `release-13`, `release-12`) is the source of truth for that line's CI container images. The image build workflow `.github/workflows/build-test-images.yml` and its helper script `.github/scripts/versions.py` in `the-process` read it.
-- `.github/ci-versions.json` in `citusdata/citus` (on `main` and each supported `release-X.Y` branch) stores the versions that Citus CI runs against. In addition to the synced fields from `versions.json`, it stores three tracking fields: `the_process_branch` (which `the-process` branch this `citus` branch follows), `the_process_sha` (the 40-character commit SHA in `the-process` that built the images), and `image_suffix` (the tag suffix `-v<first 7 chars>` for release builds or `-dev-<first 7 chars>` for preview builds). The shared action `.github/actions/load-ci-versions/action.yml` (backed by `.github/scripts/ci_versions.py`) reads it for `build_and_test.yml`, `packaging-test-pipelines.yml`, `nightly_arm64.yml`, `nightly_cassert.yml`, `asan.yml`, and `codeql.yml`. `citus` is the only writer of `.github/ci-versions.json`.
+- `versions.json` at the root of each branch in `citusdata/the-process` (such as `master`, `release-14`, `release-13`, `release-12`) is the source of truth for that line's CI container images. `master` owns the shared reusable image build workflow `.github/workflows/reusable-build-test-images.yml` and the helper scripts `.github/scripts/versions.py` and `.github/scripts/notify_citus.py`. On `master`, `.github/workflows/build-test-images.yml` calls `./.github/workflows/reusable-build-test-images.yml`; on release branches, `.github/workflows/build-test-images.yml` is a short stub calling `citusdata/the-process/.github/workflows/reusable-build-test-images.yml@master` (passing `scripts_ref: master`), and release branches carry no copy of `versions.py` or `notify_citus.py`.
+- `.github/ci-versions.json` in `citusdata/citus` (on `main` and each supported `release-X.Y` branch) stores the versions that Citus CI runs against. In addition to the synced fields from `versions.json`, it stores three tracking fields: `the_process_branch` (which `the-process` branch this `citus` branch follows), `the_process_sha` (the 40-character commit SHA in `the-process` that built the images), and `image_suffix` (the tag suffix `-v<first 7 chars>` for release builds or `-dev-<first 7 chars>` for preview builds). `main` owns the shared action `.github/actions/load-ci-versions/action.yml` and its script `.github/scripts/ci_versions.py`; workflows on `main` (`build_and_test.yml`, `packaging-test-pipelines.yml`, `nightly_arm64.yml`, `nightly_cassert.yml`, `asan.yml`, and `codeql.yml`) use `./.github/actions/load-ci-versions`, while `release-X.Y` branches carry only `.github/ci-versions.json` and call `citusdata/citus/.github/actions/load-ci-versions@main` (with no local copy of the action or scripts). `citus` is the only writer of `.github/ci-versions.json`.
 - `.devcontainer/Dockerfile` in `citusdata/citus` installs PostgreSQL using the `pgenv` version manager (`pgenv build` and `pgenv switch` lines), which stay in sync with `.github/ci-versions.json`.
 
 ### Fields in `the-process` `versions.json`
@@ -54,9 +54,35 @@ Follow these steps in order when updating a PostgreSQL minor version (for exampl
 | `upgrade_from` | Map of PostgreSQL major to prior Citus release tags baked into upgrade test images. **Latest minor rule**: for each Citus major listed under a PostgreSQL major, the newest tag must be from that Citus major's latest minor version; any patch of that minor is valid, and older baseline tags may stay in the list. |
 | `style_checker_tools_version` | Version tag of the style checker tools image. |
 
+## Shared version scripts and compatibility checks
+
+Release branches in `citusdata/citus` and `citusdata/the-process` do not carry their own copies of the version scripts:
+
+- `citus` `release-X.Y` workflows call `citusdata/citus/.github/actions/load-ci-versions@main`.
+- `the-process` `release-*` branches call `citusdata/the-process/.github/workflows/reusable-build-test-images.yml@master` (passing `scripts_ref: master` so the reusable workflow restores `.github/scripts` from `master`).
+
+Two CI checks prevent changes on `main` or `master` from breaking older release lines:
+
+- On `citusdata/citus` `main`, the `check-ci-versions-compat` job in `.github/workflows/build_and_test.yml` (backed by `.github/scripts/check_ci_versions_compat.py` and required by the aggregate `CI` gate job) runs `main`'s loader against `.github/ci-versions.json` on every `release-X.Y` branch and verifies every output declared in `.github/actions/load-ci-versions/action.yml`.
+- On `citusdata/the-process` `master`, `.github/workflows/test-scripts.yml` runs `.github/scripts/check_release_compat.py` against `versions.json` on every `release-*` branch.
+
+Because both checks block merges, schema changes to `.github/ci-versions.json` or `versions.json` follow three steps:
+
+1. Add support for the new field as optional on `citus` `main` or `the-process` `master`.
+2. Add the field to every supported release branch's version file.
+3. Make the field required on `main` or `master`.
+
+When validating `versions.json` or running `circleci/images/Makefile` locally on a `the-process` release branch (where `.github/scripts/versions.py` does not exist), fetch `versions.py` from `origin/master` first and pass `VERSIONS_SCRIPT` to `make`:
+
+```bash
+git show origin/master:.github/scripts/versions.py > /tmp/versions.py
+python3 /tmp/versions.py validate versions.json
+make -C circleci/images VERSIONS_SCRIPT=/tmp/versions.py <target>
+```
+
 ## Normal PostgreSQL minor bump or style checker update
 
-1. For a PostgreSQL minor bump, find every branch in `citusdata/the-process` (`master` and each `release-*` branch) whose `versions.json` lists that PostgreSQL major (see [PostgreSQL minor release checklist](#postgresql-minor-release-checklist)) and open one PR per matching branch. For a style checker update, open a PR against each branch whose `style_checker_tools_version` is changing. Validate each edited file locally with `python3 .github/scripts/versions.py validate versions.json`.
+1. For a PostgreSQL minor bump, find every branch in `citusdata/the-process` (`master` and each `release-*` branch) whose `versions.json` lists that PostgreSQL major (see [PostgreSQL minor release checklist](#postgresql-minor-release-checklist)) and open one PR per matching branch. For a style checker update, open a PR against each branch whose `style_checker_tools_version` is changing. Validate each edited file locally (on `master`, run `python3 .github/scripts/versions.py validate versions.json`; on a release branch, fetch `versions.py` from `origin/master` first as shown in [Shared version scripts and compatibility checks](#shared-version-scripts-and-compatibility-checks)).
 2. When the PR merges, `build-test-images.yml` builds and pushes the CI images to GitHub Container Registry (`ghcr.io/citusdata/`) with suffix `-v<first 7 chars of the-process SHA>` and sends the `citus-ci-images-ready` repository dispatch event to `citusdata/citus`.
 3. In `citusdata/citus`, the version sync workflow `.github/workflows/sync-ci-versions.yml` (backed by `.github/scripts/sync_ci_versions.py`) finds every `citus` branch (`main` and `release-X.Y`) whose `.github/ci-versions.json` sets `the_process_branch` to that line. It verifies every required image exists in `ghcr.io/citusdata/`, refuses to move `the_process_sha` backwards, refuses changes to the set of PostgreSQL majors, and opens or updates one PR on branch `automation/ci-versions-<citus-branch>` updating `.github/ci-versions.json` and the PostgreSQL `pgenv` lines in `.devcontainer/Dockerfile`.
 4. Wait for all required checks on each sync PR (primarily `.github/workflows/build_and_test.yml`) to pass and merge it.
@@ -119,10 +145,16 @@ gh workflow run dependency-security-sync.yml \
 
 ## Starting a release line and splitting a shared `the-process` line
 
-When a new `release-X.Y` branch is created from `citus` `main`, it starts with `main`'s `.github/ci-versions.json` (`"the_process_branch": "master"`). Two `citus` branches (`main` and `release-X.Y`) can share `the-process` `master` while they support the exact same PostgreSQL majors; `sync-ci-versions.yml` opens a separate sync PR for each branch.
+When cutting a new `release-X.Y` branch from `citus` `main`:
+
+1. Keep `.github/ci-versions.json` (starting with `main`'s `"the_process_branch": "master"`).
+2. Switch each CI workflow from `uses: ./.github/actions/load-ci-versions` to `uses: citusdata/citus/.github/actions/load-ci-versions@main`.
+3. Remove the branch's copy of `.github/actions/load-ci-versions/`, `.github/scripts/`, and `main`-only workflows or jobs (`sync-ci-versions.yml`, `weekly-release-drift.yml`, the `check-ci-versions-compat` job and its entry in `ci-gate.needs`, and the CI script unit-test step in `build_and_test.yml`).
+
+Two `citus` branches (`main` and `release-X.Y`) can share `the-process` `master` while they support the exact same PostgreSQL majors; `sync-ci-versions.yml` opens a separate sync PR for each branch.
 
 When `main` is ready to add or drop a PostgreSQL major without changing `release-X.Y`:
 
-1. Create branch `release-X` from `master` in `citusdata/the-process`, change `"line"` in its `versions.json` to `"release-X"`, and let `build-test-images.yml` publish release images for `release-X`.
+1. Create branch `release-X` from `master` in `citusdata/the-process`. Keep `versions.json` (updating `"line"` to `"release-X"`) and the image definitions under `circleci/images/`, remove `.github/scripts/` and `master`-only workflows (`reusable-build-test-images.yml`, `test-scripts.yml`, `dependency-security-sync.yml`, and `dependency-security-post-merge.yml`), and replace `.github/workflows/build-test-images.yml` with the release-branch stub copied from an existing `release-*` branch (calling `citusdata/the-process/.github/workflows/reusable-build-test-images.yml@master` with `scripts_ref: master`). Let `build-test-images.yml` publish release images for `release-X`.
 2. Open a PR on `citus` `release-X.Y` updating `the_process_branch` to `"release-X"` together with the new `the_process_sha` and `image_suffix`.
 3. Update `the-process` `master` for `main`'s new PostgreSQL majors.
