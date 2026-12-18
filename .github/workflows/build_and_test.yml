@@ -49,6 +49,14 @@ jobs:
           sparse-checkout: .github
       - id: load-versions
         uses: ./.github/actions/load-ci-versions
+  check-ci-versions-compat:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github
+      - name: Check load-ci-versions compatibility with release branches
+        run: python3 -B .github/scripts/check_ci_versions_compat.py
   check-sql-snapshots:
     needs: params
     runs-on: ubuntu-24.04
@@ -510,6 +518,7 @@ jobs:
     if: always()
     needs:
     - params
+    - check-ci-versions-compat
     - check-sql-snapshots
     - check-style
     - build
