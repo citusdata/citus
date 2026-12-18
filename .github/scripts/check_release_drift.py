@@ -41,6 +41,7 @@ THE_PROCESS_IMAGE_PATHS = (
     ".github/scripts/versions.py",
     ".github/scripts/notify_citus.py",
     ".github/workflows/build-test-images.yml",
+    ".github/workflows/reusable-build-test-images.yml",
 )
 THE_PROCESS_IMAGE_PREFIX = "circleci/images/"
 

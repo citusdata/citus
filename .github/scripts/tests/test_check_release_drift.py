@@ -273,21 +273,30 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
         }
         self.assertEqual(drift.run_all_checks(client), [])
 
-        client.compares[("citusdata/the-process", SHA_MASTER, SHA_MASTER_NEWER)] = {
-            "status": "ahead",
-            "files": ["circleci/images/extbuilder/Dockerfile"],
-        }
-        items = drift.run_all_checks(client)
-        self.assertEqual(len(items), 2)
-        self.assertTrue(all(not item.could_not_check for item in items))
-        self.assertEqual(
-            {item.where for item in items},
-            {
-                "citusdata/citus@main:.github/ci-versions.json",
-                "citusdata/citus@release-15.0:.github/ci-versions.json",
-            },
-        )
-        self.assertTrue(all("the-process commit SHA" in item.what for item in items))
+        for changed_path in (
+            "circleci/images/extbuilder/Dockerfile",
+            ".github/workflows/reusable-build-test-images.yml",
+        ):
+            with self.subTest(changed_path=changed_path):
+                client.compares[
+                    ("citusdata/the-process", SHA_MASTER, SHA_MASTER_NEWER)
+                ] = {
+                    "status": "ahead",
+                    "files": [changed_path],
+                }
+                items = drift.run_all_checks(client)
+                self.assertEqual(len(items), 2)
+                self.assertTrue(all(not item.could_not_check for item in items))
+                self.assertEqual(
+                    {item.where for item in items},
+                    {
+                        "citusdata/citus@main:.github/ci-versions.json",
+                        "citusdata/citus@release-15.0:.github/ci-versions.json",
+                    },
+                )
+                self.assertTrue(
+                    all("the-process commit SHA" in item.what for item in items)
+                )
 
     def test_devcontainer_drift_is_flagged(self):
         client = FakeDriftClient()
