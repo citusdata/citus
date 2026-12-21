@@ -807,17 +807,18 @@ def check_docker(client, stable_tags, newest_stable, http_get, apt_packages=None
         return load_items
 
     dockerfile_text, docker_version, docker_revision = loaded
-    docker_tag = release_parsers.parse_citus_tag(f"v{docker_version}")
+    docker_tag = release_parsers.parse_dockerfile_version(docker_version)
     items = []
 
     if newest_stable is not None:
         items.extend(_check_docker_version_rule(docker_tag, stable_tags, newest_stable))
-    items.extend(
-        _capture_source("Docker", _check_docker_hub_tag, http_get, docker_version)
-    )
-    items.extend(
-        _capture_source("Docker", _check_docker_git_tag, client, docker_version)
-    )
+    if not docker_tag.is_prerelease:
+        items.extend(
+            _capture_source("Docker", _check_docker_hub_tag, http_get, docker_version)
+        )
+        items.extend(
+            _capture_source("Docker", _check_docker_git_tag, client, docker_version)
+        )
 
     from_match = DOCKERFILE_FROM_PG_RE.search(dockerfile_text)
     if not from_match:
@@ -831,11 +832,12 @@ def check_docker(client, stable_tags, newest_stable, http_get, apt_packages=None
         )
     else:
         default_pg_major = from_match.group("major")
-        items.extend(
-            _check_docker_package_revision(
-                docker_tag, docker_revision, default_pg_major, apt_packages
+        if not docker_tag.is_prerelease:
+            items.extend(
+                _check_docker_package_revision(
+                    docker_tag, docker_revision, default_pg_major, apt_packages
+                )
             )
-        )
         items.extend(
             _capture_source("Docker", _check_docker_readme_pg, client, default_pg_major)
         )

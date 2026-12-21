@@ -416,6 +416,27 @@ class WeeklyReleaseDriftTests(unittest.TestCase):
         self.assertEqual(items[0].category, "Docker")
         self.assertIn("needs a manual Docker PR", items[0].expected)
 
+    def test_prerelease_docker_version_is_flagged_without_crashing(self):
+        client = FakeDriftClient()
+        http = FakeHttp()
+        client.files[("citusdata/docker", "Dockerfile", "master")] = (
+            "FROM postgres:18.7\n"
+            "ARG VERSION=15.0.0-rc.1\n"
+            "ENV CITUS_VERSION=${VERSION}.citus-1\n"
+        )
+        client.tags["citusdata/docker"] = []
+        http.responses[drift.APT_PACKAGES_INDEX_URL] = (
+            200,
+            http.responses[drift.APT_PACKAGES_INDEX_URL][1]
+            + "\nPackage: postgresql-18-citus-15.0\nVersion: 15.0.0-rc.1.citus-2\n",
+        )
+
+        items = drift.run_all_checks(client, http_get=http)
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].could_not_check)
+        self.assertEqual(items[0].what, "Docker Citus minor version")
+        self.assertEqual(items[0].found, "15.0.0-rc.1")
+
     def test_docker_minor_revision_hub_tag_git_tag_and_readme_drift(self):
         client = FakeDriftClient()
         http = FakeHttp()
