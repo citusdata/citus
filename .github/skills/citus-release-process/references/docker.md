@@ -11,8 +11,9 @@ The Docker release rule lives in the shared policy module `packaging_automation/
 The root `Dockerfile` on `citusdata/docker` `master` records the current Citus version in `ARG VERSION` and the Debian package revision in `ENV CITUS_VERSION` (for example `${VERSION}.citus-1`). Compared to the major line of `ARG VERSION`:
 
 - **New minor on the current major** (`X.Y.0`): updates Dockerfiles automatically.
-- **Same version with a higher package revision** (for example `citus-2` after `citus-1`): updates Dockerfiles automatically.
-- **Patch on the current major** (`X.Y.Z`, `Z > 0`): skipped by default; pass input `force_docker=true` to the Docker update workflow (`update_version.yml`) to include a patch.
+- **Same version with a higher package revision** (for example `citus-2` after `citus-1`): updates Dockerfiles automatically (the same version and revision is skipped).
+- **Newer patch on the current major** (`X.Y.Z`, `Z > 0`): skipped by default; pass input `force_docker=true` to the Docker update workflow (`update_version.yml`) to include a patch.
+- **Older version or lower package revision on the current major**: fails on purpose (moving Docker backwards is rejected).
 - **Older major or prerelease** (`beta` / `rc`): skipped by default, and rejected if `force_docker=true` is set.
 - **Newer Citus major** (for example `16.0.0` while `Dockerfile` is on `15.x`): fails on purpose; move Docker to the new major with a manual PR first.
 

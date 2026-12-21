@@ -19,8 +19,10 @@ In `citusdata/packaging`, the `all-citus` branch builds OS packages for packagec
 | Patch on current line | `v15.1.1` | Opened | Opened | Skipped by default; force if needed (see [docker.md](docker.md)) |
 | Release on older line | `v14.2.1` | Opened | Skipped (PGXN only moves forward) | Skipped |
 | Beta / prerelease | `v15.1.0_beta1` | Opened | Skipped | Skipped |
-| New package revision | `v15.1.0` (package revision `2`) | Opened | Skipped (no revision on PGXN) | Opens PR automatically if Docker is already on that version |
+| New package revision | `v15.1.0` (package revision `2`) | Opened | Skipped (no revision on PGXN) | Opens PR automatically for a higher revision of Docker's current version or a new minor (`X.Y.0`) on Docker's current major; see rule below |
 | New Citus major | `v16.0.0` | Opened | Opened | Fails on purpose; requires a manual Docker PR (see [docker.md](docker.md)) |
+
+Docker follows `decide_docker_release` in `citusdata/tools` (`packaging_automation/docker_release_policy.py`): it updates automatically for a higher package revision of the same version Docker ships and for a new minor (`X.Y.0`) on Docker's current major; newer patch releases need `force_docker=true`; older majors and prereleases are skipped; an older version or lower package revision on Docker's current major fails (moving backwards is rejected); a newer major fails until Docker is moved by hand (see [docker.md#the-docker-release-rule](docker.md#the-docker-release-rule)).
 
 ## Step 1: Run the release workflow
 
