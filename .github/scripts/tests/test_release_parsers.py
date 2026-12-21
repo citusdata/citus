@@ -76,13 +76,26 @@ class ReleaseParsersTests(unittest.TestCase):
         self.assertEqual(version, "15.0.0")
         self.assertEqual(revision, 2)
 
-        with self.assertRaises(ValueError):
-            release_parsers.parse_dockerfile_release("FROM postgres:18.7\n")
-        with self.assertRaises(ValueError):
-            release_parsers.parse_dockerfile_release(
-                "ARG VERSION=15.0.0\nARG VERSION=15.0.1\n"
-                "ENV CITUS_VERSION=${VERSION}.citus-1\n"
-            )
+        for candidate in ("15.0.0-rc.1", "15.0.0_beta1", "15.0.0-beta", "15.0.0_rc.2"):
+            with self.subTest(version=candidate):
+                dockerfile = (
+                    f"ARG VERSION={candidate}\nENV CITUS_VERSION=${{VERSION}}.citus-1\n"
+                )
+                self.assertEqual(
+                    release_parsers.parse_dockerfile_release(dockerfile),
+                    (candidate, 1),
+                )
+
+        for bad_dockerfile in (
+            "FROM postgres:18.7\n",
+            "ARG VERSION=15.0.0\nARG VERSION=15.0.1\n"
+            "ENV CITUS_VERSION=${VERSION}.citus-1\n",
+            "ARG VERSION=15.0.0-alpha1\nENV CITUS_VERSION=${VERSION}.citus-1\n",
+            "ARG VERSION=015.0.0\nENV CITUS_VERSION=${VERSION}.citus-1\n",
+        ):
+            with self.subTest(bad_dockerfile=bad_dockerfile):
+                with self.assertRaises(ValueError):
+                    release_parsers.parse_dockerfile_release(bad_dockerfile)
 
     def test_parses_current_pkgvars_files(self):
         self.assertEqual(

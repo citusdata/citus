@@ -15,6 +15,14 @@ CITUS_TAG_RE = re.compile(
     r"(?:_(?P<stage>[A-Za-z][A-Za-z0-9]*))?$"
 )
 
+# Copied from citusdata/tools packaging_automation/common_validations.py
+# CITUS_SOURCE_TAG_PATTERN (owner), without the leading "v".
+DOCKERFILE_VERSION_VALUE_RE = re.compile(
+    r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:[-_](?P<stage>(?:beta|rc)(?:\.?\d+)?))?$",
+    re.ASCII,
+)
+
 # Copied from citusdata/tools packaging_automation/docker_release_policy.py (owner).
 DOCKERFILE_ARG_VERSION_LINE_RE = re.compile(
     r"^ARG[ \t]+VERSION(?:=|[ \t]|\r?$).*$", re.MULTILINE
@@ -24,7 +32,8 @@ DOCKERFILE_ENV_CITUS_LINE_RE = re.compile(
     r"^ENV[ \t]+CITUS_VERSION(?:=|[ \t]|\r?$).*$", re.MULTILINE
 )
 DOCKERFILE_ENV_CITUS_RE = re.compile(
-    r"^ENV[ \t]+CITUS_VERSION=\$\{VERSION\}\.citus-(?P<revision>[1-9]\d*)[ \t]*\r?$"
+    r"^ENV[ \t]+CITUS_VERSION=\$\{VERSION\}\.citus-(?P<revision>[1-9]\d*)[ \t]*\r?$",
+    re.ASCII,
 )
 
 
@@ -80,6 +89,24 @@ def parse_citus_tag(tag):
     )
 
 
+def parse_dockerfile_version(version):
+    """Parse an ARG VERSION value from a Citus Dockerfile into a CitusVersion.
+
+    Copied from citusdata/tools packaging_automation/common_validations.py
+    parse_citus_source_tag (owner).
+    """
+    match = DOCKERFILE_VERSION_VALUE_RE.fullmatch(version)
+    if not match:
+        return None
+    return CitusVersion(
+        tag=f"v{version}",
+        major=int(match.group("major")),
+        minor=int(match.group("minor")),
+        patch=int(match.group("patch")),
+        stage=match.group("stage"),
+    )
+
+
 def parse_dockerfile_release(dockerfile_text):
     """Return (version, package_revision) from a Citus Dockerfile.
 
@@ -92,7 +119,7 @@ def parse_dockerfile_release(dockerfile_text):
     if not arg_match:
         raise ValueError(f"Unrecognized ARG VERSION line: {arg_lines[0]!r}")
     version = arg_match.group("version")
-    if parse_citus_tag(f"v{version}") is None:
+    if parse_dockerfile_version(version) is None:
         raise ValueError(f"Invalid Citus version in ARG VERSION: {version!r}")
 
     env_lines = DOCKERFILE_ENV_CITUS_LINE_RE.findall(dockerfile_text)
