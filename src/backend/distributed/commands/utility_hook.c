@@ -862,11 +862,11 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		bool isAlterExtensionUpdateCitusStmt = isCreateAlterExtensionUpdateCitusStmt &&
 											   IsA(parsetree, AlterExtensionStmt);
 
-		bool shouldMarkObjects = false;
+		bool shouldProcessAlterExtensionStmt = false;
 
 		if (isAlterExtensionUpdateCitusStmt)
 		{
-			shouldMarkObjects = ShouldMarkObjectsOnCitusUpdate(
+			shouldProcessAlterExtensionStmt = ShouldMarkObjectsOnCitusUpdate(
 				castNode(AlterExtensionStmt, parsetree));
 
 			/*
@@ -887,7 +887,7 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 			 */
 			PostprocessAlterExtensionCitusStmtForCitusColumnar(parsetree);
 
-			if (shouldMarkObjects)
+			if (shouldProcessAlterExtensionStmt)
 			{
 				PostprocessAlterExtensionCitusUpdateStmt(parsetree);
 			}

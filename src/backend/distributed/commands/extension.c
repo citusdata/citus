@@ -49,7 +49,9 @@ static char * ExtractNewExtensionVersion(Node *parseTree);
 static void AddSchemaFieldIfMissing(CreateExtensionStmt *stmt);
 static List * FilterDistributedExtensions(List *extensionObjectList);
 static List * ExtensionNameListToObjectAddressList(List *extensionObjectList);
-static bool HasCurrentDistributedObjectSupport(const char *version);
+static bool IsAtOrAboveObjectMarkingCutoff(const char *version);
+static bool ParseCitusExtensionVersion(const char *version, int *major, int *minor,
+									   int *revision);
 static void MarkExistingObjectDependenciesDistributedIfSupported(void);
 static List * GetAllViews(void);
 static bool ShouldPropagateExtensionCommand(Node *parseTree);
@@ -503,24 +505,52 @@ ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt)
 												 false);
 	const char *installedVersion = get_extension_version(extension.objectId);
 
-	return !HasCurrentDistributedObjectSupport(installedVersion) &&
+	return !IsAtOrAboveObjectMarkingCutoff(installedVersion) &&
 		   !InstalledAndAvailableVersionsSame();
 }
 
 
 /*
- * HasCurrentDistributedObjectSupport checks for SQL version 13.1-1 or later.
+ * IsAtOrAboveObjectMarkingCutoff checks for SQL version 13.1-1 or later.
  * Database propagation was the last addition. Advance the cutoff when a new
  * object type needs marking on upgrade. Unknown labels keep the old behavior.
  */
 static bool
-HasCurrentDistributedObjectSupport(const char *version)
+IsAtOrAboveObjectMarkingCutoff(const char *version)
 {
-	const int cutoff[] = { 13, 1, 1 };
-	const char separators[] = { '.', '-', '\0' };
-	int comparison = 0;
+	int major = 0;
+	int minor = 0;
+	int revision = 0;
 
-	for (int i = 0; i < lengthof(cutoff); i++)
+	if (!ParseCitusExtensionVersion(version, &major, &minor, &revision))
+	{
+		return false;
+	}
+
+	if (major != 13)
+	{
+		return major > 13;
+	}
+	if (minor != 1)
+	{
+		return minor > 1;
+	}
+
+	return revision >= 1;
+}
+
+
+/*
+ * ParseCitusExtensionVersion accepts only major.minor-revision with no
+ * leading zeros in any component.
+ */
+static bool
+ParseCitusExtensionVersion(const char *version, int *major, int *minor, int *revision)
+{
+	int *components[] = { major, minor, revision };
+	const char separators[] = { '.', '-', '\0' };
+
+	for (int i = 0; i < lengthof(components); i++)
 	{
 		char *end = NULL;
 		unsigned long component = strtoul(version, &end, 10);
@@ -530,14 +560,11 @@ HasCurrentDistributedObjectSupport(const char *version)
 			return false;
 		}
 
-		if (comparison == 0)
-		{
-			comparison = (int) component - cutoff[i];
-		}
+		*components[i] = (int) component;
 		version = end + 1;
 	}
 
-	return comparison >= 0;
+	return true;
 }
 
 
@@ -844,7 +871,7 @@ IsCreateAlterExtensionUpdateCitusStmt(Node *parseTree)
 	 * Now that we have CreateExtensionStmt or AlterExtensionStmt,
 	 * check if it is run for/on citus
 	 */
-	return strcmp(extensionName, "citus") == 0;
+	return (strncasecmp(extensionName, "citus", NAMEDATALEN) == 0);
 }
 
 
