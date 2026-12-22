@@ -5,6 +5,7 @@ test: isolation_update_node_lock_writes
 test: isolation_ensure_dependency_activate_node
 test: isolation_add_node_vs_reference_table_operations
 test: isolation_create_table_vs_add_remove_node
+test: isolation_activate_node_vs_truncate
 test: isolation_master_update_node
 test: isolation_shouldhaveshards
 test: isolation_extension_commands
@@ -109,6 +110,7 @@ test: isolation_ref_update_delete_upsert_vs_all_on_mx
 test: isolation_dis2ref_foreign_keys_on_mx
 test: isolation_metadata_sync_deadlock
 test: isolation_ddl_vs_metadata_sync_locks
+test: isolation_metadata_sync_releases_locks
 test: isolation_replicated_dist_on_mx
 test: isolation_replicate_reference_tables_to_coordinator
 test: isolation_multiuser_locking

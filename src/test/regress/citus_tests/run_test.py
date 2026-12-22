@@ -239,6 +239,7 @@ DEPS = {
     "isolation_schema_based_sharding_from_any_node": TestDeps(
         None, ["isolation_setup"]
     ),
+    "isolation_activate_node_vs_truncate": TestDeps(None, ["isolation_setup"]),
     "isolation_extension_commands": TestDeps(
         None, ["isolation_setup", "isolation_add_remove_node"]
     ),
