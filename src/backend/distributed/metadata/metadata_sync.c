@@ -54,6 +54,7 @@
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -136,6 +137,8 @@ static char * ShellTableSharesQuery(int shareCount);
 static bool CreateObjectsInParallel(MetadataSyncContext *context,
 									List *objectAddressList);
 static bool HasTruncatedArrayTypeName(const ObjectAddress *objectAddress);
+static ResourceOwner StartTemporaryLocks(MetadataSyncContext *context);
+static void ReleaseTemporaryLocks(ResourceOwner savedOwner);
 static char * ColocationMetadataBatchCommand(List *valueRows);
 static char * TenantSchemaMetadataBatchCommand(List *valueRows);
 static void AppendRelationMetadataBatchRows(Oid relationId,
@@ -6032,9 +6035,12 @@ SendDependencyCreationCommands(MetadataSyncContext *context)
 		{
 			/* dependency creation commands */
 			bool bundlePartitionMetadata = true;
+			ResourceOwner savedOwner = StartTemporaryLocks(context);
 			List *ddlCommands =
 				GetAllDependencyCreateDDLCommandsForMetadataReplay(list_make1(dependency),
 																   bundlePartitionMetadata);
+			ReleaseTemporaryLocks(savedOwner);
+
 			SendOrCollectCommandListToActivatedNodes(context, ddlCommands);
 		}
 
@@ -6102,9 +6108,11 @@ CreateObjectsInParallel(MetadataSyncContext *context, List *objectAddressList)
 			if (!IsAnyObjectAddressOwnedByExtension(list_make1(objectAddress), NULL))
 			{
 				bool bundlePartitionMetadata = true;
+				ResourceOwner savedOwner = StartTemporaryLocks(context);
 				List *ddlCommands =
 					GetAllDependencyCreateDDLCommandsForMetadataReplay(
 						list_make1(objectAddress), bundlePartitionMetadata);
+				ReleaseTemporaryLocks(savedOwner);
 
 				/* the nodes execute the commands in a single transaction */
 				bool onlyOverFirstConnection = HasTruncatedArrayTypeName(objectAddress);
@@ -6152,6 +6160,69 @@ HasTruncatedArrayTypeName(const ObjectAddress *objectAddress)
 
 	char *relationName = get_rel_name(objectAddress->objectId);
 	return relationName != NULL && strlen(relationName) + 1 >= NAMEDATALEN;
+}
+
+
+/*
+ * StartTemporaryLocks makes it possible to release the locks that we acquire after calling
+ * it, by calling ReleaseTemporaryLocks() with the value that it returns. What we do between
+ * the two should only read, because ReleaseTemporaryLocks() does not undo anything else.
+ *
+ * Generating the commands for a relation acquires locks on the relation and its sequences.
+ * Normally, we would hold them until the end of the metadata sync, so the lock table of
+ * the coordinator would get full if there are too many relations.
+ *
+ * We do not need those locks anymore once we have the commands. ActivateNodeList() locks
+ * pg_dist_node until the end, and we cannot propagate a change of a relation to the other
+ * nodes without a conflicting lock on it. So, a command that makes such a change cannot
+ * finish before we are done. And if we need to lock the same relation again, e.g., when
+ * creating a view, then that command is typically not holding a lock on the relation,
+ * because it first waits for us, see WaitForNodeOperationBeforeLockingRelations().
+ *
+ * We only do that in nontransactional mode. In transactional mode, the nodes that we sync
+ * the metadata to have to hold many more locks than the coordinator until the end, so
+ * their lock tables would get full first.
+ *
+ * We do not use a subtransaction to release the locks, because rolling it back would also
+ * stop showing the messages from the nodes, see CoordinatedSubTransactionCallback().
+ */
+static ResourceOwner
+StartTemporaryLocks(MetadataSyncContext *context)
+{
+	ResourceOwner savedOwner = CurrentResourceOwner;
+
+	if (context->transactionMode == METADATA_SYNC_NON_TRANSACTIONAL &&
+		!MetadataSyncCollectsCommands(context))
+	{
+		CurrentResourceOwner = ResourceOwnerCreate(savedOwner, "metadata sync locks");
+	}
+
+	return savedOwner;
+}
+
+
+/*
+ * ReleaseTemporaryLocks releases the locks that we acquired since StartTemporaryLocks().
+ */
+static void
+ReleaseTemporaryLocks(ResourceOwner savedOwner)
+{
+	ResourceOwner lockOwner = CurrentResourceOwner;
+	if (lockOwner == savedOwner)
+	{
+		/* we should keep the locks */
+		return;
+	}
+
+	CurrentResourceOwner = savedOwner;
+
+	/* if we said that this is a commit, then savedOwner would take over the locks */
+	bool isCommit = false;
+	bool isTopLevel = false;
+	ResourceOwnerRelease(lockOwner, RESOURCE_RELEASE_BEFORE_LOCKS, isCommit, isTopLevel);
+	ResourceOwnerRelease(lockOwner, RESOURCE_RELEASE_LOCKS, isCommit, isTopLevel);
+	ResourceOwnerRelease(lockOwner, RESOURCE_RELEASE_AFTER_LOCKS, isCommit, isTopLevel);
+	ResourceOwnerDelete(lockOwner);
 }
 
 
@@ -6700,8 +6771,11 @@ SendInterTableRelationshipCommands(MetadataSyncContext *context)
 		Oid relationId = FetchRelationIdFromPgPartitionHeapTuple(nextTuple, tupleDesc);
 		if (ShouldSyncTableMetadata(relationId) && !IsTableOwnedByExtension(relationId))
 		{
+			ResourceOwner savedOwner = StartTemporaryLocks(context);
 			List *commandList =
 				InterTableRelationshipOfRelationCommandListForMetadataReplay(relationId);
+			ReleaseTemporaryLocks(savedOwner);
+
 			SendOrCollectCommandListToActivatedNodes(context, commandList);
 		}
 
