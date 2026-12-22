@@ -867,11 +867,11 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		bool isAlterExtensionUpdateCitusStmt = isCreateAlterExtensionUpdateCitusStmt &&
 											   IsA(parsetree, AlterExtensionStmt);
 
-		bool citusCanBeUpdatedToAvailableVersion = false;
+		bool sameCitusRelease = false;
 
 		if (isAlterExtensionUpdateCitusStmt)
 		{
-			citusCanBeUpdatedToAvailableVersion = !InstalledAndAvailableVersionsSame();
+			sameCitusRelease = LockAndCheckCitusVersionsOnSameRelease();
 
 			/*
 			 * Check whether need to install/drop citus_columnar when upgrade/downgrade citus
@@ -893,11 +893,10 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		}
 
 		/*
-		 * if we are running ALTER EXTENSION citus UPDATE (to "<version>") command, we may need
-		 * to mark existing objects as distributed depending on the "version" parameter if
-		 * specified in "ALTER EXTENSION citus UPDATE" command
+		 * Same-release updates leave missing pg_dist_object entries alone. On a
+		 * possible release change, reconcile only if we reached the available version.
 		 */
-		if (isAlterExtensionUpdateCitusStmt && citusCanBeUpdatedToAvailableVersion)
+		if (isAlterExtensionUpdateCitusStmt && !sameCitusRelease)
 		{
 			PostprocessAlterExtensionCitusUpdateStmt(parsetree);
 		}
