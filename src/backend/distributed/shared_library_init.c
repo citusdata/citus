@@ -217,8 +217,6 @@ static bool WarnIfReplicationModelIsSet(int *newval, void **extra, GucSource sou
 static bool NoticeIfSubqueryPushdownEnabled(bool *newval, void **extra, GucSource source);
 static bool CheckPreparedStatementCaching(bool *newval, void **extra, GucSource source);
 static bool CheckStatTenantsTrack(int *newval, void **extra, GucSource source);
-static bool WarnIfDeprecatedPseudoconstantQualsGucIsSet(bool *newval, void **extra,
-														GucSource source);
 static bool ShowShardsForAppNamePrefixesCheckHook(char **newval, void **extra,
 												  GucSource source);
 static void ShowShardsForAppNamePrefixesAssignHook(const char *newval, void *extra);
@@ -1604,18 +1602,6 @@ RegisterCitusConfigVariables(void)
 		PGC_USERSET,
 		GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 		NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		"citus.enable_outer_joins_with_pseudoconstant_quals_pre_pg17",
-		gettext_noop("This setting has no effect and is deprecated."),
-		gettext_noop("It only applied to PostgreSQL 16, which Citus no longer "
-					 "supports. The setting is retained so existing configurations "
-					 "keep loading, and will be removed in a future Citus release."),
-		&EnableOuterJoinsWithPseudoconstantQualsPrePG17,
-		false,
-		PGC_USERSET,
-		GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
-		WarnIfDeprecatedPseudoconstantQualsGucIsSet, NULL, NULL);
 
 	DefineCustomBoolVariable(
 		"citus.enable_prepared_statement_caching",
@@ -3296,31 +3282,6 @@ NoticeIfSubqueryPushdownEnabled(bool *newval, void **extra, GucSource source)
 							 "compatibility, no new users are supposed to use it. The planner "
 							 "is capable of pushing down as much computation as possible to the "
 							 "shards depending on the query.")));
-	}
-
-	return true;
-}
-
-
-/*
- * WarnIfDeprecatedPseudoconstantQualsGucIsSet emits a deprecation warning when
- * citus.enable_outer_joins_with_pseudoconstant_quals_pre_pg17 is set explicitly.
- * The GUC only ever applied to PG16, which Citus no longer supports.
- */
-static bool
-WarnIfDeprecatedPseudoconstantQualsGucIsSet(bool *newval, void **extra,
-											GucSource source)
-{
-	/* warn whenever the value comes from anywhere other than the built-in default */
-	if (source != PGC_S_DEFAULT)
-	{
-		ereport(WARNING, (errcode(ERRCODE_WARNING_DEPRECATED_FEATURE),
-						  errmsg("citus.enable_outer_joins_with_pseudoconstant_"
-								 "quals_pre_pg17 has no effect and is deprecated"),
-						  errdetail("This setting only applied to PostgreSQL 16, "
-									"which Citus no longer supports."),
-						  errhint("Remove it from your configuration. It will be "
-								  "removed in a future Citus release.")));
 	}
 
 	return true;
