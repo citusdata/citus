@@ -4,6 +4,12 @@
 --   for push down parts of the aggregate to use parallelized execution and reduced data
 --   transfer sizes for aggregates not grouped by the distribution column
 --
+-- This test file has an alternative output, tdigest_aggregate_support_2.out, because
+-- tdigest 1.4.5 and later print digest centroids with full float8 precision
+-- (float8out_internal) instead of the %lf format used by earlier tdigest versions.
+-- The alternative output can be deleted, and the other outputs regenerated with
+-- full precision, when all supported test environments use tdigest 1.4.5 or later.
+--
 
 SET citus.allow_aggregate_worker_combine_on_internal_types TO off;
 SET citus.next_shard_id TO 20070000;
