@@ -32,6 +32,7 @@ extern int MetadataSyncRetryInterval;
 extern int MetadataSyncTransMode;
 extern int MetadataSyncCacheFlushInterval;
 extern int MetadataSyncSetBatchSize;
+extern int MetadataSyncConnectionsPerNode;
 
 /*
  * MetadataSyncContext is used throughout metadata sync.
@@ -40,6 +41,7 @@ typedef struct MetadataSyncContext
 {
 	List *activatedWorkerNodeList; /* activated worker nodes */
 	List *activatedWorkerBareConnections; /* bare connections to activated nodes */
+	List *activatedWorkerPools; /* connection pools of activated nodes, NIL if not used */
 	MemoryContext context; /* memory context for all allocations */
 	MetadataSyncTransactionMode transactionMode; /* transaction mode for the sync */
 	bool collectCommands; /* if we collect commands instead of sending and resetting */
@@ -182,7 +184,7 @@ extern void SendShellTableDeletionCommands(MetadataSyncContext *context);
 extern void SendMetadataDeletionCommands(MetadataSyncContext *context);
 extern void SendColocationMetadataCommands(MetadataSyncContext *context);
 extern void SendTenantSchemaMetadataCommands(MetadataSyncContext *context);
-extern void SendDependencyCreationCommands(MetadataSyncContext *context);
+extern bool SendDependencyCreationCommands(MetadataSyncContext *context);
 extern void SendDistTableMetadataCommands(MetadataSyncContext *context);
 extern void SendDistObjectCommands(MetadataSyncContext *context);
 extern void SendInterTableRelationshipCommands(MetadataSyncContext *context);

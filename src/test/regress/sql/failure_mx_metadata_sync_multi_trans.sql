@@ -368,6 +368,19 @@ SELECT citus_activate_node('localhost', :worker_2_proxy_port);
 SELECT citus.mitmproxy('conn.onQuery(query="UPDATE pg_dist_node SET hasmetadata = TRUE").kill()');
 SELECT citus_activate_node('localhost', :worker_2_proxy_port);
 
+-- Failures while using multiple connections, first before changing anything on the node
+-- and then while creating the tables
+SET citus.metadata_sync_connections_per_node TO 3;
+SELECT citus.mitmproxy('conn.onQuery(query="SET citus.enable_ddl_propagation").cancel(' || :pid || ')');
+SELECT citus_activate_node('localhost', :worker_2_proxy_port);
+SELECT citus.mitmproxy('conn.onQuery(query="SET citus.enable_ddl_propagation").kill()');
+SELECT citus_activate_node('localhost', :worker_2_proxy_port);
+SELECT citus.mitmproxy('conn.onQuery(query="CREATE TABLE mx_metadata_sync_multi_trans.dist2").cancel(' || :pid || ')');
+SELECT citus_activate_node('localhost', :worker_2_proxy_port);
+SELECT citus.mitmproxy('conn.onQuery(query="CREATE TABLE mx_metadata_sync_multi_trans.dist2").kill()');
+SELECT citus_activate_node('localhost', :worker_2_proxy_port);
+RESET citus.metadata_sync_connections_per_node;
+
 -- Show node metadata info on coordinator after failures
 SELECT * FROM pg_dist_node ORDER BY nodeport;
 
