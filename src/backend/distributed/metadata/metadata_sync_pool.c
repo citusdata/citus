@@ -20,6 +20,9 @@
  * to the caller, which should then fall back to what we do with a single connection.
  * That way, using more connections is not a reason for metadata sync to fail.
  *
+ * A list can also be a single command that commits what it did so far from time to time,
+ * if sending it again continues with the rest.
+ *
  * Copyright (c) Citus Data, Inc.
  *
  *-------------------------------------------------------------------------

@@ -129,6 +129,10 @@ static bool SendCommandToActivatedNodesInParallel(MetadataSyncContext *context,
 												  bool onlyOverFirstConnection);
 static bool FinishParallelCommandsOnActivatedNodes(MetadataSyncContext *context);
 static void CloseParallelConnections(MetadataSyncContext *context);
+static void DropShellTablesInParallel(MetadataSyncContext *context);
+static char * DropObjectsBetweenShellTableSharesCommand(int shareCount);
+static char * DropShellTableShareCommand(int shareIndex, int shareCount, int batchSize);
+static char * ShellTableSharesQuery(int shareCount);
 static bool CreateObjectsInParallel(MetadataSyncContext *context,
 									List *objectAddressList);
 static bool HasTruncatedArrayTypeName(const ObjectAddress *objectAddress);
@@ -237,6 +241,17 @@ static bool got_SIGALRM = false;
 
 #define METADATA_SYNC_APP_NAME "Citus Metadata Sync Daemon"
 #define METADATA_SYNC_PROGRESS_LOG_INTERVAL 1000
+
+/*
+ * Number of relations that we drop in a transaction when we drop the shell tables over
+ * multiple connections. That includes the indexes of the tables.
+ *
+ * PostgreSQL scans all shared buffers once for each transaction that drops tables, so
+ * committing after each table would be slow on a node with a large shared_buffers. On
+ * the other hand, a transaction holds the locks on everything that it drops until it
+ * commits.
+ */
+#define SHELL_TABLE_DROP_BATCH_SIZE 50
 
 
 /*
@@ -5369,9 +5384,232 @@ SendShellTableDeletionCommands(MetadataSyncContext *context)
 	SendOrCollectCommandListToActivatedNodes(context, list_make1(breakSeqDepsCommand));
 
 	/* remove shell tables */
+	if (context->activatedWorkerPools != NIL)
+	{
+		DropShellTablesInParallel(context);
+		return;
+	}
+
 	bool singleTransaction = (context->transactionMode == METADATA_SYNC_TRANSACTIONAL);
 	char *dropShellTablesCommand = WorkerDropAllShellTablesCommand(singleTransaction);
 	SendOrCollectCommandListToActivatedNodes(context, list_make1(dropShellTablesCommand));
+}
+
+
+/*
+ * DropShellTablesInParallel drops the shell tables on the activated nodes over their
+ * connection pools.
+ *
+ * We divide the shell tables on a node into shares, one for each connection, and each
+ * connection drops the tables in its share. Dropping a table also drops the foreign keys
+ * and the views that depend on it, which requires locking the other tables that the
+ * foreign keys refer to and the views that are shared with other tables. So, connections
+ * could end up in a deadlock if there were such objects between the tables in different
+ * shares. To prevent that, we first drop those over a single connection.
+ *
+ * There can still be a deadlock if the tables in different shares are connected to each
+ * other in an unusual way, such as by a function that uses their row types. In that case,
+ * we send the command that failed again after the others are finished, as always.
+ *
+ * If it fails again, we drop the remaining tables over a single connection, and commit
+ * after each of them, as we do when metadata sync uses a single connection per node.
+ */
+static void
+DropShellTablesInParallel(MetadataSyncContext *context)
+{
+	int shareCount = MetadataSyncConnectionsPerNode;
+
+	/*
+	 * Disable ddl propagation. Also disable event triggers, because dropping the shell
+	 * tables does not fire them either.
+	 */
+	SendOrCollectCommandListToActivatedNodes(context,
+											 list_make2(DISABLE_DDL_PROPAGATION,
+														"SET event_triggers TO off"));
+
+	/* we should send this alone, a command that commits cannot be sent with others */
+	bool onlyOverFirstConnection = true;
+	bool succeeded =
+		SendCommandToActivatedNodesInParallel(context,
+											  DropObjectsBetweenShellTableSharesCommand(
+												  shareCount),
+											  onlyOverFirstConnection) &&
+		FinishParallelCommandsOnActivatedNodes(context);
+
+	SendOrCollectCommandListToActivatedNodes(context,
+											 list_make2("RESET event_triggers",
+														ENABLE_DDL_PROPAGATION));
+
+	onlyOverFirstConnection = false;
+	for (int shareIndex = 0; succeeded && shareIndex < shareCount; shareIndex++)
+	{
+		char *dropShareCommand =
+			DropShellTableShareCommand(shareIndex, shareCount,
+									   SHELL_TABLE_DROP_BATCH_SIZE);
+		succeeded = SendCommandToActivatedNodesInParallel(context, dropShareCommand,
+														  onlyOverFirstConnection);
+	}
+
+	succeeded = succeeded && FinishParallelCommandsOnActivatedNodes(context);
+	if (!succeeded)
+	{
+		ereport(NOTICE, (errmsg("metadata sync: could not drop all the shell tables over "
+								"multiple connections per node, continuing with a "
+								"single connection")));
+
+		char *dropRemainingTablesCommand = DropShellTableShareCommand(0, 1, 1);
+		SendOrCollectCommandListToActivatedNodes(context,
+												 list_make1(dropRemainingTablesCommand));
+	}
+}
+
+
+/*
+ * DropObjectsBetweenShellTableSharesCommand returns the command that drops the foreign
+ * keys between the shell tables in different shares, and the views that depend on the
+ * shell tables in different shares, either directly or through other views.
+ *
+ * Dropping a view can also drop other views, tables and foreign keys, e.g., if a table has
+ * a column of the row type of the view. So, the objects that we want to drop may not exist
+ * anymore when it is their turn, in which case pg_identify_object() returns NULL as their
+ * identity. Dropping a foreign key from or to a partitioned table also locks all of its
+ * partitions, so we count them too when deciding whether to commit.
+ */
+static char *
+DropObjectsBetweenShellTableSharesCommand(int shareCount)
+{
+	StringInfo command = makeStringInfo();
+
+	appendStringInfo(command,
+					 "DO $$ "
+					 "DECLARE drop_command pg_catalog.text; relation_count int; "
+					 "batch_size int := 0; "
+					 "BEGIN "
+					 "FOR drop_command, relation_count IN %s, ",
+					 ShellTableSharesQuery(shareCount));
+
+	/* views and materialized views have a rule for SELECT, whose event type is 1 */
+	appendStringInfoString(command,
+						   "view_shares(id, share) AS ("
+						   "SELECT ev_class, share FROM shell_tables "
+						   "JOIN pg_catalog.pg_depend "
+						   "ON refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+						   "AND refobjid = id "
+						   "AND classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass "
+						   "JOIN pg_catalog.pg_rewrite "
+						   "ON pg_rewrite.oid = objid AND ev_type = '1' "
+						   "UNION "
+						   "SELECT ev_class, share FROM view_shares "
+						   "JOIN pg_catalog.pg_depend "
+						   "ON refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+						   "AND refobjid = id "
+						   "AND classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass "
+						   "JOIN pg_catalog.pg_rewrite "
+						   "ON pg_rewrite.oid = objid AND ev_type = '1'"
+						   ") "
+						   "SELECT pg_catalog.format('DROP %s IF EXISTS %s CASCADE', "
+						   "type, identity), 1 "
+						   "FROM (SELECT id FROM view_shares "
+						   "GROUP BY id HAVING pg_catalog.count(*) > 1) shared_views, "
+						   "pg_catalog.pg_identify_object("
+						   "'pg_catalog.pg_class'::pg_catalog.regclass, id, 0) "
+						   "WHERE type IN ('view', 'materialized view') AND NOT EXISTS ("
+						   "SELECT 1 FROM pg_catalog.pg_depend "
+						   "WHERE classid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+						   "AND objid = id AND deptype = 'e') "
+						   "UNION ALL "
+						   "SELECT pg_catalog.format('ALTER TABLE IF EXISTS %s "
+						   "DROP CONSTRAINT IF EXISTS %I', identity, conname), "
+						   "1 + (SELECT pg_catalog.count(*) FROM pg_catalog.pg_inherits "
+						   "WHERE inhparent IN (conrelid, confrelid)) "
+						   "FROM pg_catalog.pg_constraint "
+						   "JOIN shell_tables referencing ON referencing.id = conrelid "
+						   "JOIN shell_tables referenced ON referenced.id = confrelid, "
+						   "pg_catalog.pg_identify_object("
+						   "'pg_catalog.pg_class'::pg_catalog.regclass, conrelid, 0) "
+						   "WHERE contype = 'f' AND conparentid = 0 "
+						   "AND referencing.share <> referenced.share "
+						   "AND identity IS NOT NULL ");
+
+	appendStringInfo(command,
+					 "LOOP "
+					 "EXECUTE drop_command; "
+					 "batch_size := batch_size + relation_count; "
+					 "IF batch_size >= %d THEN COMMIT; batch_size := 0; END IF; "
+					 "END LOOP; "
+					 "END $$", SHELL_TABLE_DROP_BATCH_SIZE);
+
+	return command->data;
+}
+
+
+/*
+ * DropShellTableShareCommand returns the command that drops the shell tables in the given
+ * share, and commits when it dropped at least batchSize tables and indexes. If it fails,
+ * executing it again continues with the remaining tables.
+ *
+ * We drop partitions one by one and before the partitioned table, instead of dropping
+ * them together with the partitioned table. That way, a transaction does not need to hold
+ * the locks on all of the partitions.
+ *
+ * pg_identify_object() returns NULL as the identity of a table that does not exist, for
+ * which worker_drop_shell_table() does nothing.
+ */
+static char *
+DropShellTableShareCommand(int shareIndex, int shareCount, int batchSize)
+{
+	return psprintf("DO $$ "
+					"DECLARE table_id pg_catalog.oid; relation_count int; "
+					"batch_size int := 0; "
+					"BEGIN "
+					"FOR table_id, relation_count IN %s "
+					"SELECT id, 1 + (SELECT pg_catalog.count(*) FROM pg_catalog.pg_index "
+					"WHERE indrelid = id) "
+					"FROM shell_tables WHERE share = %d "
+					"ORDER BY tree_id, id = tree_id LOOP "
+					"PERFORM pg_catalog.worker_drop_shell_table(identity) "
+					"FROM pg_catalog.pg_identify_object("
+					"'pg_catalog.pg_class'::pg_catalog.regclass, table_id, 0); "
+					"batch_size := batch_size + relation_count; "
+					"IF batch_size >= %d THEN COMMIT; batch_size := 0; END IF; "
+					"END LOOP; "
+					"END $$",
+					ShellTableSharesQuery(shareCount), shareIndex, batchSize);
+}
+
+
+/*
+ * ShellTableSharesQuery returns the first part of a query that divides the shell tables
+ * on a node into the given number of shares, except the ones that are owned by an
+ * extension since we do not drop them.
+ *
+ * A partitioned table and its partitions are always in the same share, because dropping a
+ * partition requires locking the partitioned table. The tables of a distributed schema
+ * are also in the same share, because there are usually many foreign keys and views
+ * between them. They are the colocated tables that do not have a distribution column.
+ *
+ * The query should not use pg_class. To hide the shards, Citus adds a filter to such
+ * queries, and the filter fails if an index is dropped by another connection meanwhile.
+ */
+static char *
+ShellTableSharesQuery(int shareCount)
+{
+	return psprintf("WITH RECURSIVE shell_tables(id, tree_id, share) AS ("
+					"SELECT logicalrelid::pg_catalog.oid, "
+					"coalesce(inhparent, logicalrelid), "
+					"pg_catalog.abs((CASE WHEN partmethod = '%c' AND repmodel = '%c' "
+					"AND colocationid <> %d THEN pg_catalog.hashint4(colocationid) "
+					"ELSE pg_catalog.hashoid(coalesce(inhparent, logicalrelid)) END) "
+					"%% %d) "
+					"FROM pg_catalog.pg_dist_partition "
+					"LEFT JOIN pg_catalog.pg_inherits ON inhrelid = logicalrelid "
+					"WHERE NOT EXISTS ("
+					"SELECT 1 FROM pg_catalog.pg_depend "
+					"WHERE classid = 'pg_catalog.pg_class'::pg_catalog.regclass "
+					"AND objid = logicalrelid AND deptype = 'e')"
+					")",
+					DISTRIBUTE_BY_NONE, REPLICATION_MODEL_STREAMING,
+					INVALID_COLOCATION_ID, shareCount);
 }
 
 

@@ -107,8 +107,14 @@ SELECT count(create_distributed_table(format('table_%s', i), 'id')) AS tables
 FROM generate_series(1, 15) i;
 SELECT format('CREATE VIEW view_%1$s AS SELECT id, a FROM table_%1$s', i)
 FROM generate_series(1, 15) i \gexec
+-- dropping these tables in parallel could cause a deadlock, because they have foreign keys
+-- to each other and there are views that depend on two of them
+SELECT format('ALTER TABLE table_%s ADD FOREIGN KEY (id) REFERENCES table_%s (id)', i, i % 15 + 1)
+FROM generate_series(1, 15) i \gexec
+ALTER TABLE table_1 ADD FOREIGN KEY (id) REFERENCES table_15 (id);
+SELECT format('CREATE VIEW view_on_views_%1$s AS SELECT id FROM view_%1$s JOIN view_%2$s USING (id)', i, i % 15 + 1)
+FROM generate_series(1, 15) i \gexec
 \set ECHO all
-CREATE VIEW view_on_views AS SELECT v1.id FROM view_1 v1 JOIN view_2 v2 USING (id);
 CREATE STATISTICS table_1_statistics (dependencies) ON a, d FROM table_1;
 
 -- We should create the following tables after the functions that their policies call. The
@@ -148,6 +154,7 @@ PARTITION BY RANGE (day);
 SELECT format('CREATE TABLE partition_%1$s PARTITION OF partitioned_table FOR VALUES FROM (%1$s) TO (%2$s)', i, i + 1)
 FROM generate_series(1, 10) i \gexec
 \set ECHO all
+CREATE TABLE partition_default PARTITION OF partitioned_table DEFAULT;
 SELECT create_distributed_table('partitioned_table', 'id');
 CREATE FUNCTION do_nothing() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$;
 CREATE TABLE local_table (id int);
@@ -162,6 +169,9 @@ SELECT format('CREATE TABLE metadata_sync_parallel_%s.a (id bigserial PRIMARY KE
 FROM generate_series(1, 5) i \gexec
 SELECT format('CREATE TABLE metadata_sync_parallel_%1$s.b (id bigint REFERENCES metadata_sync_parallel_%1$s.a (id))', i)
 FROM generate_series(1, 5) i \gexec
+SELECT format('CREATE TABLE metadata_sync_parallel_1.many_%s (id int)', i) FROM generate_series(1, 60) i \gexec
+SELECT format('CREATE INDEX ON metadata_sync_parallel_1.many_%s (id)', i)
+FROM generate_series(1, 10) i, generate_series(1, 5) \gexec
 \set ECHO all
 RESET citus.enable_schema_based_sharding;
 
@@ -194,7 +204,8 @@ CREATE SCHEMA sync_probe;
 CREATE TABLE sync_probe.created_tables (pid int, table_name text);
 CREATE SEQUENCE sync_probe.started_tables;
 CREATE SEQUENCE sync_probe.attempts;
-CREATE TABLE sync_probe.settings AS SELECT 0 AS failure_count, '40P01'::text AS error_code;
+CREATE TABLE sync_probe.settings AS
+SELECT 0 AS failure_count, '40P01'::text AS error_code, 0 AS drop_failure_count;
 CREATE FUNCTION sync_probe.on_create_table() RETURNS event_trigger LANGUAGE plpgsql
 AS $$
 DECLARE
@@ -265,30 +276,147 @@ SELECT count(*) AS tables, count(DISTINCT pid) AS connections
 FROM sync_probe.created_tables WHERE table_name LIKE '%.long\_%';
 
 --
--- If a command fails while others are running, we send it once more after the others
--- are finished, no matter what the error is.
+-- Sync the same node again, which first drops the existing shell tables.
 --
-UPDATE sync_probe.settings SET failure_count = 1, error_code = '23505';
+-- Wrap the function that drops a shell table. The first backend that drops a table waits
+-- until another backend also starts dropping, or fails after 10 seconds.
+SET citus.enable_ddl_propagation TO OFF;
+CREATE TABLE sync_probe.dropped_tables (pid int, transaction_id xid8, table_name text, index_count int);
+CREATE TABLE sync_probe.objects_before_drop (view_count int, foreign_key_count int);
+CREATE SEQUENCE sync_probe.dropping_backends;
+CREATE SEQUENCE sync_probe.drop_attempts;
+CREATE SEQUENCE sync_probe.committed_drops;
+CREATE FUNCTION sync_probe.drop_shell_table(text) RETURNS void
+LANGUAGE c STRICT AS '$libdir/citus', 'worker_drop_shell_table';
+CREATE OR REPLACE FUNCTION pg_catalog.worker_drop_shell_table(table_name text) RETURNS void
+LANGUAGE plpgsql STRICT AS $$
+BEGIN
+    IF current_setting('sync_probe.is_dropping', true) IS DISTINCT FROM 'true' THEN
+        PERFORM set_config('sync_probe.is_dropping', 'true', false);
+
+        -- no table is dropped before two backends do this
+        INSERT INTO sync_probe.objects_before_drop VALUES (
+            (SELECT count(*) FROM pg_views
+             WHERE schemaname = 'metadata_sync_parallel' AND viewname LIKE 'view\_on\_views\_%'),
+            (SELECT count(*) FROM pg_constraint
+             WHERE contype = 'f' AND
+                   conrelid::regclass::text LIKE 'metadata\_sync\_parallel.table\_%'));
+        PERFORM nextval('sync_probe.dropping_backends');
+        FOR i IN 1..1000 LOOP
+            EXIT WHEN (SELECT last_value FROM sync_probe.dropping_backends) > 1;
+            PERFORM pg_sleep(0.01);
+        END LOOP;
+        IF (SELECT last_value FROM sync_probe.dropping_backends) <= 1 THEN
+            -- use an error code for which the command is not sent again
+            RAISE EXCEPTION 'no other backend is dropping tables' USING ERRCODE = '57014';
+        END IF;
+    END IF;
+
+    -- The tables of a distributed schema are all dropped by the same backend. When it drops
+    -- the 55th one, it should have already committed some of the others.
+    IF table_name LIKE 'metadata\_sync\_parallel\_1.many\_%' AND
+       (SELECT count(*) = 54 FROM sync_probe.dropped_tables d
+        WHERE d.table_name LIKE 'metadata\_sync\_parallel\_1.many\_%') AND
+       nextval('sync_probe.drop_attempts') <= (SELECT drop_failure_count FROM sync_probe.settings) THEN
+        PERFORM setval('sync_probe.committed_drops', greatest(count(*), 1))
+        FROM sync_probe.dropped_tables
+        WHERE pid = pg_backend_pid() AND transaction_id <> pg_current_xact_id();
+        RAISE EXCEPTION 'injected failure while dropping';
+    END IF;
+
+    INSERT INTO sync_probe.dropped_tables
+    SELECT pg_backend_pid(), pg_current_xact_id(), table_name, count(*)
+    FROM pg_index WHERE indrelid = table_name::regclass;
+    PERFORM sync_probe.drop_shell_table(table_name);
+END $$;
+
+-- Record how many of the old shell tables are left when we create the schemas, which is
+-- before creating the tables.
+CREATE TABLE sync_probe.remaining_tables (table_count int);
+CREATE FUNCTION sync_probe.before_create_schema() RETURNS event_trigger LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO sync_probe.remaining_tables
+    SELECT count(*) FROM pg_class
+    WHERE relnamespace::regnamespace::text LIKE 'metadata\_sync\_parallel%' AND
+          relkind IN ('r', 'p') AND NOT relation_is_a_known_shard(oid);
+END $$;
+CREATE EVENT TRIGGER before_create_schema ON ddl_command_start WHEN TAG IN ('CREATE SCHEMA')
+EXECUTE FUNCTION sync_probe.before_create_schema();
+
+-- cleaning up the node should not fire event triggers, no matter how they are enabled
+CREATE FUNCTION sync_probe.reject_command() RETURNS event_trigger LANGUAGE plpgsql
+AS $$BEGIN RAISE EXCEPTION 'rejected %', tg_tag; END $$;
+CREATE EVENT TRIGGER reject_drop_view ON ddl_command_start WHEN TAG IN ('DROP VIEW')
+EXECUTE FUNCTION sync_probe.reject_command();
+ALTER EVENT TRIGGER reject_drop_view ENABLE ALWAYS;
+
+-- a view should not be dropped only because there is a rule on the table that it selects from
+CREATE TABLE sync_probe.local_table (id int);
+CREATE RULE local_table_rule AS ON INSERT TO sync_probe.local_table DO INSTEAD
+SELECT 1 FROM metadata_sync_parallel.table_1, metadata_sync_parallel.table_2,
+              metadata_sync_parallel.table_3, metadata_sync_parallel.table_4;
+CREATE VIEW sync_probe.view_on_local_table AS SELECT id FROM sync_probe.local_table;
+
+\c - - - :master_port
+SET citus.metadata_sync_mode TO 'nontransactional';
+SET citus.metadata_sync_connections_per_node TO 4;
+SELECT start_metadata_sync_to_node('localhost', :worker_2_port);
+\c - - - :worker_2_port
+SELECT jsonb_object_agg(kind, digest) = :'digests'::jsonb AS same
+FROM metadata_sync_parallel.object_definitions('metadata\_sync\_parallel%');
+SELECT count(*) AS rows FROM sync_probe.view_on_local_table;
+
+-- all shell tables were dropped before creating the new ones, each once and in parallel
+SELECT count(*) > 0 AS created_schemas, max(table_count) AS remaining_tables
+FROM sync_probe.remaining_tables;
+SELECT count(*) = count(DISTINCT table_name) AS dropped_once,
+       count(DISTINCT pid) > 1 AS multiple_connections
+FROM sync_probe.dropped_tables;
+
+-- we do not drop too many tables and indexes in a transaction
+SELECT max(sum(1 + index_count)) OVER () < 60 AS small_transactions
+FROM sync_probe.dropped_tables GROUP BY transaction_id LIMIT 1;
+
+-- To not cause a deadlock, we first dropped the foreign keys and the views between the
+-- tables that are dropped over different connections.
+SELECT max(view_count) < 15 AS dropped_views, max(foreign_key_count) < 16 AS dropped_foreign_keys
+FROM sync_probe.objects_before_drop;
+
+--
+-- If a command fails while others are running, we send it once more after the others
+-- are finished, no matter what the error is. Try that both while dropping the shell
+-- tables, after dropping some of them, and while creating them.
+--
+UPDATE sync_probe.settings SET failure_count = 1, error_code = '23505', drop_failure_count = 1;
 ALTER SEQUENCE sync_probe.attempts RESTART;
+ALTER SEQUENCE sync_probe.drop_attempts RESTART;
+TRUNCATE sync_probe.dropped_tables;
 \c - - - :master_port
 SET citus.metadata_sync_mode TO 'nontransactional';
 SET citus.metadata_sync_connections_per_node TO 4;
 SELECT start_metadata_sync_to_node('localhost', :worker_2_port);
 \c - - - :worker_2_port
 SELECT last_value AS attempts FROM sync_probe.attempts WHERE is_called;
+SELECT last_value AS drop_attempts FROM sync_probe.drop_attempts WHERE is_called;
+SELECT last_value > 1 AS committed_before_failure FROM sync_probe.committed_drops WHERE is_called;
+SELECT count(*) = count(DISTINCT table_name) AS dropped_once FROM sync_probe.dropped_tables;
 SELECT jsonb_object_agg(kind, digest) = :'digests'::jsonb AS same
 FROM metadata_sync_parallel.object_definitions('metadata\_sync\_parallel%');
 
--- if it fails again, we start over with a single connection
-UPDATE sync_probe.settings SET failure_count = 2;
+-- If it fails again, we use a single connection. We drop the remaining tables in the first
+-- case, and start over in the second one.
+UPDATE sync_probe.settings SET failure_count = 2, drop_failure_count = 2;
 ALTER SEQUENCE sync_probe.attempts RESTART;
-TRUNCATE sync_probe.created_tables;
+ALTER SEQUENCE sync_probe.drop_attempts RESTART;
+TRUNCATE sync_probe.created_tables, sync_probe.dropped_tables;
 \c - - - :master_port
 SET citus.metadata_sync_mode TO 'nontransactional';
 SET citus.metadata_sync_connections_per_node TO 4;
 SELECT start_metadata_sync_to_node('localhost', :worker_2_port);
 \c - - - :worker_2_port
 SELECT last_value AS attempts FROM sync_probe.attempts WHERE is_called;
+SELECT last_value AS drop_attempts FROM sync_probe.drop_attempts WHERE is_called;
 SELECT count(*) AS connections_that_created_all_tables FROM (
     SELECT FROM sync_probe.created_tables GROUP BY pid
     HAVING count(DISTINCT table_name) =
@@ -298,7 +426,7 @@ SELECT jsonb_object_agg(kind, digest) = :'digests'::jsonb AS same
 FROM metadata_sync_parallel.object_definitions('metadata\_sync\_parallel%');
 
 -- and raise the error if it fails then as well
-UPDATE sync_probe.settings SET failure_count = 3;
+UPDATE sync_probe.settings SET failure_count = 3, drop_failure_count = 0;
 ALTER SEQUENCE sync_probe.attempts RESTART;
 \c - - - :master_port
 SET citus.metadata_sync_mode TO 'nontransactional';
@@ -318,7 +446,22 @@ SELECT start_metadata_sync_to_node('localhost', :worker_2_port);
 \echo :LAST_ERROR_SQLSTATE
 \c - - - :worker_2_port
 SELECT last_value AS attempts FROM sync_probe.attempts WHERE is_called;
+
+-- fail while dropping the shell tables, so that the next sync starts with only some of them
+UPDATE sync_probe.settings SET failure_count = 0, drop_failure_count = 3;
+ALTER SEQUENCE sync_probe.drop_attempts RESTART;
+TRUNCATE sync_probe.dropped_tables;
+\c - - - :master_port
+SET citus.metadata_sync_mode TO 'nontransactional';
+SET citus.metadata_sync_connections_per_node TO 4;
+SELECT start_metadata_sync_to_node('localhost', :worker_2_port);
+\c - - - :worker_2_port
+SELECT last_value AS drop_attempts FROM sync_probe.drop_attempts WHERE is_called;
+
+SET citus.enable_ddl_propagation TO OFF;
 SET client_min_messages TO WARNING;
+CREATE OR REPLACE FUNCTION pg_catalog.worker_drop_shell_table(table_name text) RETURNS void
+LANGUAGE c STRICT AS '$libdir/citus', 'worker_drop_shell_table';
 DROP SCHEMA sync_probe CASCADE;
 
 -- sync both workers, which also repairs worker 2
