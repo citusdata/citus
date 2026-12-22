@@ -54,12 +54,14 @@ test: multi_drop_extension
 # multi_metadata_sync_domain tests that metadata sync works correctly with DOMAIN types in non-public schemas
 # metadata_sync_batching and metadata_sync_batching_edge_cases test that metadata sync works correctly while
 # periodically flushing the caches and batching the metadata into set-based statements
+# metadata_sync_retry tests that nontransactional metadata sync retries when a worker reports a deadlock
 # ---
 test: multi_metadata_sync
 test: multi_metadata_sync_domain
 test: metadata_replay_security
 test: metadata_sync_batching
 test: metadata_sync_batching_edge_cases
+test: metadata_sync_retry
 
 test: grant_on_function_propagation
 test: grant_on_foreign_server_propagation

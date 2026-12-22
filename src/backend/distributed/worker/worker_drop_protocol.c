@@ -41,6 +41,7 @@ PG_FUNCTION_INFO_V1(worker_drop_shell_table);
 PG_FUNCTION_INFO_V1(worker_drop_sequence_dependency);
 
 static void WorkerDropDistributedTable(Oid relationId);
+static Oid RelationIdFromRegclassText(text *relationName);
 
 
 /*
@@ -189,6 +190,33 @@ WorkerDropDistributedTable(Oid relationId)
 
 
 /*
+ * RelationIdFromRegclassText returns the OID of the relation that the given
+ * regclass::text value refers to, or InvalidOid if the relation does not exist.
+ *
+ * Metadata sync passes logicalrelid::regclass::text for each pg_dist_partition
+ * record. If an earlier sync dropped the table but failed before deleting the
+ * record, regclass has no name to print, so the text is the OID of the dropped
+ * table, e.g. 16400. ResolveRelationId() would take it for a table name and could
+ * find an unrelated table called "16400". They can be told apart because regclass
+ * always quotes such a table name.
+ */
+static Oid
+RelationIdFromRegclassText(text *relationName)
+{
+	char *relationNameString = text_to_cstring(relationName);
+
+	if (relationNameString[0] >= '0' && relationNameString[0] <= '9' &&
+		strspn(relationNameString, "0123456789") == strlen(relationNameString))
+	{
+		return InvalidOid;
+	}
+
+	bool missingOk = true;
+	return ResolveRelationId(relationName, missingOk);
+}
+
+
+/*
  * worker_drop_shell_table drops the shell table of with the given distributed
  * table without deleting related entries on pg_dist_placement, pg_dist_shard
  * and pg_dist_placement. We've separated that logic since we handle object
@@ -200,7 +228,7 @@ worker_drop_shell_table(PG_FUNCTION_ARGS)
 	CheckCitusVersion(ERROR);
 
 	text *relationName = PG_GETARG_TEXT_P(0);
-	Oid relationId = ResolveRelationId(relationName, true);
+	Oid relationId = RelationIdFromRegclassText(relationName);
 
 	if (!OidIsValid(relationId))
 	{
@@ -269,7 +297,7 @@ Datum
 worker_drop_sequence_dependency(PG_FUNCTION_ARGS)
 {
 	text *relationName = PG_GETARG_TEXT_P(0);
-	Oid relationId = ResolveRelationId(relationName, true);
+	Oid relationId = RelationIdFromRegclassText(relationName);
 
 	if (!OidIsValid(relationId))
 	{
