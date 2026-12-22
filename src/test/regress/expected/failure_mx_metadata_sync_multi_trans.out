@@ -905,7 +905,7 @@ SELECT citus.mitmproxy('conn.onQuery(query="UPDATE pg_dist_node SET hasmetadata 
 SELECT citus_activate_node('localhost', :worker_2_proxy_port);
 ERROR:  connection not open
 -- Failures while using multiple connections, first before changing anything on the node
--- and then while creating the tables
+-- and then while dropping and creating the tables
 SET citus.metadata_sync_connections_per_node TO 3;
 SELECT citus.mitmproxy('conn.onQuery(query="SET citus.enable_ddl_propagation").cancel(' || :pid || ')');
  mitmproxy
@@ -916,6 +916,22 @@ SELECT citus.mitmproxy('conn.onQuery(query="SET citus.enable_ddl_propagation").c
 SELECT citus_activate_node('localhost', :worker_2_proxy_port);
 ERROR:  canceling statement due to user request
 SELECT citus.mitmproxy('conn.onQuery(query="SET citus.enable_ddl_propagation").kill()');
+ mitmproxy
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT citus_activate_node('localhost', :worker_2_proxy_port);
+ERROR:  connection to the remote node postgres@localhost:xxxxx failed with the following error: connection not open
+SELECT citus.mitmproxy('conn.onQuery(query="worker_drop_shell_table").cancel(' || :pid || ')');
+ mitmproxy
+---------------------------------------------------------------------
+
+(1 row)
+
+SELECT citus_activate_node('localhost', :worker_2_proxy_port);
+ERROR:  canceling statement due to user request
+SELECT citus.mitmproxy('conn.onQuery(query="worker_drop_shell_table").kill()');
  mitmproxy
 ---------------------------------------------------------------------
 

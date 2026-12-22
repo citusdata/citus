@@ -2366,11 +2366,12 @@ RegisterCitusConfigVariables(void)
 		"citus.metadata_sync_connections_per_node",
 		gettext_noop("Sets the number of connections that metadata sync opens to each "
 					 "node in nontransactional mode."),
-		gettext_noop("When this is greater than 1, Citus uses those connections to "
-					 "create the objects that do not depend on each other in parallel "
-					 "on the node. Citus opens fewer connections if it would otherwise "
-					 "exceed citus.max_shared_pool_size. This setting has no effect when "
-					 "citus.metadata_sync_mode is set to transactional."),
+		gettext_noop("When this is greater than 1, Citus uses those connections to drop "
+					 "the existing shell tables on the node, and to create the objects "
+					 "that do not depend on each other, in parallel. Citus opens fewer "
+					 "connections if it would otherwise exceed citus.max_shared_pool_size. "
+					 "This setting has no effect when citus.metadata_sync_mode is set to "
+					 "transactional."),
 		&MetadataSyncConnectionsPerNode,
 		1, 1, 128,
 		PGC_SUSET,
