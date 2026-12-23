@@ -164,3 +164,11 @@ test: insert_typmod_routing
 # the N-1 test matrix. Move back to operations_schedule at Citus 15.
 # ----------
 test: shard_move_after_modifications
+
+# ----------
+# attach_partition_long_index_names covers a self-deadlock of ALTER TABLE .. ATTACH
+# PARTITION. The N-1 coordinator library still has it, so this cannot run under the
+# N-1 test matrix. Move to multi_1_schedule, next to partitioning_issue_3970, once the
+# N-1 library has the fix.
+# ----------
+test: attach_partition_long_index_names
