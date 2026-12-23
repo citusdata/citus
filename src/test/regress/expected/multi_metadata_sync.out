@@ -1691,9 +1691,6 @@ CREATE TABLE tmp_placement AS
 DELETE FROM pg_dist_placement
   WHERE groupid = :old_worker_2_group;
 SELECT master_remove_node('localhost', :worker_2_port);
-WARNING:  could not find any shard placements for shardId 1310001
-WARNING:  could not find any shard placements for shardId 1310023
-WARNING:  could not find any shard placements for shardId 1310028
  master_remove_node
 ---------------------------------------------------------------------
 
