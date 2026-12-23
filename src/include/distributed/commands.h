@@ -641,6 +641,8 @@ extern void PostprocessCreateTableStmt(CreateStmt *createStatement,
 extern bool ShouldEnableLocalReferenceForeignKeys(void);
 extern List * PreprocessAlterTableStmtAttachPartition(AlterTableStmt *alterTableStatement,
 													  const char *queryString);
+extern void AddIndexCommandsToAttachPartitionTasks(AlterTableStmt *alterTableStatement,
+												   List *ddlJobs);
 extern List * PostprocessAlterTableSchemaStmt(Node *node, const char *queryString);
 extern void PrepareAlterTableStmtForConstraint(AlterTableStmt *alterTableStatement,
 											   Oid relationId, Constraint *constraint);
