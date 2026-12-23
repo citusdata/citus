@@ -270,6 +270,7 @@ extern List * PreprocessAlterExtensionUpdateStmt(Node *stmt,
 												 const char *queryString,
 												 ProcessUtilityContext
 												 processUtilityContext);
+extern bool ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt);
 extern void PostprocessAlterExtensionCitusUpdateStmt(Node *node);
 extern List * PreprocessAlterExtensionContentsStmt(Node *node,
 												   const char *queryString,
