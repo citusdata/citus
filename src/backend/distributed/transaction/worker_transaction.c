@@ -54,6 +54,13 @@ static void SendCommandToWorkersParamsInternal(TargetWorkerSet targetWorkerSet,
 											   const Oid *parameterTypes,
 											   const char *const *parameterValues);
 static void ErrorIfAnyMetadataNodeOutOfSync(List *metadataNodeList);
+static PGresult * GetFirstFailedResult(MultiConnection *connection);
+static bool CommandListFailedDueToDeadlock(MultiConnection *connection,
+										   PGresult *failedResult);
+
+
+/* maximum number of times we send a list of bare commands to the same worker */
+#define MAX_BARE_COMMAND_LIST_ATTEMPTS 3
 
 
 /*
@@ -609,6 +616,13 @@ SendCommandListToWorkerOutsideTransactionWithConnection(MultiConnection *workerC
  * avoid opening an closing connections excessively by allowing reusing
  * connections to send multiple separate bare commands. The function
  * raises an error if any of the queries fail.
+ *
+ * If a worker reports that a deadlock is detected, we send the whole list to that
+ * worker again, at most MAX_BARE_COMMAND_LIST_ATTEMPTS times in total. That is safe
+ * for a list that the worker executes in a single transaction, because the worker
+ * rolls back what the list did when it fails. If the list has a command that commits
+ * while it runs, e.g. CALL worker_drop_all_shell_tables(false), then repeating that
+ * command must be safe.
  */
 void
 SendCommandListToWorkerListWithBareConnections(List *workerConnectionList,
@@ -632,22 +646,128 @@ SendCommandListToWorkerListWithBareConnections(List *workerConnectionList,
 	char *stringToSend = (list_length(commandList) == 1) ?
 						 linitial(commandList) : StringJoin(commandList, ';');
 
-	/* send commands in parallel */
-	MultiConnection *connection = NULL;
-	foreach_declared_ptr(connection, workerConnectionList)
+	List *connectionList = workerConnectionList;
+	for (int attempt = 1; connectionList != NIL; attempt++)
 	{
-		int querySent = SendRemoteCommand(connection, stringToSend);
-		if (querySent == 0)
+		/* send commands in parallel */
+		MultiConnection *connection = NULL;
+		foreach_declared_ptr(connection, connectionList)
 		{
-			ReportConnectionError(connection, ERROR);
+			if (attempt > 1)
+			{
+				ereport(NOTICE, (errmsg("metadata sync: deadlock detected on %s:%d, "
+										"sending the command again (attempt %d of %d)",
+										connection->hostname, connection->port, attempt,
+										MAX_BARE_COMMAND_LIST_ATTEMPTS)));
+			}
+
+			int querySent = SendRemoteCommand(connection, stringToSend);
+			if (querySent == 0)
+			{
+				ReportConnectionError(connection, ERROR);
+			}
+		}
+
+		List *deadlockedConnectionList = NIL;
+		foreach_declared_ptr(connection, connectionList)
+		{
+			PGresult *failedResult = GetFirstFailedResult(connection);
+			if (failedResult == NULL)
+			{
+				continue;
+			}
+
+			if (attempt == MAX_BARE_COMMAND_LIST_ATTEMPTS ||
+				!CommandListFailedDueToDeadlock(connection, failedResult))
+			{
+				if (PQstatus(connection->pgConn) != CONNECTION_OK &&
+					PQresultErrorField(failedResult, PG_DIAG_SQLSTATE) == NULL)
+				{
+					/* connection is lost before the worker reported an error */
+					PQclear(failedResult);
+					ReportConnectionError(connection, ERROR);
+				}
+
+				ReportResultError(connection, failedResult, ERROR);
+			}
+
+			PQclear(failedResult);
+			deadlockedConnectionList = lappend(deadlockedConnectionList, connection);
+		}
+
+		connectionList = deadlockedConnectionList;
+	}
+}
+
+
+/*
+ * GetFirstFailedResult waits until all the commands that are sent over the given
+ * connection finish and returns the first result that indicates a failure, or NULL
+ * if all of them succeeded. The connection can then be used to send other commands,
+ * unless it is lost. The caller is responsible for clearing the returned result.
+ */
+static PGresult *
+GetFirstFailedResult(MultiConnection *connection)
+{
+	PGresult *volatile failedResult = NULL;
+
+	PG_TRY();
+	{
+		bool raiseInterrupts = true;
+		PGresult *result = NULL;
+		while ((result = GetRemoteCommandResult(connection, raiseInterrupts)) != NULL)
+		{
+			if (PQresultStatus(result) == PGRES_COPY_IN)
+			{
+				/* end the pending copy operation, otherwise results never end */
+				PQputCopyEnd(connection->pgConn, NULL);
+			}
+
+			if (failedResult == NULL && !IsResponseOK(result))
+			{
+				failedResult = result;
+			}
+			else
+			{
+				PQclear(result);
+			}
+
+			if (PQstatus(connection->pgConn) != CONNECTION_OK)
+			{
+				/* connection is lost, there is nothing more to wait for */
+				break;
+			}
 		}
 	}
-
-	bool failOnError = true;
-	foreach_declared_ptr(connection, workerConnectionList)
+	PG_CATCH();
 	{
-		ClearResults(connection, failOnError);
+		/* PostgreSQL does not free the results from libpq for us */
+		PQclear(failedResult);
+		PG_RE_THROW();
 	}
+	PG_END_TRY();
+
+	return failedResult;
+}
+
+
+/*
+ * CommandListFailedDueToDeadlock returns true if the given result says that a
+ * deadlock is detected on the worker and the connection is ready for sending the
+ * command list again.
+ */
+static bool
+CommandListFailedDueToDeadlock(MultiConnection *connection, PGresult *failedResult)
+{
+	char *sqlState = PQresultErrorField(failedResult, PG_DIAG_SQLSTATE);
+	if (sqlState == NULL ||
+		MAKE_SQLSTATE(sqlState[0], sqlState[1], sqlState[2], sqlState[3],
+					  sqlState[4]) != ERRCODE_T_R_DEADLOCK_DETECTED)
+	{
+		return false;
+	}
+
+	return PQtransactionStatus(connection->pgConn) == PQTRANS_IDLE;
 }
 
 
