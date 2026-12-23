@@ -1,0 +1,254 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1-begin s1-lock-nodes s2-alter-table s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-alter-table:
+ ALTER TABLE dist_table ADD COLUMN new_column int;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-alter-table: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-drop-table s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-drop-table:
+ DROP TABLE dist_table CASCADE;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-drop-table: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-drop-index s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-drop-index:
+ DROP INDEX value_index;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-drop-index: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-drop-policy s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-drop-policy:
+ DROP POLICY old_policy ON dist_table;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-drop-policy: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-create-partition s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-create-partition:
+ CREATE TABLE new_partition PARTITION OF partitioned_table FOR VALUES FROM (1) TO (2);
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-create-partition: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-rename-view s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-rename-view:
+ ALTER VIEW dist_view RENAME TO renamed_view;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-rename-view: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-truncate s1-lock-relations s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-truncate:
+ TRUNCATE dist_table;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-truncate: <... completed>
+
+starting permutation: s1-begin s1-lock-nodes s2-begin s2-alter-local-table s2-alter-table s1-lock-relations s1-commit s2-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-begin:
+ BEGIN;
+
+step s2-alter-local-table:
+ ALTER TABLE local_table ADD COLUMN new_column int;
+
+step s2-alter-table:
+ ALTER TABLE dist_table ADD COLUMN new_column int;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-alter-table: <... completed>
+step s2-commit:
+ COMMIT;
+
+
+starting permutation: s1-begin s1-lock-nodes s2-begin s2-lock-table s1-lock-relations s1-commit s2-alter-table s2-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-begin:
+ BEGIN;
+
+step s2-lock-table:
+ LOCK TABLE dist_table IN ACCESS EXCLUSIVE MODE;
+ <waiting ...>
+step s1-lock-relations: 
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s1-commit:
+ COMMIT;
+
+step s2-lock-table: <... completed>
+step s2-alter-table:
+ ALTER TABLE dist_table ADD COLUMN new_column int;
+
+step s2-commit:
+ COMMIT;
+
+
+starting permutation: s2-begin s2-truncate s1-begin s1-lock-nodes s2-truncate-partitioned-table s2-create-existing-partition s2-commit s1-commit
+step s2-begin:
+ BEGIN;
+
+step s2-truncate:
+ TRUNCATE dist_table;
+
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-truncate-partitioned-table:
+ TRUNCATE partitioned_table;
+
+step s2-create-existing-partition:
+ CREATE TABLE IF NOT EXISTS partition_default PARTITION OF partitioned_table DEFAULT;
+
+step s2-commit:
+ COMMIT;
+
+step s1-commit:
+ COMMIT;
+
+
+starting permutation: s1-begin s1-lock-nodes s2-alter-local-table s2-begin s2-lock-table-nowait s2-commit s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s2-alter-local-table:
+ ALTER TABLE local_table ADD COLUMN new_column int;
+
+step s2-begin:
+ BEGIN;
+
+step s2-lock-table-nowait:
+ LOCK TABLE dist_table IN ACCESS EXCLUSIVE MODE NOWAIT;
+
+step s2-commit:
+ COMMIT;
+
+step s1-commit:
+ COMMIT;
+
+
+starting permutation: s1-begin s1-lock-relations s2-alter-table s3-begin s3-lock-nodes s3-commit s1-commit
+step s1-begin:
+ BEGIN;
+
+step s1-lock-relations:
+ LOCK TABLE dist_table, dist_view, partitioned_table IN ACCESS SHARE MODE;
+
+step s2-alter-table:
+ ALTER TABLE dist_table ADD COLUMN new_column int;
+ <waiting ...>
+step s3-begin: 
+ BEGIN;
+
+step s3-lock-nodes:
+ LOCK TABLE pg_dist_node IN EXCLUSIVE MODE;
+
+step s3-commit:
+ COMMIT;
+
+step s1-commit:
+ COMMIT;
+
+step s2-alter-table: <... completed>

@@ -34,18 +34,22 @@
 #include "access/htup_details.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
+#include "catalog/index.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_database.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "commands/tablecmds.h"
+#include "commands/trigger.h"
 #include "foreign/foreign.h"
 #include "lib/stringinfo.h"
 #include "nodes/makefuncs.h"
 #include "nodes/parsenodes.h"
 #include "nodes/pg_list.h"
 #include "postmaster/postmaster.h"
+#include "storage/lmgr.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -109,6 +113,12 @@ static void citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 										 struct QueryEnvironment *queryEnv,
 										 DestReceiver *dest,
 										 QueryCompletion *completionTag);
+static void WaitForNodeOperationBeforeLockingRelations(Node *parsetree);
+static List * GetRelationsToLockAfterNodeOperation(Node *parsetree,
+												   bool mightBlockNodeOperation);
+static Oid LookupRelationWithoutLock(RangeVar *relation);
+static bool IsPropagatedTrigger(RangeVar *relation, char *triggerName);
+static bool IsPropagatedRelation(RangeVar *relation);
 static void set_indexsafe_procflags(void);
 static char * CurrentSearchPath(void);
 static void IncrementUtilityHookCountersIfNecessary(Node *parsetree);
@@ -663,6 +673,12 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 
 	/* we're mostly in DDL (and VACUUM/TRUNCATE) territory at this point... */
 
+	if (EnableDDLPropagation)
+	{
+		/* should be called before anything below locks the relations */
+		WaitForNodeOperationBeforeLockingRelations(parsetree);
+	}
+
 	if (IsA(parsetree, CreateSeqStmt))
 	{
 		ErrorIfUnsupportedSeqStmt((CreateSeqStmt *) parsetree);
@@ -1038,6 +1054,319 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 			}
 		}
 	}
+}
+
+
+/*
+ * WaitForNodeOperationBeforeLockingRelations waits for the running node operation to
+ * finish, e.g. citus_add_node(), if the given statement needs an AccessExclusiveLock on a
+ * distributed relation.
+ *
+ * Metadata sync first locks pg_dist_node, and then it locks the distributed relations one
+ * by one. The statement typically does the opposite, because it needs pg_dist_node only
+ * when it propagates the change to the other nodes. So, if we didn't wait here, they could
+ * end up waiting for each other, and then the deadlock detector typically cancels the
+ * metadata sync. Also, the statement would block all the queries on the relation until
+ * the metadata sync finishes.
+ *
+ * We release the lock on pg_dist_node immediately. Otherwise, a statement that waits for
+ * a long query on the relation would block a failover via citus_update_node() meanwhile.
+ * Hence, this does not help if the node operation starts right after we return.
+ */
+static void
+WaitForNodeOperationBeforeLockingRelations(Node *parsetree)
+{
+	if (!ShouldPropagate())
+	{
+		return;
+	}
+
+	bool shouldWait = false;
+
+	if (IsA(parsetree, ReassignOwnedStmt))
+	{
+		/* it can lock any relation, but we only propagate it for the distributed roles */
+		List *roleList = ((ReassignOwnedStmt *) parsetree)->roles;
+		shouldWait = list_length(FilterDistributedRoles(roleList)) > 0;
+	}
+
+	/*
+	 * The transaction typically holds a lock that the node operation needs only if it
+	 * already used a distributed relation, or acquired an AccessExclusiveLock on any
+	 * relation. The latter assigns a transaction ID, unless wal_level is minimal.
+	 */
+	bool mightBlockNodeOperation = InCoordinatedTransaction() ||
+								   TransactionIdIsValid(GetTopTransactionIdIfAny());
+	List *relationList =
+		GetRelationsToLockAfterNodeOperation(parsetree, mightBlockNodeOperation);
+
+	RangeVar *relation = NULL;
+	foreach_declared_ptr(relation, relationList)
+	{
+		shouldWait = shouldWait || IsPropagatedRelation(relation);
+	}
+
+	if (shouldWait)
+	{
+		LockRelationOid(DistNodeRelationId(), RowShareLock);
+		UnlockRelationOid(DistNodeRelationId(), RowShareLock);
+	}
+}
+
+
+/*
+ * GetRelationsToLockAfterNodeOperation returns the relations that the given statement
+ * needs to lock with an AccessExclusiveLock, as a list of RangeVars, if it should wait for
+ * the running node operation before that. An index stands for its table as well.
+ *
+ * If mightBlockNodeOperation is true, then the node operation might be waiting for a lock
+ * that the transaction already holds, and waiting for the node operation would cause a
+ * deadlock. That does not change anything for a statement that locks pg_dist_node later
+ * anyway, which is the case for most of them unless they fail. The others should not wait
+ * in that case.
+ *
+ * We skip the statements that lock pg_dist_node before the relations, such as the ones
+ * that drop another type of object with CASCADE, and the ones that we do not propagate.
+ */
+static List *
+GetRelationsToLockAfterNodeOperation(Node *parsetree, bool mightBlockNodeOperation)
+{
+	RangeVar *relation = NULL;
+
+	switch (nodeTag(parsetree))
+	{
+		case T_AlterTableStmt:
+		{
+			relation = ((AlterTableStmt *) parsetree)->relation;
+			break;
+		}
+
+		case T_RenameStmt:
+		{
+			RenameStmt *renameStmt = (RenameStmt *) parsetree;
+			if (renameStmt->renameType == OBJECT_RULE ||
+				(renameStmt->renameType == OBJECT_TRIGGER &&
+				 !IsPropagatedTrigger(renameStmt->relation, renameStmt->subname)))
+			{
+				return NIL;
+			}
+
+			relation = renameStmt->relation;
+			break;
+		}
+
+		case T_AlterObjectSchemaStmt:
+		{
+			relation = ((AlterObjectSchemaStmt *) parsetree)->relation;
+			break;
+		}
+
+		case T_CreatePolicyStmt:
+		{
+			relation = ((CreatePolicyStmt *) parsetree)->table;
+			break;
+		}
+
+		case T_AlterPolicyStmt:
+		{
+			relation = ((AlterPolicyStmt *) parsetree)->table;
+			break;
+		}
+
+		case T_ReindexStmt:
+		{
+			relation = ((ReindexStmt *) parsetree)->relation;
+			break;
+		}
+
+		case T_ClusterStmt:
+		{
+			ClusterStmt *clusterStmt = (ClusterStmt *) parsetree;
+#if PG_VERSION_NUM >= PG_VERSION_19
+			relation = clusterStmt->relation ? clusterStmt->relation->relation : NULL;
+#else
+			relation = clusterStmt->relation;
+#endif
+			break;
+		}
+
+		case T_CreateStmt:
+		{
+			CreateStmt *createStmt = (CreateStmt *) parsetree;
+			if (createStmt->partbound == NULL)
+			{
+				return NIL;
+			}
+
+			if (createStmt->if_not_exists)
+			{
+				RangeVar *partition = createStmt->relation;
+				Oid schemaId = RangeVarGetCreationNamespace(partition);
+				if (OidIsValid(get_relname_relid(partition->relname, schemaId)))
+				{
+					/* it does nothing */
+					return NIL;
+				}
+			}
+
+			/* creating a partition locks the default partition */
+			return createStmt->inhRelations;
+		}
+
+		case T_ViewStmt:
+		{
+			/*
+			 * Only replacing a view locks an existing relation. We might not propagate it,
+			 * see ShouldPropagateCreateInCoordinatedTransction().
+			 */
+			ViewStmt *viewStmt = (ViewStmt *) parsetree;
+			if (viewStmt->replace && !mightBlockNodeOperation)
+			{
+				relation = viewStmt->view;
+			}
+			break;
+		}
+
+		case T_TruncateStmt:
+		{
+			/* it never locks pg_dist_node */
+			TruncateStmt *truncateStmt = (TruncateStmt *) parsetree;
+			return mightBlockNodeOperation ? NIL : truncateStmt->relations;
+		}
+
+		case T_LockStmt:
+		{
+			/* it never locks pg_dist_node, and it should not wait if there is a NOWAIT */
+			LockStmt *lockStmt = (LockStmt *) parsetree;
+			if (lockStmt->mode == AccessExclusiveLock && !lockStmt->nowait &&
+				!mightBlockNodeOperation)
+			{
+				return lockStmt->relations;
+			}
+
+			return NIL;
+		}
+
+		case T_DropStmt:
+		{
+			DropStmt *dropStmt = (DropStmt *) parsetree;
+			bool dropsRelation = dropStmt->removeType == OBJECT_TABLE ||
+								 dropStmt->removeType == OBJECT_FOREIGN_TABLE ||
+								 dropStmt->removeType == OBJECT_INDEX ||
+								 dropStmt->removeType == OBJECT_VIEW;
+			bool dropsPolicy = dropStmt->removeType == OBJECT_POLICY;
+			bool dropsTrigger = dropStmt->removeType == OBJECT_TRIGGER;
+
+			if (!dropsRelation && !dropsPolicy && !dropsTrigger)
+			{
+				return NIL;
+			}
+
+			List *relationList = NIL;
+			List *nameList = NIL;
+			foreach_declared_ptr(nameList, dropStmt->objects)
+			{
+				if (dropsRelation)
+				{
+					relationList = lappend(relationList,
+										   makeRangeVarFromNameList(nameList));
+					continue;
+				}
+
+				/* the last one is the name of the policy or the trigger */
+				char *objectName = strVal(llast(nameList));
+				List *relationNameList = list_truncate(list_copy(nameList),
+													   list_length(nameList) - 1);
+				relation = makeRangeVarFromNameList(relationNameList);
+
+				if (dropsPolicy || IsPropagatedTrigger(relation, objectName))
+				{
+					relationList = lappend(relationList, relation);
+				}
+			}
+
+			return relationList;
+		}
+
+		default:
+		{
+			break;
+		}
+	}
+
+	return relation != NULL ? list_make1(relation) : NIL;
+}
+
+
+/*
+ * LookupRelationWithoutLock returns the OID of the given relation, or InvalidOid if it
+ * does not exist.
+ *
+ * It neither locks the relation nor throws an error. If there is a problem with the name
+ * or the permissions, it is up to the statement itself to report it.
+ */
+static Oid
+LookupRelationWithoutLock(RangeVar *relation)
+{
+	if (relation->schemaname == NULL)
+	{
+		return RelnameGetRelid(relation->relname);
+	}
+
+	bool missingOk = true;
+	Oid schemaId = get_namespace_oid(relation->schemaname, missingOk);
+	return get_relname_relid(relation->relname, schemaId);
+}
+
+
+/*
+ * IsPropagatedTrigger returns true if Citus propagates the changes of the given trigger to
+ * the other nodes, i.e., if it exists and does not belong to a view.
+ */
+static bool
+IsPropagatedTrigger(RangeVar *relation, char *triggerName)
+{
+	Oid relationId = LookupRelationWithoutLock(relation);
+	if (!OidIsValid(relationId) || !IsCitusTable(relationId))
+	{
+		return false;
+	}
+
+	bool missingOk = true;
+	return OidIsValid(get_trigger_oid(relationId, triggerName, missingOk));
+}
+
+
+/*
+ * IsPropagatedRelation returns true if Citus propagates the changes of the given relation,
+ * or of the table that the given index belongs to, to the other nodes.
+ */
+static bool
+IsPropagatedRelation(RangeVar *relation)
+{
+	Oid relationId = LookupRelationWithoutLock(relation);
+
+	char relationKind = get_rel_relkind(relationId);
+	if (relationKind == RELKIND_INDEX || relationKind == RELKIND_PARTITIONED_INDEX)
+	{
+		bool missingOk = true;
+		relationId = IndexGetRelation(relationId, missingOk);
+	}
+
+	if (!OidIsValid(relationId))
+	{
+		return false;
+	}
+
+	if (IsCitusTable(relationId))
+	{
+		return ShouldSyncTableMetadata(relationId);
+	}
+
+	/* e.g. a view */
+	ObjectAddress relationAddress = { 0 };
+	ObjectAddressSet(relationAddress, RelationRelationId, relationId);
+	return IsAnyObjectDistributed(list_make1(&relationAddress));
 }
 
 
