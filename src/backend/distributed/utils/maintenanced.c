@@ -50,6 +50,7 @@
 #include "distributed/background_jobs.h"
 #include "distributed/background_worker_utils.h"
 #include "distributed/citus_safe_lib.h"
+#include "distributed/cluster_version.h"
 #include "distributed/coordinator_protocol.h"
 #include "distributed/distributed_deadlock_detection.h"
 #include "distributed/maintenanced.h"
@@ -723,6 +724,42 @@ CitusMaintenanceDaemonMain(Datum main_arg)
 
 			/* make sure we don't wait too long */
 			timeout = Min(timeout, DeferShardDeleteInterval);
+		}
+
+		/*
+		 * Make sure this node knows the loaded Citus version of every active
+		 * peer that it reads from (the primaries, or on a read replica, the
+		 * secondaries of its cluster), announcing its own in the same
+		 * round-trip, so citus_minimum_cluster_version() can be answered
+		 * locally on every node. This compares the version map with
+		 * pg_dist_node on every iteration rather than reacting to invalidations
+		 * (which this loop swallows by resetting the metadata cache before each
+		 * transaction), so node additions, endpoint changes, changed versions
+		 * that peers announced, and failed exchanges are always (re)tried, the
+		 * latter with a backoff. Known peers are rechecked every
+		 * citus.cluster_version_recheck_interval. Standbys only learn the
+		 * versions, announcing node ID 0 instead of their primary's, and only
+		 * while rechecks are enabled. citus.enable_cluster_version_tracking
+		 * turns all of this off.
+		 */
+		if (EnableClusterVersionTracking)
+		{
+			InvalidateMetadataSystemCache();
+			StartTransactionCommand();
+			PushActiveSnapshot(GetTransactionSnapshot());
+
+			if (!LockCitusExtension())
+			{
+				ereport(DEBUG1, (errmsg("could not lock the citus extension, "
+										"skipping cluster version announce")));
+			}
+			else if (CheckCitusVersion(DEBUG1) && CitusHasBeenLoaded())
+			{
+				AnnounceLocalCitusVersion();
+			}
+
+			PopActiveSnapshot();
+			CommitTransactionCommand();
 		}
 
 		if (StatStatementsPurgeInterval > 0 &&
