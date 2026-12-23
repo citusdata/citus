@@ -1,0 +1,48 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s2-begin s2-lock-second-table s1-set-nontransactional-mode s1-sync-metadata s3-view-locks s3-alter-first-table s2-commit s3-view-columns
+step s2-begin:
+ BEGIN;
+
+step s2-lock-second-table:
+ SET LOCAL citus.enable_ddl_propagation TO off;
+ LOCK TABLE second_table IN ACCESS EXCLUSIVE MODE;
+
+step s1-set-nontransactional-mode:
+ SET citus.metadata_sync_mode TO 'nontransactional';
+
+step s1-sync-metadata:
+ SELECT start_metadata_sync_to_node('localhost', 57638);
+ <waiting ...>
+step s3-view-locks: 
+ SELECT relation::regclass, mode FROM pg_locks WHERE relation = 'first_table'::regclass;
+
+relation|mode
+---------------------------------------------------------------------
+(0 rows)
+
+step s3-alter-first-table:
+ ALTER TABLE first_table ADD COLUMN new_column int;
+ <waiting ...>
+step s2-commit: 
+ COMMIT;
+
+step s1-sync-metadata: <... completed>
+start_metadata_sync_to_node
+---------------------------------------------------------------------
+
+(1 row)
+
+step s3-alter-first-table: <... completed>
+step s3-view-columns:
+ SELECT nodeport, result FROM run_command_on_workers($$
+  SELECT string_agg(attname, ', ' ORDER BY attnum) FROM pg_attribute
+  WHERE attrelid = 'first_table'::regclass AND attnum > 0
+ $$) ORDER BY nodeport;
+
+nodeport|result
+---------------------------------------------------------------------
+   57637|id, new_column
+   57638|id, new_column
+(2 rows)
+

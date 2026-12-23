@@ -1141,6 +1141,13 @@ DeleteAllReplicatedTablePlacementsFromNodeGroupViaMetadataContext(MetadataSyncCo
 	GroupShardPlacement *placement = NULL;
 	foreach_declared_ptr(placement, replicatedPlacementListForGroup)
 	{
+		/*
+		 * Metadata sync also needs to lock the relation, and it might release the lock and
+		 * acquire it again. We already lock the relation here, and until the end, because
+		 * the other commands lock it before the metadata of its shards as well. Otherwise,
+		 * we could end up in a deadlock, e.g., with TRUNCATE.
+		 */
+		LockRelationOid(RelationIdForShard(placement->shardId), AccessShareLock);
 		LockShardDistributionMetadata(placement->shardId, ExclusiveLock);
 
 		if (!localOnly)
