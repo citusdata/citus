@@ -2363,6 +2363,21 @@ RegisterCitusConfigVariables(void)
 		NULL, NULL, NULL);
 
 	DefineCustomIntVariable(
+		"citus.metadata_sync_connections_per_node",
+		gettext_noop("Sets the number of connections that metadata sync opens to each "
+					 "node in nontransactional mode."),
+		gettext_noop("When this is greater than 1, Citus uses those connections to "
+					 "create the objects that do not depend on each other in parallel "
+					 "on the node. Citus opens fewer connections if it would otherwise "
+					 "exceed citus.max_shared_pool_size. This setting has no effect when "
+					 "citus.metadata_sync_mode is set to transactional."),
+		&MetadataSyncConnectionsPerNode,
+		1, 1, 128,
+		PGC_SUSET,
+		GUC_NOT_IN_SAMPLE,
+		NULL, NULL, NULL);
+
+	DefineCustomIntVariable(
 		"citus.metadata_sync_interval",
 		gettext_noop("Sets the time to wait between metadata syncs."),
 		gettext_noop("metadata sync needs to run every so often "

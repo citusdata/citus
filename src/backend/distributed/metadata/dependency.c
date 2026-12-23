@@ -66,6 +66,9 @@
  *  - A List ordered by insert/collect order
  *  - A Set to quickly O(1) check if an ObjectAddress has already been collected
  *  - A set to check which objects are already visited
+ *
+ * If creationLevels is not NULL, we also keep the creation level of each visited
+ * object, see GroupObjectAddressListByCreationLevel.
  */
 typedef struct ObjectAddressCollector
 {
@@ -73,7 +76,16 @@ typedef struct ObjectAddressCollector
 	HTAB *dependencySet;
 
 	HTAB *visitedObjects;
+
+	HTAB *creationLevels;
 } ObjectAddressCollector;
+
+/* entry of the creationLevels hash in ObjectAddressCollector */
+typedef struct ObjectCreationLevel
+{
+	ObjectAddress address; /* hash key */
+	int level;
+} ObjectCreationLevel;
 
 /*
  * DependencyMode distinguishes the data stored in DependencyDefinition. For details see
@@ -166,6 +178,11 @@ static void MarkObjectVisited(ObjectAddressCollector *collector,
 							  ObjectAddress target);
 static bool TargetObjectVisited(ObjectAddressCollector *collector,
 								ObjectAddress target);
+static void CollectObjectAddressListInDependencyOrder(ObjectAddressCollector *collector,
+													  List *objectAddressList,
+													  bool flushCaches);
+static void RecordCreationLevel(ObjectAddressCollector *collector, ObjectAddress target,
+								List *dependencyDefinitionList);
 
 typedef List *(*expandFn)(ObjectAddressCollector *collector, ObjectAddress target);
 typedef bool (*followFn)(ObjectAddressCollector *collector,
@@ -349,11 +366,77 @@ OrderObjectAddressListInDependencyOrder(List *objectAddressList, bool flushCache
 	ObjectAddressCollector collector = { 0 };
 	InitObjectAddressCollector(&collector);
 
+	CollectObjectAddressListInDependencyOrder(&collector, objectAddressList,
+											  flushCaches);
+
+	return collector.dependencyList;
+}
+
+
+/*
+ * GroupObjectAddressListByCreationLevel is similar to
+ * OrderObjectAddressListInDependencyOrder but returns a list of lists, one for each
+ * creation level.
+ *
+ * The creation level of an object is 0 if it does not depend on any other object, and
+ * one more than the highest level of its dependencies otherwise. So, the objects in the
+ * same level do not depend on each other and can be created in any order, or at the same
+ * time, once the objects in the previous levels are created. The objects in each level
+ * are in dependency order as well, and a level can be empty.
+ */
+List *
+GroupObjectAddressListByCreationLevel(List *objectAddressList, bool flushCaches)
+{
+	ObjectAddressCollector collector = { 0 };
+	InitObjectAddressCollector(&collector);
+	collector.creationLevels = CreateSimpleHashWithName(ObjectAddress,
+														ObjectCreationLevel,
+														"creation level hash");
+
+	CollectObjectAddressListInDependencyOrder(&collector, objectAddressList,
+											  flushCaches);
+
+	List *levelList = NIL;
+
+	ObjectAddress *objectAddress = NULL;
+	foreach_declared_ptr(objectAddress, collector.dependencyList)
+	{
+		bool found = false;
+		ObjectCreationLevel *creationLevel = hash_search(collector.creationLevels,
+														 objectAddress, HASH_FIND,
+														 &found);
+		if (!found)
+		{
+			ereport(ERROR, (errmsg("could not find the creation level of an object")));
+		}
+
+		while (list_length(levelList) <= creationLevel->level)
+		{
+			levelList = lappend(levelList, NIL);
+		}
+
+		ListCell *levelCell = list_nth_cell(levelList, creationLevel->level);
+		lfirst(levelCell) = lappend(lfirst(levelCell), objectAddress);
+	}
+
+	return levelList;
+}
+
+
+/*
+ * CollectObjectAddressListInDependencyOrder is a helper function for
+ * OrderObjectAddressListInDependencyOrder and GroupObjectAddressListByCreationLevel. It
+ * collects the given objects into the given collector in dependency order.
+ */
+static void
+CollectObjectAddressListInDependencyOrder(ObjectAddressCollector *collector,
+										  List *objectAddressList, bool flushCaches)
+{
 	ObjectAddress *objectAddress = NULL;
 	int64 processedCount = 0;
 	foreach_declared_ptr(objectAddress, objectAddressList)
 	{
-		if (IsObjectAddressCollected(*objectAddress, &collector))
+		if (IsObjectAddressCollected(*objectAddress, collector))
 		{
 			/* skip objects that are already ordered */
 			continue;
@@ -363,9 +446,9 @@ OrderObjectAddressListInDependencyOrder(List *objectAddressList, bool flushCache
 								  &ExpandCitusSupportedTypesForNodeActivation,
 								  &FollowAllSupportedDependencies,
 								  &ApplyAddToDependencyList,
-								  &collector);
+								  collector);
 
-		CollectObjectAddress(&collector, objectAddress);
+		CollectObjectAddress(collector, objectAddress);
 
 		/*
 		 * This loop opens each Citus table (and its dependencies) to traverse pg_depend,
@@ -381,8 +464,45 @@ OrderObjectAddressListInDependencyOrder(List *objectAddressList, bool flushCache
 			FlushCachesForMetadataSync();
 		}
 	}
+}
 
-	return collector.dependencyList;
+
+/*
+ * RecordCreationLevel records the creation level of the target object, given the list of
+ * its dependencies. The levels of the dependencies that we follow are already recorded,
+ * unless there is a circular dependency.
+ */
+static void
+RecordCreationLevel(ObjectAddressCollector *collector, ObjectAddress target,
+					List *dependencyDefinitionList)
+{
+	int level = 0;
+
+	DependencyDefinition *dependencyDefinition = NULL;
+	foreach_declared_ptr(dependencyDefinition, dependencyDefinitionList)
+	{
+		if (dependencyDefinition->mode == DependencyPgDepend &&
+			dependencyDefinition->data.pg_depend.deptype != DEPENDENCY_NORMAL &&
+			dependencyDefinition->data.pg_depend.deptype != DEPENDENCY_EXTENSION)
+		{
+			/* managed by postgres, see FollowAllSupportedDependencies */
+			continue;
+		}
+
+		ObjectAddress address = DependencyDefinitionObjectAddress(dependencyDefinition);
+
+		bool found = false;
+		ObjectCreationLevel *dependencyLevel = hash_search(collector->creationLevels,
+														   &address, HASH_FIND, &found);
+		if (found)
+		{
+			level = Max(level, dependencyLevel->level + 1);
+		}
+	}
+
+	ObjectCreationLevel *creationLevel = hash_search(collector->creationLevels, &target,
+													 HASH_ENTER, NULL);
+	creationLevel->level = level;
 }
 
 
@@ -454,6 +574,11 @@ RecurseObjectDependencies(ObjectAddress target, expandFn expand, followFn follow
 		{
 			apply(collector, dependencyDefinition);
 		}
+	}
+
+	if (collector->creationLevels != NULL)
+	{
+		RecordCreationLevel(collector, target, dependenyDefinitionList);
 	}
 }
 

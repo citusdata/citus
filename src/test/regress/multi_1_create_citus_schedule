@@ -56,6 +56,7 @@ test: multi_drop_extension
 # periodically flushing the caches and batching the metadata into set-based statements
 # metadata_sync_creation_order tests that metadata sync creates the objects that a table uses before the table
 # metadata_sync_retry tests that nontransactional metadata sync retries when a worker reports a deadlock
+# metadata_sync_parallel tests syncing metadata over multiple connections per node
 # ---
 test: multi_metadata_sync
 test: multi_metadata_sync_domain
@@ -64,6 +65,7 @@ test: metadata_sync_batching
 test: metadata_sync_batching_edge_cases
 test: metadata_sync_creation_order
 test: metadata_sync_retry
+test: metadata_sync_parallel
 
 test: grant_on_function_propagation
 test: grant_on_foreign_server_propagation

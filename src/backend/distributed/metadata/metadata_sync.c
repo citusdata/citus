@@ -77,6 +77,7 @@
 #include "distributed/metadata_cache.h"
 #include "distributed/metadata_replay_security.h"
 #include "distributed/metadata_sync.h"
+#include "distributed/metadata_sync_pool.h"
 #include "distributed/metadata_utility.h"
 #include "distributed/multi_executor.h"
 #include "distributed/multi_join_order.h"
@@ -104,6 +105,7 @@ char *EnableManualMetadataChangesForUser = "";
 int MetadataSyncTransMode = METADATA_SYNC_TRANSACTIONAL;
 int MetadataSyncCacheFlushInterval = 1000;
 int MetadataSyncSetBatchSize = 1000;
+int MetadataSyncConnectionsPerNode = 1;
 
 
 static void EnsureObjectMetadataIsSane(int distributionArgumentIndex,
@@ -122,6 +124,14 @@ static bool ShouldSyncTableMetadataInternal(bool hashDistributed,
 static bool SyncNodeMetadataSnapshotToNode(WorkerNode *workerNode, bool raiseOnError);
 static void FlushMetadataSyncCachesIfNeeded(MetadataSyncContext *context,
 											int64 processedCount);
+static bool SendCommandToActivatedNodesInParallel(MetadataSyncContext *context,
+												  const char *commandString,
+												  bool onlyOverFirstConnection);
+static bool FinishParallelCommandsOnActivatedNodes(MetadataSyncContext *context);
+static void CloseParallelConnections(MetadataSyncContext *context);
+static bool CreateObjectsInParallel(MetadataSyncContext *context,
+									List *objectAddressList);
+static bool HasTruncatedArrayTypeName(const ObjectAddress *objectAddress);
 static char * ColocationMetadataBatchCommand(List *valueRows);
 static char * TenantSchemaMetadataBatchCommand(List *valueRows);
 static void AppendRelationMetadataBatchRows(Oid relationId,
@@ -4824,6 +4834,9 @@ SetMetadataSyncNodesFromNodeList(MetadataSyncContext *context, List *nodeList)
 /*
  * EstablishAndSetMetadataSyncBareConnections establishes and sets
  * connections used throughout nontransactional metadata sync.
+ *
+ * We establish all the connections here, i.e., before changing anything on the
+ * nodes, so that failing to establish them does not leave the nodes half synced.
  */
 void
 EstablishAndSetMetadataSyncBareConnections(MetadataSyncContext *context)
@@ -4853,6 +4866,14 @@ EstablishAndSetMetadataSyncBareConnections(MetadataSyncContext *context)
 	}
 
 	context->activatedWorkerBareConnections = bareConnectionList;
+
+	if (MetadataSyncConnectionsPerNode > 1)
+	{
+		context->activatedWorkerPools =
+			CreateMetadataSyncPoolList(context->activatedWorkerNodeList,
+									   bareConnectionList,
+									   MetadataSyncConnectionsPerNode);
+	}
 }
 
 
@@ -5072,6 +5093,73 @@ SendOrCollectCommandListToSingleNode(MetadataSyncContext *context, List *command
 
 
 /*
+ * SendCommandToActivatedNodesInParallel sends the given command string, which can have
+ * multiple commands, to the activated nodes over their connection pools, without waiting
+ * for it to finish. See SendCommandOverMetadataSyncPool() for onlyOverFirstConnection.
+ *
+ * The caller should make sure that it does not depend on the previous ones that are not
+ * finished yet, see FinishParallelCommandsOnActivatedNodes().
+ *
+ * It returns false if one of the previous ones failed on a node even when nothing else was
+ * running on that node. In that case, it waits until all of them are finished.
+ */
+static bool
+SendCommandToActivatedNodesInParallel(MetadataSyncContext *context,
+									  const char *commandString,
+									  bool onlyOverFirstConnection)
+{
+	MetadataSyncPool *pool = NULL;
+	foreach_declared_ptr(pool, context->activatedWorkerPools)
+	{
+		if (!SendCommandOverMetadataSyncPool(pool, commandString,
+											 onlyOverFirstConnection))
+		{
+			/* commands might still be running on the other nodes */
+			FinishParallelCommandsOnActivatedNodes(context);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
+/*
+ * FinishParallelCommandsOnActivatedNodes waits for the commands that are sent by
+ * SendCommandToActivatedNodesInParallel(). It returns false if one of them failed on a
+ * node even when nothing else was running on that node.
+ */
+static bool
+FinishParallelCommandsOnActivatedNodes(MetadataSyncContext *context)
+{
+	bool succeeded = true;
+
+	MetadataSyncPool *pool = NULL;
+	foreach_declared_ptr(pool, context->activatedWorkerPools)
+	{
+		if (!FinishMetadataSyncPoolCommands(pool))
+		{
+			succeeded = false;
+		}
+	}
+
+	return succeeded;
+}
+
+
+/*
+ * CloseParallelConnections closes the connections that we only opened for sending commands
+ * in parallel. From then on, we use a single connection per node.
+ */
+static void
+CloseParallelConnections(MetadataSyncContext *context)
+{
+	CloseMetadataSyncPoolList(context->activatedWorkerPools);
+	context->activatedWorkerPools = NIL;
+}
+
+
+/*
  * WorkerDropAllShellTablesCommand returns command required to drop shell tables
  * from workers. When singleTransaction is false, we create transaction per shell
  * table. Otherwise, we drop all shell tables within single transaction.
@@ -5180,7 +5268,29 @@ SyncDistributedObjects(MetadataSyncContext *context)
 	 * pg_dist_partition, pg_dist_object).
 	 */
 	LogMetadataSyncPhaseBoundary("starting", "dependency creation");
-	SendDependencyCreationCommands(context);
+	if (!SendDependencyCreationCommands(context))
+	{
+		/*
+		 * PostgreSQL does not record all dependencies. For example, creating a table can
+		 * require calling a function, and if the body of that function is a string, then
+		 * we do not know what else it needs. So, when we use multiple connections, we
+		 * might try to create the table too early.
+		 *
+		 * Start over with a single connection per node. Then we create the objects in the
+		 * order that we always use when citus.metadata_sync_connections_per_node is 1.
+		 */
+		ereport(NOTICE, (errmsg("metadata sync: could not create all the objects over "
+								"multiple connections per node, starting over with a "
+								"single connection")));
+
+		SendShellTableDeletionCommands(context);
+		CloseParallelConnections(context);
+		SendMetadataDeletionCommands(context);
+		SendDependencyCreationCommands(context);
+	}
+
+	/* the remaining phases use a single connection per node */
+	CloseParallelConnections(context);
 	LogMetadataSyncPhaseBoundary("finished", "dependency creation");
 
 	/*
@@ -5616,8 +5726,11 @@ TenantSchemaMetadataBatchCommand(List *valueRows)
  * SendDependencyCreationCommands sends dependency creation commands to workers
  * with transactional or nontransactional mode according to transactionMode
  * inside metadataSyncContext.
+ *
+ * It returns false if we have multiple connections per node, but could not create all
+ * the objects over them, see CreateObjectsInParallel().
  */
-void
+bool
 SendDependencyCreationCommands(MetadataSyncContext *context)
 {
 	/* disable ddl propagation */
@@ -5638,6 +5751,20 @@ SendDependencyCreationCommands(MetadataSyncContext *context)
 	dependencies = FilterObjectAddressListByPredicate(dependencies,
 													  &SupportedDependencyByCitus,
 													  flushCaches);
+
+	if (context->activatedWorkerPools != NIL)
+	{
+		bool succeeded = CreateObjectsInParallel(context, dependencies);
+
+		MemoryContextSwitchTo(oldContext);
+		ResetMetadataSyncMemoryContext(context);
+
+		/* enable ddl propagation */
+		SendOrCollectCommandListToActivatedNodes(context,
+												 list_make1(ENABLE_DDL_PROPAGATION));
+
+		return succeeded;
+	}
 
 	dependencies = OrderObjectAddressListInDependencyOrder(dependencies, flushCaches);
 
@@ -5693,6 +5820,100 @@ SendDependencyCreationCommands(MetadataSyncContext *context)
 
 	/* enable ddl propagation */
 	SendOrCollectCommandListToActivatedNodes(context, list_make1(ENABLE_DDL_PROPAGATION));
+
+	return true;
+}
+
+
+/*
+ * CreateObjectsInParallel creates the given objects on the activated nodes over their
+ * connection pools.
+ *
+ * We create the objects that do not depend on each other at the same time. For that, we
+ * process them level by level and wait for all the objects in a level to be created before
+ * moving to the next one, see GroupObjectAddressListByCreationLevel().
+ *
+ * It returns false if we could not create one of the objects, even after waiting for the
+ * others to finish. In that case, some of the objects are created on the nodes.
+ */
+static bool
+CreateObjectsInParallel(MetadataSyncContext *context, List *objectAddressList)
+{
+	bool flushCaches = true;
+	List *levelList = GroupObjectAddressListByCreationLevel(objectAddressList,
+															flushCaches);
+
+	/* we reset this after each object, but we want to preserve the list of objects */
+	MemoryContext commandsContext = AllocSetContextCreate(context->context,
+														  "parallel commands context",
+														  ALLOCSET_DEFAULT_SIZES);
+	MemoryContextSwitchTo(commandsContext);
+
+	int64 processedCount = 0;
+	int64 totalCount = list_length(objectAddressList);
+
+	List *level = NIL;
+	foreach_declared_ptr(level, levelList)
+	{
+		ObjectAddress *objectAddress = NULL;
+		foreach_declared_ptr(objectAddress, level)
+		{
+			MemoryContextReset(commandsContext);
+
+			/* the objects that are owned by an extension are created with the extension */
+			if (!IsAnyObjectAddressOwnedByExtension(list_make1(objectAddress), NULL))
+			{
+				bool bundlePartitionMetadata = true;
+				List *ddlCommands =
+					GetAllDependencyCreateDDLCommandsForMetadataReplay(
+						list_make1(objectAddress), bundlePartitionMetadata);
+
+				/* the nodes execute the commands in a single transaction */
+				bool onlyOverFirstConnection = HasTruncatedArrayTypeName(objectAddress);
+				if (ddlCommands != NIL &&
+					!SendCommandToActivatedNodesInParallel(context,
+														   StringJoin(ddlCommands, ';'),
+														   onlyOverFirstConnection))
+				{
+					return false;
+				}
+			}
+
+			FlushMetadataSyncCachesIfNeeded(context, ++processedCount);
+			LogMetadataSyncProgress("dependency objects", processedCount, totalCount);
+		}
+
+		if (!FinishParallelCommandsOnActivatedNodes(context))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
+/*
+ * HasTruncatedArrayTypeName returns true if the given object is a relation and PostgreSQL
+ * truncates the name of its array type.
+ *
+ * PostgreSQL also creates an array type for each table and view. It is named by adding an
+ * underscore to the beginning of the name of the relation. If that does not fit, the end
+ * of the name is truncated, so relations with similar long names can get the same array
+ * type name. PostgreSQL normally resolves such conflicts by choosing another name, but it
+ * cannot do so for the relations that are being created at the same time. So, we should
+ * never create two such relations at the same time.
+ */
+static bool
+HasTruncatedArrayTypeName(const ObjectAddress *objectAddress)
+{
+	if (objectAddress->classId != RelationRelationId)
+	{
+		return false;
+	}
+
+	char *relationName = get_rel_name(objectAddress->objectId);
+	return relationName != NULL && strlen(relationName) + 1 >= NAMEDATALEN;
 }
 
 
