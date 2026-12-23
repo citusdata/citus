@@ -953,6 +953,9 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 		if (IsA(parsetree, AlterTableStmt))
 		{
 			PostprocessAlterTableStmt(castNode(AlterTableStmt, parsetree));
+
+			AddIndexCommandsToAttachPartitionTasks(castNode(AlterTableStmt, parsetree),
+												   ddlJobs);
 		}
 		if (IsA(parsetree, GrantStmt))
 		{
