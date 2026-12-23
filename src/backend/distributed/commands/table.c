@@ -12,6 +12,7 @@
 
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/table.h"
 #include "access/xact.h"
 #include "catalog/index.h"
 #include "catalog/pg_attrdef.h"
@@ -29,6 +30,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/ruleutils.h"
 #include "utils/syscache.h"
 
 #include "pg_version_constants.h"
@@ -49,6 +51,7 @@
 #include "distributed/metadata_sync.h"
 #include "distributed/multi_executor.h"
 #include "distributed/multi_partitioning_utils.h"
+#include "distributed/namespace_utils.h"
 #include "distributed/reference_table_utils.h"
 #include "distributed/relation_access_tracking.h"
 #include "distributed/resource_lock.h"
@@ -77,6 +80,10 @@ static void PreprocessAttachCitusPartitionToCitusTable(Oid parentCitusRelationId
 													   Oid partitionRelationId);
 static void DistributePartitionUsingParent(Oid parentRelationId,
 										   Oid partitionRelationId);
+static char * CreateMissingShardIndexesQuery(List *indexIdList, List *indexCommandList,
+											 uint64 parentShardId,
+											 uint64 partitionShardId);
+static char * QualifiedShardIndexName(Oid indexId, uint64 shardId);
 static void ErrorIfMultiLevelPartitioning(Oid parentRelationId, Oid partitionRelationId);
 static void ErrorIfAttachCitusTableToPgLocalTable(Oid parentRelationId,
 												  Oid partitionRelationId);
@@ -559,6 +566,185 @@ PreprocessAlterTableStmtAttachPartition(AlterTableStmt *alterTableStatement,
 	}
 
 	return NIL;
+}
+
+
+/*
+ * AddIndexCommandsToAttachPartitionTasks runs after Postgres has attached a partition
+ * on the local node, but before the tasks of the given DDL job attach its shards.
+ *
+ * When attaching a partition, Postgres creates the indexes that the parent has but the
+ * partition doesn't. It names them after the partition and the indexed columns, and
+ * truncates the names that don't fit into NAMEDATALEN. On the shards, that can cut the
+ * shard id off, and then Postgres wants to use the same index name for all the shards
+ * on a node. If we attach those over multiple connections, which are all part of the
+ * same distributed transaction, then the connections wait for each other on pg_class
+ * forever, i.e., they self-deadlock.
+ *
+ * To prevent that, if any of the names is too long, we make each task create the
+ * missing indexes on the partition shard before attaching it, with the names that Citus
+ * uses for the shards. Then Postgres attaches those instead of creating its own. The
+ * shards of a partition that is created via CREATE TABLE .. PARTITION OF also get their
+ * indexes before they are attached.
+ *
+ * We don't switch to sequential execution instead, because it is too late for that if
+ * there was a parallel query earlier in the transaction.
+ */
+void
+AddIndexCommandsToAttachPartitionTasks(AlterTableStmt *alterTableStatement, List *ddlJobs)
+{
+	/* ATTACH PARTITION is always the only subcommand */
+	AlterTableCmd *command = linitial(alterTableStatement->cmds);
+	if (command->subtype != AT_AttachPartition ||
+		alterTableStatement->objtype != OBJECT_TABLE)
+	{
+		return;
+	}
+
+	DDLJob *attachPartitionJob = linitial(ddlJobs);
+	if (list_length(attachPartitionJob->taskList) == 1 ||
+		(MultiShardConnectionType == SEQUENTIAL_CONNECTION &&
+		 !ParallelQueryExecutedInTransaction()))
+	{
+		/* we attach the shards on a node one by one, so they cannot conflict */
+		return;
+	}
+
+	PartitionCmd *partitionCommand = (PartitionCmd *) command->def;
+	Oid partitionRelationId = RangeVarGetRelid(partitionCommand->name, NoLock, false);
+	uint64 longestShardId =
+		LoadShardIntervalWithLongestShardName(partitionRelationId)->shardId;
+
+	Relation partition = table_open(partitionRelationId, NoLock);
+	List *partitionIndexIdList = RelationGetIndexList(partition);
+	table_close(partition, NoLock);
+
+	/* the indexes of the partition that are attached to an index of the parent */
+	List *attachedIndexIdList = NIL;
+	bool indexNameTooLong = false;
+
+	Oid indexId = InvalidOid;
+	foreach_declared_oid(indexId, partitionIndexIdList)
+	{
+		if (!get_rel_relispartition(indexId))
+		{
+			continue;
+		}
+
+		attachedIndexIdList = lappend_oid(attachedIndexIdList, indexId);
+
+		/* on the shards, Postgres generates the same name but with the shard id in it */
+		char *shardIndexName = psprintf("%s%c" UINT64_FORMAT, get_rel_name(indexId),
+										SHARD_NAME_SEPARATOR, longestShardId);
+		if (strlen(shardIndexName) >= NAMEDATALEN - 1)
+		{
+			indexNameTooLong = true;
+		}
+	}
+
+	if (!indexNameTooLong)
+	{
+		/*
+		 * The names are short enough to have the whole shard id in them. So, let
+		 * Postgres create the indexes, FixAlterTableStmtIndexNames() renames them later.
+		 */
+		return;
+	}
+
+	/* generate fully-qualified names */
+	int saveNestLevel = PushEmptySearchPath();
+
+	List *indexCommandList = NIL;
+	foreach_declared_oid(indexId, attachedIndexIdList)
+	{
+		Oid constraintId = get_index_constraint(indexId);
+		char *indexCommand = OidIsValid(constraintId) ?
+							 pg_get_constraintdef_command(constraintId) :
+							 pg_get_indexdef_string(indexId);
+		indexCommandList = lappend(indexCommandList, indexCommand);
+	}
+
+	PopEmptySearchPath(saveNestLevel);
+
+	Task *attachPartitionTask = NULL;
+	foreach_declared_ptr(attachPartitionTask, attachPartitionJob->taskList)
+	{
+		/* see SetInterShardDDLTaskRelationShardList() */
+		RelationShard *parentShard = linitial(attachPartitionTask->relationShardList);
+		RelationShard *partitionShard = lsecond(attachPartitionTask->relationShardList);
+		Assert(partitionShard->relationId == partitionRelationId);
+
+		char *createIndexesQuery =
+			CreateMissingShardIndexesQuery(attachedIndexIdList, indexCommandList,
+										   parentShard->shardId,
+										   partitionShard->shardId);
+		SetTaskQueryStringList(attachPartitionTask,
+							   list_make2(createIndexesQuery,
+										  TaskQueryString(attachPartitionTask)));
+	}
+}
+
+
+/*
+ * CreateMissingShardIndexesQuery returns a query that creates the given indexes of a
+ * partition on one of its shards, except for the ones that the shard already has.
+ * indexCommandList has the command to create each index.
+ *
+ * When attaching the shard, for each index of the parent shard in OID order, Postgres
+ * picks the first index of the partition shard, also in OID order, that has the same
+ * definition. That ignores some differences, for example, in the sort order of the
+ * columns, or in whether a constraint is deferrable. So, to have each index attached
+ * to the right one, the query creates them in the order of the indexes of the parent
+ * shard, which can be different than on the shell table if the shard has been moved.
+ */
+static char *
+CreateMissingShardIndexesQuery(List *indexIdList, List *indexCommandList,
+							   uint64 parentShardId, uint64 partitionShardId)
+{
+	StringInfo query = makeStringInfo();
+	appendStringInfo(query,
+					 "SELECT CASE WHEN to_regclass(index_name) IS NULL THEN "
+					 "worker_apply_shard_ddl_command (" UINT64_FORMAT
+					 ", index_command) END FROM (VALUES ",
+					 partitionShardId);
+
+	char *separator = "";
+	char *indexCommand = NULL;
+	Oid indexId = InvalidOid;
+	forboth_ptr_oid(indexCommand, indexCommandList, indexId, indexIdList)
+	{
+		char *parentShardIndexName =
+			QualifiedShardIndexName(PartitionParentOid(indexId), parentShardId);
+		char *partitionShardIndexName =
+			QualifiedShardIndexName(indexId, partitionShardId);
+
+		appendStringInfo(query, "%s(%s::regclass, %s, %s)", separator,
+						 quote_literal_cstr(parentShardIndexName),
+						 quote_literal_cstr(partitionShardIndexName),
+						 quote_literal_cstr(indexCommand));
+		separator = ", ";
+	}
+
+	appendStringInfoString(query,
+						   ") AS shard_index (parent_index, index_name, index_command) "
+						   "ORDER BY parent_index::oid");
+
+	return query->data;
+}
+
+
+/*
+ * QualifiedShardIndexName returns the qualified name that the given index of a Citus
+ * table has on the given shard of the table.
+ */
+static char *
+QualifiedShardIndexName(Oid indexId, uint64 shardId)
+{
+	char *schemaName = get_namespace_name(get_rel_namespace(indexId));
+	char *shardIndexName = get_rel_name(indexId);
+	AppendShardIdToName(&shardIndexName, shardId);
+
+	return quote_qualified_identifier(schemaName, shardIndexName);
 }
 
 
