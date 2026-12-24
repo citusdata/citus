@@ -53,6 +53,10 @@ static HeapTuple GetTupleForTargetSchema(HeapTuple sourceRelationTuple,
 										 TupleDesc sourceTupleDesc,
 										 TupleDesc targetTupleDesc);
 
+static void TranslateChangeForTargetRelation(Relation relation,
+											 Relation targetRelation,
+											 ReorderBufferChange *change);
+
 /*
  * Postgres uses 'pgoutput' as default plugin for logical replication.
  * We want to reuse Postgres pgoutput's functionality as much as possible.
@@ -185,9 +189,48 @@ shard_split_change_cb(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 	Relation targetRelation = RelationIdGetRelation(targetRelationOid);
 
 	/*
-	 * If any columns from source relation have been dropped, then the tuple needs to
-	 * be formatted according to the target relation.
+	 * The reorder buffer owns the tuples in the change and sizes/frees them on
+	 * cleanup, so any translated tuples must be swapped back after publishing.
 	 */
+	HeapTuple originalNewTuple = change->data.tp.newtuple;
+	HeapTuple originalOldTuple = change->data.tp.oldtuple;
+
+	PG_TRY();
+	{
+		TranslateChangeForTargetRelation(relation, targetRelation, change);
+
+		pgOutputPluginChangeCB(ctx, txn, targetRelation, change);
+	}
+	PG_FINALLY();
+	{
+		if (change->data.tp.newtuple != originalNewTuple &&
+			change->data.tp.newtuple != NULL)
+		{
+			heap_freetuple(change->data.tp.newtuple);
+			change->data.tp.newtuple = originalNewTuple;
+		}
+
+		if (change->data.tp.oldtuple != originalOldTuple &&
+			change->data.tp.oldtuple != NULL)
+		{
+			heap_freetuple(change->data.tp.oldtuple);
+			change->data.tp.oldtuple = originalOldTuple;
+		}
+
+		RelationClose(targetRelation);
+	}
+	PG_END_TRY();
+}
+
+
+/*
+ * TranslateChangeForTargetRelation formats the change tuples according to the
+ * target relation if any columns from the source relation have been dropped.
+ */
+static void
+TranslateChangeForTargetRelation(Relation relation, Relation targetRelation,
+								 ReorderBufferChange *change)
+{
 	TupleDesc sourceRelationDesc = RelationGetDescr(relation);
 	TupleDesc targetRelationDesc = RelationGetDescr(targetRelation);
 	if (sourceRelationDesc->natts > targetRelationDesc->natts)
@@ -249,9 +292,6 @@ shard_split_change_cb(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 			}
 		}
 	}
-
-	pgOutputPluginChangeCB(ctx, txn, targetRelation, change);
-	RelationClose(targetRelation);
 }
 
 
