@@ -21,9 +21,15 @@
 #include "libpq-fe.h"
 #include "miscadmin.h"
 
+#include "access/heapam.h"
+#include "access/table.h"
 #include "access/xact.h"
+#include "catalog/binary_upgrade.h"
 #include "catalog/dependency.h"
+#include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_attribute.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_type.h"
 #include "commands/copy.h"
 #include "commands/dbcommands.h"
@@ -35,11 +41,14 @@
 #include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/regproc.h"
+#include "utils/syscache.h"
 #include "utils/varlena.h"
 
+#include "distributed/backend_data.h"
 #include "distributed/citus_ruleutils.h"
 #include "distributed/commands.h"
 #include "distributed/commands/multi_copy.h"
@@ -47,10 +56,13 @@
 #include "distributed/connection_management.h"
 #include "distributed/coordinator_protocol.h"
 #include "distributed/deparser.h"
+#include "distributed/hash_helpers.h"
 #include "distributed/intermediate_results.h"
 #include "distributed/listutils.h"
+#include "distributed/local_executor.h"
 #include "distributed/metadata/dependency.h"
 #include "distributed/metadata_cache.h"
+#include "distributed/metadata_replay_security.h"
 #include "distributed/metadata_sync.h"
 #include "distributed/multi_logical_optimizer.h"
 #include "distributed/multi_partitioning_utils.h"
@@ -58,6 +70,7 @@
 #include "distributed/relay_utility.h"
 #include "distributed/remote_commands.h"
 #include "distributed/resource_lock.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/version_compat.h"
 #include "distributed/worker_create_or_replace.h"
 #include "distributed/worker_protocol.h"
@@ -65,10 +78,12 @@
 
 /* Local functions forward declarations */
 static bool check_log_statement(List *stmt_list);
+static void RestoreTableAcl(Oid relationId, const char *columnName, Acl *newAcl);
 
 
 /* exports for SQL callable functions */
 PG_FUNCTION_INFO_V1(worker_apply_shard_ddl_command);
+PG_FUNCTION_INFO_V1(worker_apply_table_acl);
 PG_FUNCTION_INFO_V1(worker_apply_inter_shard_ddl_command);
 PG_FUNCTION_INFO_V1(worker_apply_sequence_command);
 PG_FUNCTION_INFO_V1(worker_adjust_identity_column_seq_ranges);
@@ -101,6 +116,222 @@ worker_apply_shard_ddl_command(PG_FUNCTION_ARGS)
 							None_Receiver, NULL);
 
 	PG_RETURN_VOID();
+}
+
+
+/*
+ * restore a table or column ACL snapshot, adding a shard suffix for a nonzero shard ID
+ * a NULL column name targets the table ACL; both current and session users must
+ * be superusers
+ */
+Datum
+worker_apply_table_acl(PG_FUNCTION_ARGS)
+{
+	CheckCitusVersion(ERROR);
+
+	if (!superuser() || !superuser_arg(GetSessionUserId()) ||
+		InSecurityRestrictedOperation())
+	{
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("permission denied to restore a table ACL snapshot")));
+	}
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(3))
+	{
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("relation, ACL and shard ID must not be null")));
+	}
+
+	RangeVar *relation = makeRangeVarFromNameList(
+		textToQualifiedNameList(PG_GETARG_TEXT_PP(0)));
+	Acl *newAcl = PG_GETARG_ACL_P(1);
+	const char *columnName = PG_ARGISNULL(2) ? NULL :
+							 text_to_cstring(PG_GETARG_TEXT_PP(2));
+	uint64 shardId = PG_GETARG_INT64(3);
+
+	if (shardId != INVALID_SHARD_ID)
+	{
+		AppendShardIdToName(&relation->relname, shardId);
+	}
+
+	Oid relationId = RangeVarGetRelid(relation, AccessShareLock, false);
+	ApplyTableAcl(relationId, columnName, newAcl);
+	PG_RETURN_VOID();
+}
+
+
+/*
+ * validate and restore a trusted ACL snapshot after checking table ownership
+ * a NULL columnName targets the table ACL; callers must verify the snapshot's source
+ * historical grantors need not retain their original grant authority
+ */
+void
+ApplyTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
+{
+	if (creating_extension || binary_upgrade_record_init_privs)
+	{
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot restore table ACLs while recording initial "
+							   "privileges"),
+						errhint("Restore ACLs outside extension creation and "
+								"initial-privilege recording.")));
+	}
+
+	Acl *emptyAcl = NULL;
+	if (ARR_NDIM(newAcl) == 0)
+	{
+		emptyAcl = make_empty_acl();
+		newAcl = emptyAcl;
+	}
+	if (ARR_NDIM(newAcl) != 1 || ARR_HASNULL(newAcl))
+	{
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("expected a one-dimensional ACL without null elements")));
+	}
+
+	PreventCommandIfReadOnly("GRANT");
+	PreventCommandIfParallelMode("GRANT");
+	EnsureTableOwner(relationId);
+
+	/* This helper applies the marked ACL itself, without executing utility SQL. */
+	char *replayOwner = SaveAndClearMetadataReplayMarker();
+	if (replayOwner != NULL)
+	{
+		pfree(replayOwner);
+	}
+
+	int aclCount = ACL_NUM(newAcl);
+	HTAB *aclEntries = NULL;
+	if (aclCount > 1)
+	{
+		/* track grantee/grantor pairs without reordering the snapshot */
+		aclEntries = CreateSimpleHashSetWithSize(Oid[2], aclCount);
+	}
+
+	AclMode validPrivileges = columnName == NULL ?
+							  ACL_ALL_RIGHTS_RELATION : ACL_ALL_RIGHTS_COLUMN;
+	for (int index = 0; index < aclCount; index++)
+	{
+		AclItem *item = &ACL_DAT(newAcl)[index];
+		AclMode privileges = ACLITEM_GET_PRIVS(*item);
+		AclMode grantOptions = ACLITEM_GET_GOPTIONS(*item);
+		if ((privileges & ~validPrivileges) != 0 ||
+			(grantOptions & ~privileges) != 0 ||
+			(item->ai_grantee == ACL_ID_PUBLIC && grantOptions != ACL_NO_RIGHTS) ||
+			item->ai_grantor == ACL_ID_PUBLIC)
+		{
+			ereport(ERROR, (errcode(ERRCODE_INVALID_GRANT_OPERATION),
+							errmsg("invalid privileges for a table or column ACL")));
+		}
+		if (aclEntries != NULL)
+		{
+			Oid key[2] = { item->ai_grantee, item->ai_grantor };
+			bool found = false;
+			hash_search(aclEntries, key, HASH_ENTER, &found);
+			if (found)
+			{
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								errmsg("duplicate grantee and grantor in ACL")));
+			}
+		}
+	}
+
+	if (aclEntries != NULL)
+	{
+		hash_destroy(aclEntries);
+	}
+
+	RestoreTableAcl(relationId, columnName, newAcl);
+	if (emptyAcl != NULL)
+	{
+		pfree(emptyAcl);
+	}
+}
+
+
+/*
+ * replace the table or column ACL and update role dependencies using GRANT's locking
+ * the caller must validate the snapshot and check permission to restore it
+ */
+static void
+RestoreTableAcl(Oid relationId, const char *columnName, Acl *newAcl)
+{
+	Relation classCatalog = table_open(RelationRelationId, RowExclusiveLock);
+	HeapTuple classTuple = SearchSysCacheLocked1(RELOID, ObjectIdGetDatum(relationId));
+	if (!HeapTupleIsValid(classTuple))
+	{
+		elog(ERROR, "cache lookup failed for relation %u", relationId);
+	}
+
+	Form_pg_class classForm = (Form_pg_class) GETSTRUCT(classTuple);
+	if (classForm->relkind != RELKIND_RELATION &&
+		classForm->relkind != RELKIND_PARTITIONED_TABLE &&
+		classForm->relkind != RELKIND_FOREIGN_TABLE)
+	{
+		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+						errmsg("expected a table")));
+	}
+
+	Oid ownerId = classForm->relowner;
+	bool aclIsNull = false;
+	Datum aclDatum = SysCacheGetAttr(RELOID, classTuple, Anum_pg_class_relacl,
+									 &aclIsNull);
+	Relation aclCatalog = classCatalog;
+	HeapTuple aclTuple = classTuple;
+	AttrNumber attributeNumber = 0;
+	int aclAttribute = Anum_pg_class_relacl;
+
+	if (columnName != NULL)
+	{
+		attributeNumber = get_attnum(relationId, columnName);
+		if (attributeNumber == InvalidAttrNumber)
+		{
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN),
+							errmsg("column \"%s\" does not exist", columnName)));
+		}
+
+		aclCatalog = table_open(AttributeRelationId, RowExclusiveLock);
+		aclTuple = SearchSysCache2(ATTNUM, ObjectIdGetDatum(relationId),
+								   Int16GetDatum(attributeNumber));
+		if (!HeapTupleIsValid(aclTuple))
+		{
+			elog(ERROR, "cache lookup failed for attribute %d of relation %u",
+				 attributeNumber, relationId);
+		}
+
+		aclAttribute = Anum_pg_attribute_attacl;
+		aclDatum = SysCacheGetAttr(ATTNUM, aclTuple, aclAttribute, &aclIsNull);
+	}
+
+	Acl *oldAcl = aclIsNull ? NULL : DatumGetAclPCopy(aclDatum);
+	Oid *oldMembers = NULL;
+	Oid *newMembers = NULL;
+	int oldMemberCount = aclIsNull ? 0 : aclmembers(oldAcl, &oldMembers);
+	int newMemberCount = aclmembers(newAcl, &newMembers);
+	Datum newAclDatum = PointerGetDatum(newAcl);
+	bool newAclIsNull = columnName != NULL && ACL_NUM(newAcl) == 0;
+	HeapTuple newTuple = heap_modify_tuple_by_cols(aclTuple, RelationGetDescr(aclCatalog),
+												   1, &aclAttribute, &newAclDatum,
+												   &newAclIsNull);
+	CatalogTupleUpdate(aclCatalog, &newTuple->t_self, newTuple);
+	UnlockTuple(classCatalog, &classTuple->t_self, InplaceUpdateTupleLock);
+
+	updateAclDependencies(RelationRelationId, relationId, attributeNumber, ownerId,
+						  oldMemberCount, oldMembers, newMemberCount, newMembers);
+	CommandCounterIncrement();
+
+	heap_freetuple(newTuple);
+	if (columnName != NULL)
+	{
+		ReleaseSysCache(aclTuple);
+		table_close(aclCatalog, RowExclusiveLock);
+	}
+	if (oldAcl != NULL)
+	{
+		pfree(oldAcl);
+	}
+	ReleaseSysCache(classTuple);
+	table_close(classCatalog, RowExclusiveLock);
 }
 
 

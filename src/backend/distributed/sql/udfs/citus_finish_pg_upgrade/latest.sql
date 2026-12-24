@@ -174,6 +174,11 @@ BEGIN
     -- reset sequences
     --
     PERFORM setval('pg_catalog.pg_dist_shardid_seq', (SELECT MAX(shardid)+1 AS max_shard_id FROM pg_dist_shard), false);
+    -- Rolled-back shard creations can still have physical shards awaiting cleanup.
+    -- Do not reuse their IDs, which are absent from pg_dist_shard.
+    PERFORM setval('pg_catalog.pg_dist_shardid_seq', shard_last_value, shard_is_called)
+    FROM public.pg_dist_clock_logical_seq
+    WHERE shard_last_value >= (SELECT last_value FROM pg_catalog.pg_dist_shardid_seq);
     PERFORM setval('pg_catalog.pg_dist_placement_placementid_seq', (SELECT MAX(placementid)+1 AS max_placement_id FROM pg_dist_placement), false);
     PERFORM setval('pg_catalog.pg_dist_groupid_seq', (SELECT MAX(groupid)+1 AS max_group_id FROM pg_dist_node), false);
     PERFORM setval('pg_catalog.pg_dist_node_nodeid_seq', (SELECT MAX(nodeid)+1 AS max_node_id FROM pg_dist_node), false);

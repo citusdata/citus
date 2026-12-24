@@ -2018,7 +2018,7 @@ CopyShardTablesViaLogicalReplication(List *shardIntervalList, char *sourceNodeNa
 		uint64 shardId = shardInterval->shardId;
 		List *tableRecreationCommandList = RecreateTableDDLCommandList(relationId);
 		tableRecreationCommandList =
-			WorkerApplyShardDDLCommandList(tableRecreationCommandList, shardId);
+			ShardTableDDLCommandList(tableRecreationCommandList, shardId);
 
 		char *tableOwner = TableOwner(shardInterval->relationId);
 
@@ -2029,9 +2029,9 @@ CopyShardTablesViaLogicalReplication(List *shardIntervalList, char *sourceNodeNa
 														   targetNodePort),
 											  CLEANUP_ON_FAILURE);
 
-		SendCommandListToWorkerOutsideTransaction(targetNodeName, targetNodePort,
-												  tableOwner,
-												  tableRecreationCommandList);
+		SendTableDDLCommandsToWorkerOutsideTransaction(targetNodeName, targetNodePort,
+													   tableOwner,
+													   tableRecreationCommandList);
 
 		MemoryContextReset(localContext);
 	}
@@ -2118,8 +2118,8 @@ CopyShardTablesViaBlockWrites(List *shardIntervalList, char *sourceNodeName,
 															   targetNodePort),
 												  CLEANUP_ON_FAILURE);
 
-			SendCommandListToWorkerOutsideTransaction(targetNodeName, targetNodePort,
-													  tableOwner, ddlCommandList);
+			SendTableDDLCommandsToWorkerOutsideTransaction(targetNodeName, targetNodePort,
+														   tableOwner, ddlCommandList);
 		}
 
 		UpdatePlacementUpdateStatusForShardIntervalList(
@@ -2423,7 +2423,7 @@ RecreateShardDDLCommandList(ShardInterval *shardInterval, const char *sourceNode
 	Oid relationId = shardInterval->relationId;
 
 	List *tableRecreationCommandList = RecreateTableDDLCommandList(relationId);
-	return WorkerApplyShardDDLCommandList(tableRecreationCommandList, shardId);
+	return ShardTableDDLCommandList(tableRecreationCommandList, shardId);
 }
 
 

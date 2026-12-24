@@ -361,78 +361,71 @@ DROP TABLE dist_table, ref_table;
 SELECT result FROM run_command_on_all_nodes('DROP TABLE grant_on_table.local_table');
 RESET client_min_messages;
 
---
--- check we propagate privileges when GRANTed before distributed and when adding a node
--- we use only SELECT
---
--- test propagation on columns when distributing the table after GRANT has been executed
-CREATE TABLE grant_table_propagated (id int primary key);
-GRANT SELECT (id) ON grant_table_propagated TO grant_user_0;
-SELECT create_distributed_table('grant_table_propagated', 'id');
+
+-- Refusal is independent of the all-new success cases. An N-1 worker already
+-- lacks the receiver; only hide it when testing an upgraded worker.
+GRANT CREATE ON SCHEMA grant_on_table TO grant_user_0;
 SET ROLE grant_user_0;
--- granted:
-SELECT id FROM grant_table_propagated;
+CREATE TABLE grantor_upgrade (id int);
+GRANT SELECT ON grantor_upgrade TO grant_user_1;
+CREATE TABLE grantor_append (id int);
+SELECT create_distributed_table('grantor_append', 'id', 'append');
+GRANT SELECT ON grantor_append TO grant_user_1;
 RESET ROLE;
-
--- check on coordinator and workers
-\set verify_grant_table 'SELECT nodeport, unnest(result::text[]) FROM run_command_on_all_nodes($$SELECT array_agg((relname, relacl) order by 1) FROM pg_class WHERE relname IN (''grant_table_propagated'') $$) join pg_dist_node using (nodeid) ORDER BY 2, 1'
-
-\set verify_grant_attributes 'SELECT nodeport, unnest(coalesce(nullif(result, ''''), ''{}'')::text[]) FROM run_command_on_all_nodes($$SELECT array_agg((attrelid::regclass, attname, attacl) order by 1, 2) FROM pg_attribute WHERE attrelid  IN (''grant_on_table.grant_table_propagated''::regclass) AND attacl IS NOT NULL $$) join pg_dist_node using (nodeid) ORDER BY 2, 1'
-
-:verify_grant_table ;
-:verify_grant_attributes ;
-
--- cleanup
-REVOKE SELECT (id) ON grant_table_propagated FROM grant_user_0;
-
-:verify_grant_table ;
-:verify_grant_attributes ;
-
--- prevent useless messages on DROP objects.
-SET client_min_messages TO ERROR;
-DROP TABLE grant_table_propagated;
-RESET client_min_messages;
-
--- similar test but adding a node after the fact
--- remove one of the worker nodes:
-SELECT citus_remove_node('localhost', :worker_2_port);
-SET citus.next_shard_id to 2000000;
-CREATE TABLE grant_table_propagated_after (id int primary key);
-SET citus.shard_replication_factor TO 1;
-SELECT create_distributed_table('grant_table_propagated_after', 'id');
+\c - - - :worker_1_port
+SELECT to_regprocedure('citus_internal.worker_prepare_table_acl(text,text,bigint,integer)')
+       IS NOT NULL AS had_acl_receiver \gset
+\if :had_acl_receiver
+SET citus.enable_ddl_propagation TO off;
+ALTER FUNCTION citus_internal.worker_prepare_table_acl(text, text, bigint, integer)
+RENAME TO worker_prepare_table_acl_unavailable;
+\endif
+\c - - - :master_port
+SET search_path TO grant_on_table;
+SET ROLE grant_user_0;
+SELECT create_distributed_table('grantor_upgrade', 'id', colocate_with => 'none');
+RESET ROLE;
+SELECT NOT EXISTS (SELECT FROM pg_dist_partition
+                   WHERE logicalrelid = 'grantor_upgrade'::regclass) AS remained_local;
+SELECT has_table_privilege('grant_user_1', 'grantor_upgrade', 'SELECT') AS source_acl_retained;
+-- Try both worker orders, including failure after another placement succeeded.
 SET citus.shard_replication_factor TO 2;
-GRANT SELECT (id) ON grant_table_propagated_after TO grant_user_0;
--- add back the worker node
-SELECT FROM citus_add_node('localhost', :worker_2_port);
-
--- granted:
-SELECT id FROM grant_table_propagated_after;
-
--- check on coordinator and workers
-\set verify_grant_table 'SELECT nodeport, unnest(result::text[]) FROM run_command_on_all_nodes($$SELECT array_agg((relname, relacl) order by 1) FROM pg_class WHERE relname IN (''grant_table_propagated_after'') $$) join pg_dist_node using (nodeid) ORDER BY 2, 1'
-
-\set verify_grant_attributes 'SELECT nodeport, unnest(coalesce(nullif(result, ''''), ''{}'')::text[]) FROM run_command_on_all_nodes($$SELECT array_agg((attrelid::regclass, attname, attacl) order by 1, 2) FROM pg_attribute WHERE attrelid  IN (''grant_on_table.grant_table_propagated_after''::regclass) AND attacl IS NOT NULL $$) join pg_dist_node using (nodeid) ORDER BY 2, 1'
-
-:verify_grant_table ;
-:verify_grant_attributes ;
-
--- cleanup and test revoke .. cascade/restrict
-SET citus.log_remote_commands TO on;
-set citus.grep_remote_commands = '%REVOKE%';
-REVOKE SELECT (id) ON grant_table_propagated_after FROM grant_user_0 CASCADE;
-REVOKE SELECT (id) ON grant_table_propagated_after FROM grant_user_0 RESTRICT;
-REVOKE SELECT (id) ON grant_table_propagated_after FROM grant_user_0; -- implicit RESTRICT
-
-RESET citus.grep_remote_commands;
-RESET citus.log_remote_commands;
-
-:verify_grant_table ;
-:verify_grant_attributes ;
-
--- prevent useless messages on DROP objects.
+SET citus.next_shard_id TO 9876543;
+SET ROLE grant_user_0;
+SELECT master_create_empty_shard('grantor_append');
+SELECT master_create_empty_shard('grantor_append');
+RESET ROLE;
+-- Unrelated records for removed nodes must not make this test wait forever.
+INSERT INTO pg_dist_cleanup
+    (record_id, operation_id, object_type, object_name, node_group_id, policy_type)
+VALUES (nextval('pg_dist_cleanup_recordid_seq'), nextval('pg_dist_operationid_seq'),
+        1, 'grant_on_table.unreachable_cleanup_fixture', -1, 1)
+RETURNING record_id AS unreachable_cleanup_record \gset
 SET client_min_messages TO ERROR;
-DROP TABLE grant_table_propagated_after;
+CALL citus_cleanup_orphaned_resources();
 RESET client_min_messages;
+SELECT NOT EXISTS (SELECT FROM pg_dist_cleanup
+                   WHERE object_name LIKE 'grant_on_table.grantor_append_%') AS no_pending_cleanup;
+SELECT EXISTS (SELECT FROM pg_dist_cleanup
+               WHERE record_id = :unreachable_cleanup_record) AS unrelated_cleanup_retained;
+DELETE FROM pg_dist_cleanup WHERE record_id = :unreachable_cleanup_record;
+SELECT NOT EXISTS (SELECT FROM pg_dist_shard
+                   WHERE logicalrelid = 'grantor_append'::regclass) AS no_registered_shards;
+SELECT count(*) = 2 AND bool_and(success AND result = 't') AS no_physical_shards
+FROM run_command_on_workers($$
+    SELECT NOT EXISTS (SELECT FROM pg_class
+                      WHERE relnamespace = 'grant_on_table'::regnamespace
+                        AND relname LIKE 'grantor_append_%')
+$$);
+\c - - - :worker_1_port
+\if :had_acl_receiver
+SET citus.enable_ddl_propagation TO off;
+ALTER FUNCTION citus_internal.worker_prepare_table_acl_unavailable(text, text, bigint, integer)
+RENAME TO worker_prepare_table_acl;
+\endif
+\c - - - :master_port
+SET search_path TO grant_on_table;
+DROP TABLE grantor_upgrade, grantor_append;
 
 -- global cleanup
 -- prevent useless messages on DROP objects.

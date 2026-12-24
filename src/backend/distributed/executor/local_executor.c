@@ -106,6 +106,7 @@
 #include "distributed/relation_access_tracking.h"
 #include "distributed/remote_commands.h" /* to access LogRemoteCommands */
 #include "distributed/stats/stat_tenants.h"
+#include "distributed/table_acl_replay.h"
 #include "distributed/transaction_management.h"
 #include "distributed/version_compat.h"
 #include "distributed/worker_protocol.h"
@@ -544,7 +545,18 @@ LocallyExecuteUtilityTask(Task *task)
 
 	PG_TRY();
 	{
-		ExecuteUtilityCommand(TaskQueryString(task));
+		if (task->taskQuery.queryType == TASK_QUERY_TABLE_DDL)
+		{
+			TableDDLCommand *command = NULL;
+			foreach_declared_ptr(command, task->taskQuery.data.tableDDLCommands)
+			{
+				ExecuteTableDDLCommandLocally(command);
+			}
+		}
+		else
+		{
+			ExecuteUtilityCommand(TaskQueryString(task));
+		}
 	}
 	PG_CATCH();
 	{

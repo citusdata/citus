@@ -84,8 +84,8 @@ static const char * convert_aclright_to_string(int aclright);
 static void simple_quote_literal(StringInfo buf, const char *val);
 static SubscriptingRef * TargetEntryExprFindSubsRef(Expr *expr);
 static void AddVacuumParams(ReindexStmt *reindexStmt, StringInfo buffer);
-static void process_acl_items(Acl *acl, const char *relationName,
-							  const char *attributeName, List **defs);
+static TableDDLCommand * TableAclSnapshotCommand(Acl *acl, const char *relationName,
+												 const char *attributeName);
 
 
 /*
@@ -1127,22 +1127,18 @@ pg_get_indexclusterdef_string(Oid indexRelationId)
 
 
 /*
- * pg_get_table_grants returns a list of sql statements which recreate the
- * permissions for a specific table, including attributes privileges.
+ * pg_get_table_grants returns TableDDLCommands which recreate the permissions
+ * for a specific table, including attribute privileges.
  *
  */
 List *
 pg_get_table_grants(Oid relationId)
 {
-	/* *INDENT-OFF* */
-	StringInfoData buffer;
 	List *defs = NIL;
 	bool isNull = false;
 
 	Relation relation = relation_open(relationId, AccessShareLock);
 	char *relationName = generate_relation_name(relationId, NIL);
-
-	initStringInfo(&buffer);
 
 	/* lookup all table level grants */
 	HeapTuple classTuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relationId));
@@ -1154,55 +1150,47 @@ pg_get_table_grants(Oid relationId)
 						relationId)));
 	}
 	Form_pg_class classForm = (Form_pg_class) GETSTRUCT(classTuple);
-	AttrNumber	nattrs = classForm->relnatts;
+	AttrNumber nattrs = classForm->relnatts;
 
 	Datum aclDatum = SysCacheGetAttr(RELOID, classTuple, Anum_pg_class_relacl,
-							   &isNull);
-
-	ReleaseSysCache(classTuple);
+									 &isNull);
 
 	if (!isNull)
 	{
-
-		/*
-		 * First revoke all default permissions, so we can start adding the
-		 * exact permissions from the master. Note that we only do so if there
-		 * are any actual grants; an empty grant set signals default
-		 * permissions.
-		 *
-		 * Note: This doesn't work correctly if default permissions have been
-		 * changed with ALTER DEFAULT PRIVILEGES - but that's hard to fix
-		 * properly currently.
-		 */
-		appendStringInfo(&buffer, "REVOKE ALL ON %s FROM PUBLIC",
-						 relationName);
-		defs = lappend(defs, pstrdup(buffer.data));
-		resetStringInfo(&buffer);
-
-		/* iterate through the acl datastructure, emit GRANTs */
-
 		Acl *acl = DatumGetAclP(aclDatum);
-
-		process_acl_items(acl, relationName, NULL, &defs);
+		defs = lappend(defs, TableAclSnapshotCommand(acl, relationName, NULL));
 
 		/* if we have a detoasted copy, free it */
 		if ((Pointer) acl != DatumGetPointer(aclDatum))
+		{
 			pfree(acl);
+		}
 	}
-
-	resetStringInfo(&buffer);
+	ReleaseSysCache(classTuple);
 
 	/* lookup all attribute level grants */
-	for (AttrNumber attNum = 1; attNum <= nattrs; attNum++)
+	for (AttrNumber attNum = FirstLowInvalidHeapAttributeNumber + 1;
+		 attNum <= nattrs; attNum++)
 	{
+		if (attNum == InvalidAttrNumber)
+		{
+			continue;
+		}
+
 		HeapTuple attTuple = SearchSysCache2(ATTNUM, ObjectIdGetDatum(relationId),
-											Int16GetDatum(attNum));
+											 Int16GetDatum(attNum));
 		if (!HeapTupleIsValid(attTuple))
 		{
+			/* skip missing system columns, some relation kinds do not have them */
+			if (attNum < 0)
+			{
+				continue;
+			}
+
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_COLUMN),
-					errmsg("attribute with OID %u does not exist",
-							attNum)));
+					 errmsg("attribute %d of relation %u does not exist",
+							attNum, relationId)));
 		}
 
 		Form_pg_attribute thisAttribute = (Form_pg_attribute) GETSTRUCT(attTuple);
@@ -1215,17 +1203,18 @@ pg_get_table_grants(Oid relationId)
 		}
 
 		Datum aclAttDatum = SysCacheGetAttr(ATTNUM, attTuple, Anum_pg_attribute_attacl,
-								&isNull);
+											&isNull);
 		if (!isNull)
 		{
-			/* iterate through the acl datastructure, emit GRANTs */
 			Acl *acl = DatumGetAclP(aclAttDatum);
-
-			process_acl_items(acl, relationName, NameStr(thisAttribute->attname), &defs);
+			defs = lappend(defs, TableAclSnapshotCommand(
+							   acl, relationName, NameStr(thisAttribute->attname)));
 
 			/* if we have a detoasted copy, free it */
 			if ((Pointer) acl != DatumGetPointer(aclAttDatum))
+			{
 				pfree(acl);
+			}
 		}
 		ReleaseSysCache(attTuple);
 	}
@@ -1236,78 +1225,107 @@ pg_get_table_grants(Oid relationId)
 
 
 /*
- * Helper function to process ACL items.
- * If attributeName is NULL, the function emits table-level GRANT commands;
- * otherwise it emits column-level GRANT commands.
- * This function was modeled after aclexplode(), previously in pg_get_table_grants().
+ * capture an existing ACL in a TableDDLCommand using role names for portability
+ * a NULL attributeName identifies a table-level ACL; otherwise it is a column ACL
+ * this only captures the permissions; it does not apply them
  */
-static void
-process_acl_items(Acl *acl, const char *relationName, const char *attributeName,
-				  List **defs)
+static TableDDLCommand *
+TableAclSnapshotCommand(Acl *acl, const char *relationName, const char *attributeName)
 {
-	AclItem *aidat = ACL_DAT(acl);
-	int i = 0;
-	int offtype = -1;
-	StringInfoData buffer;
+	TableAclCommand *command = palloc0(sizeof(TableAclCommand));
+	command->relationName = pstrdup(relationName);
+	command->attributeName = attributeName == NULL ? NULL : pstrdup(attributeName);
+	command->acl = OidOutputFunctionCall(F_ARRAY_OUT, PointerGetDatum(acl));
+	return makeTableDDLCommandAcl(command);
+}
 
-	initStringInfo(&buffer);
 
-	while (i < ACL_NUM(acl))
+/*
+ * export owner-issued grants as REVOKE and GRANT commands to run as the actual
+ * table owner, not an inheriting member; other grantors require superuser-only
+ * snapshot restoration
+ * internal reconstruction uses snapshots directly
+ */
+List *
+GetTableAclCommandsForExport(TableAclCommand *command, Oid ownerId)
+{
+	Acl *acl = DatumGetAclP(OidInputFunctionCall(F_ARRAY_IN, command->acl,
+												 ACLITEMOID, -1));
+	int aclCount = ARR_NDIM(acl) == 0 ? 0 : ACL_NUM(acl);
+	for (int index = 0; index < aclCount; index++)
 	{
-		offtype++;
-		if (offtype == N_ACL_RIGHTS)
+		if (ACL_DAT(acl)[index].ai_grantor != ownerId)
 		{
-			offtype = 0;
-			i++;
-			if (i >= ACL_NUM(acl)) /* done */
-			{
-				break;
-			}
-		}
-
-		AclItem *aidata = &aidat[i];
-		AclMode priv_bit = 1 << offtype;
-
-		if (ACLITEM_GET_PRIVS(*aidata) & priv_bit)
-		{
-			const char *roleName = NULL;
-			const char *withGrant = "";
-
-			if (aidata->ai_grantee != 0)
-			{
-				roleName = quote_identifier(GetUserNameFromId(aidata->ai_grantee, false));
-			}
-			else
-			{
-				roleName = "PUBLIC";
-			}
-
-			if ((ACLITEM_GET_GOPTIONS(*aidata) & priv_bit) != 0)
-			{
-				withGrant = " WITH GRANT OPTION";
-			}
-
-			if (attributeName)
-			{
-				appendStringInfo(&buffer, "GRANT %s(%s) ON %s TO %s%s",
-								 convert_aclright_to_string(priv_bit),
-								 quote_identifier(attributeName),
-								 relationName,
-								 roleName,
-								 withGrant);
-			}
-			else
-			{
-				appendStringInfo(&buffer, "GRANT %s ON %s TO %s%s",
-								 convert_aclright_to_string(priv_bit),
-								 relationName,
-								 roleName,
-								 withGrant);
-			}
-			*defs = lappend(*defs, pstrdup(buffer.data));
-			resetStringInfo(&buffer);
+			pfree(acl);
+			return list_make1(makeTableDDLCommandString(
+								  GetTableAclCommandSQL(command, 0)));
 		}
 	}
+
+	const char *column = command->attributeName == NULL ? "" :
+						 psprintf("(%s)", quote_identifier(command->attributeName));
+	const char *ownerName = quote_identifier(GetUserNameFromId(ownerId, false));
+
+	/*
+	 * the owner may have revoked some of its own privileges
+	 * destination default grants to roles other than PUBLIC and the owner are preserved
+	 */
+	char *revoke = psprintf("REVOKE ALL%s ON %s FROM PUBLIC, %s",
+							column, command->relationName, ownerName);
+	List *commands = list_make1(makeTableDDLCommandString(revoke));
+
+	for (int index = 0; index < aclCount; index++)
+	{
+		AclItem *item = &ACL_DAT(acl)[index];
+		const char *grantee = "PUBLIC";
+		if (item->ai_grantee != ACL_ID_PUBLIC)
+		{
+			grantee = quote_identifier(GetUserNameFromId(item->ai_grantee, false));
+		}
+
+		for (int privilegeIndex = 0; privilegeIndex < N_ACL_RIGHTS; privilegeIndex++)
+		{
+			AclMode privilege = ((AclMode) 1) << privilegeIndex;
+			if (!(ACLITEM_GET_PRIVS(*item) & privilege))
+			{
+				continue;
+			}
+
+			char *sql = psprintf("GRANT %s%s ON %s TO %s%s",
+								 convert_aclright_to_string(privilege), column,
+								 command->relationName, grantee,
+								 ACLITEM_GET_GOPTIONS(*item) & privilege ?
+								 " WITH GRANT OPTION" : "");
+			commands = lappend(commands, makeTableDDLCommandString(sql));
+		}
+	}
+
+	pfree(acl);
+	return commands;
+}
+
+
+/*
+ * build a DO command to restore the ACL, failing if the node lacks the restore function
+ * a nonzero shardId targets a shard; zero targets the named relation
+ */
+char *
+GetTableAclCommandSQL(TableAclCommand *command, uint64 shardId)
+{
+	char *body = psprintf(
+		"BEGIN "
+		"IF pg_catalog.to_regprocedure("
+		"'citus_internal.worker_apply_table_acl(text,aclitem[],text,bigint)') IS NULL THEN "
+		"RAISE EXCEPTION 'this node cannot restore table ACL grantors' "
+		"USING ERRCODE = '0A000', "
+		"HINT = 'Run ALTER EXTENSION citus UPDATE on this node before retrying.'; "
+		"END IF; "
+		"PERFORM citus_internal.worker_apply_table_acl("
+		"%s, %s::pg_catalog.aclitem[], %s, " UINT64_FORMAT "); END",
+		quote_literal_cstr(command->relationName), quote_literal_cstr(command->acl),
+		command->attributeName == NULL ? "NULL" :
+		quote_literal_cstr(command->attributeName), shardId);
+	return psprintf("DO %s", quote_literal_cstr(body));
 }
 
 
@@ -1405,7 +1423,9 @@ AppendStorageParametersToString(StringInfo stringBuffer, List *optionList)
 }
 
 
-/* copy of postgresql's function, which is static as well */
+/*
+ * copy of PostgreSQL's function, which is static as well
+ */
 static const char *
 convert_aclright_to_string(int aclright)
 {

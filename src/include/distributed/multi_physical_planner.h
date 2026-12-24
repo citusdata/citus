@@ -186,6 +186,7 @@ typedef enum TaskQueryType
 	TASK_QUERY_TEXT,
 	TASK_QUERY_OBJECT,
 	TASK_QUERY_TEXT_LIST,
+	TASK_QUERY_TABLE_DDL,
 	TASK_QUERY_LOCAL_PLAN,
 } TaskQueryType;
 
@@ -237,6 +238,7 @@ typedef struct TaskQuery
 		 * when we want to access each query string.
 		 */
 		List *queryStringList;
+		List *tableDDLCommands;
 
 		/*
 		 * For tasks that can be executed locally, this field contains the
@@ -266,7 +268,7 @@ typedef struct Task
 
 	/*
 	 * A task can have multiple queries, in which case queryCount will be > 1, and
-	 * taskQuery->queryType == TASK_QUERY_TEXT_LIST.
+	 * taskQuery->queryType is TASK_QUERY_TEXT_LIST or TASK_QUERY_TABLE_DDL.
 	 */
 	int queryCount;
 

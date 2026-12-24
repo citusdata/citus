@@ -25,6 +25,7 @@ extern int NextCleanupRecordId;
 
 extern int TryDropOrphanedResources(void);
 extern void DropOrphanedResourcesInSeparateTransaction(void);
+extern bool CleanupRecordForShardExists(char *shardName);
 extern void ErrorIfCleanupRecordForShardExists(char *shardName);
 
 /* Members for cleanup infrastructure */
