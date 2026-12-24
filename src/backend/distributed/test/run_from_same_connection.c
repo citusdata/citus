@@ -75,6 +75,18 @@ AllowNonIdleTransactionOnXactHandling(void)
 
 
 /*
+ * IsSessionLevelConnection returns true if the given connection is the one opened
+ * by start_session_level_connection_to_node. That connection is used across
+ * transactions, so it should only be closed by stop_session_level_connection_to_node.
+ */
+bool
+IsSessionLevelConnection(MultiConnection *connection)
+{
+	return connection == singleConnection;
+}
+
+
+/*
  * start_session_level_connection_to_node helps us to open and keep connections
  * open while sending consecutive commands, even if they are outside the transaction.
  * To use the connection opened with an open transaction, we have implemented a hacky
@@ -101,20 +113,23 @@ start_session_level_connection_to_node(PG_FUNCTION_ARGS)
 			 "can not connect different worker nodes from the same session using start_session_level_connection_to_node");
 	}
 
+	MultiConnection *connection = singleConnection;
+	if (connection == NULL)
+	{
+		connection = GetNodeConnection(connectionFlags, nodeNameString, nodePort);
+	}
+
+	if (PQstatus(connection->pgConn) != CONNECTION_OK)
+	{
+		elog(ERROR, "failed to connect to %s:%d", nodeNameString, (int) nodePort);
+	}
+
 	/*
 	 * In order to keep connection open even with an open transaction,
 	 * allowSessionLifeSpanWithOpenTransaction is set to true.
 	 */
-	if (singleConnection == NULL)
-	{
-		singleConnection = GetNodeConnection(connectionFlags, nodeNameString, nodePort);
-		allowNonIdleRemoteTransactionOnXactHandling = true;
-	}
-
-	if (PQstatus(singleConnection->pgConn) != CONNECTION_OK)
-	{
-		elog(ERROR, "failed to connect to %s:%d", nodeNameString, (int) nodePort);
-	}
+	singleConnection = connection;
+	allowNonIdleRemoteTransactionOnXactHandling = true;
 
 	/* pretend we are a regular client to avoid citus-initiated backend checks */
 	const char *setAppName =

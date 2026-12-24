@@ -94,6 +94,7 @@ test: isolation_rebalancer_deferred_drop
 test: isolation_shard_rebalancer_progress
 
 # MX tests
+test: isolation_session_level_connection
 test: isolation_reference_on_mx
 test: isolation_ref2ref_foreign_keys_on_mx
 test: isolation_get_distributed_wait_queries_mx

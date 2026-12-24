@@ -1527,10 +1527,21 @@ AfterXactHostConnectionHandling(ConnectionHashEntry *entry, bool isCommit)
  * - Connection has a replication origin setup
  * - A transaction is still in progress (usually because we are cancelling a distributed transaction)
  * - A connection reached its maximum lifetime
+ *
+ * The session level connection that isolation tests use is never shut down here.
  */
 static bool
 ShouldShutdownConnection(MultiConnection *connection, const int cachedConnectionCount)
 {
+	/*
+	 * start_session_level_connection_to_node() keeps a pointer to this connection,
+	 * so it has to stay around until stop_session_level_connection_to_node().
+	 */
+	if (IsSessionLevelConnection(connection))
+	{
+		return false;
+	}
+
 	/*
 	 * When we are in a backend that was created to serve an internal connection
 	 * from the coordinator or another worker, we disable connection caching to avoid
