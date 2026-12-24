@@ -519,7 +519,8 @@ NewExecutorExceedsPgMaxWorkers(BackgroundWorkerHandle *handle,
 								  "Current number of task "
 								  "executors: %ld/%d",
 								  queueMonitorExecutionContext->currentExecutorCount,
-								  MaxBackgroundTaskExecutors)));
+								  MaxBackgroundTaskExecutors),
+								  errhint("Increasing max_worker_processes might help.")));
 			queueMonitorExecutionContext->backgroundWorkerFailedStartTime =
 				GetCurrentTimestamp();
 		}
