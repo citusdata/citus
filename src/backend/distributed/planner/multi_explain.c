@@ -249,10 +249,6 @@ static char * ParameterResolutionSubquery(ParamListInfo params);
 static List * SplitString(const char *str, char delimiter, int maxLength);
 
 /* Static Explain functions copied from explain.c */
-static void ExplainOneQuery(Query *query, int cursorOptions,
-							IntoClause *into, ExplainState *es,
-							const char *queryString, ParamListInfo params,
-							QueryEnvironment *queryEnv);
 static double elapsed_time(instr_time *starttime);
 static void ExplainPropertyBytes(const char *qlabel, int64 bytes, ExplainState *es);
 static uint64 TaskReceivedTupleData(Task *task);
@@ -328,7 +324,7 @@ NonPushableInsertSelectExplainScan(CustomScanState *node, List *ancestors,
 	RangeTblEntry *selectRte = ExtractSelectRangeTableEntry(insertSelectQuery);
 
 	/*
-	 * Create a copy because ExplainOneQuery can modify the query, and later
+	 * Create a copy because CitusExplainOneQuery can modify the query, and later
 	 * executions of prepared statements might require it. See
 	 * https://github.com/citusdata/citus/issues/3947 for what can happen.
 	 */
@@ -365,7 +361,7 @@ NonPushableInsertSelectExplainScan(CustomScanState *node, List *ancestors,
 	 */
 	char *queryString = pstrdup("");
 
-	ExplainOneQuery(queryCopy, 0, into, es, queryString, params, NULL);
+	CitusExplainOneQuery(queryCopy, 0, into, es, queryString, params, NULL);
 
 	ExplainCloseGroup("Select Query", "Select Query", false, es);
 }
@@ -387,7 +383,7 @@ NonPushableMergeCommandExplainScan(CustomScanState *node, List *ancestors,
 	RangeTblEntry *sourceRte = ExtractMergeSourceRangeTableEntry(mergeQuery, false);
 
 	/*
-	 * Create a copy because ExplainOneQuery can modify the query, and later
+	 * Create a copy because CitusExplainOneQuery can modify the query, and later
 	 * executions of prepared statements might require it. See
 	 * https://github.com/citusdata/citus/issues/3947 for what can happen.
 	 */
@@ -426,7 +422,7 @@ NonPushableMergeCommandExplainScan(CustomScanState *node, List *ancestors,
 	 * string, which is valid according to postgres.
 	 */
 	char *queryString = pstrdup("");
-	ExplainOneQuery(sourceQueryCopy, 0, into, es, queryString, params, NULL);
+	CitusExplainOneQuery(sourceQueryCopy, 0, into, es, queryString, params, NULL);
 
 	ExplainCloseGroup("Source Query", "Source Query", false, es);
 }
@@ -1580,7 +1576,7 @@ ExtractFieldExplainSerialize(Datum jsonbDoc, const char *fieldName, ExplainSeria
 
 
 /*
- * CitusExplainOneQuery is the executor hook that is called when
+ * CitusExplainOneQuery is the ExplainOneQuery_hook that is called when
  * postgres wants to explain a query.
  */
 void
@@ -1626,8 +1622,6 @@ CitusExplainOneQuery(Query *query, int cursorOptions, IntoClause *into,
 		bufusage_start = pgBufferUsage;
 	}
 
-	INSTR_TIME_SET_CURRENT(planstart);
-
 	/*
 	 * We should not hide any objects while explaining some query to not break
 	 * postgres vanilla tests.
@@ -1643,6 +1637,7 @@ CitusExplainOneQuery(Query *query, int cursorOptions, IntoClause *into,
 	SetLocalHideCitusDependentObjectsDisabledWhenAlreadyEnabled();
 
 	/* plan the query */
+	INSTR_TIME_SET_CURRENT(planstart);
 	PlannedStmt *plan = pg_plan_query(query, NULL, cursorOptions, params);
 	INSTR_TIME_SET_CURRENT(planduration);
 	INSTR_TIME_SUBTRACT(planduration, planstart);
@@ -2154,84 +2149,6 @@ SplitString(const char *str, char delimiter, int maxLength)
 /* below are private functions copied from explain.c */
 
 
-/* *INDENT-OFF* */
-/*
- * ExplainOneQuery -
- *	  print out the execution plan for one Query
- *
- * "into" is NULL unless we are explaining the contents of a CreateTableAsStmt.
- */
-static void
-ExplainOneQuery(Query *query, int cursorOptions,
-				IntoClause *into, ExplainState *es,
-				const char *queryString, ParamListInfo params,
-				QueryEnvironment *queryEnv)
-{
-	/* if an advisor plugin is present, let it manage things */
-	if (ExplainOneQuery_hook)
-	{
-		(*ExplainOneQuery_hook) (query, cursorOptions, into, es,
-								 queryString, params, queryEnv);
-	}
-	else
-	{
-		instr_time	planstart,
-					planduration;
-		BufferUsage bufusage_start,
-			    bufusage;
-
-		MemoryContextCounters mem_counters;
-		MemoryContext planner_ctx = NULL;
-		MemoryContext saved_ctx = NULL;
-
-		if (es->memory)
-		{
-			/* copy paste from postgres code */
-			planner_ctx = AllocSetContextCreate(CurrentMemoryContext,
-												"explain analyze planner context",
-												ALLOCSET_DEFAULT_SIZES);
-			saved_ctx = MemoryContextSwitchTo(planner_ctx);
-		}
-
-		if (es->buffers)
-			bufusage_start = pgBufferUsage;
-		INSTR_TIME_SET_CURRENT(planstart);
-
-		/* plan the query */
-		PlannedStmt *plan = pg_plan_query(query, NULL, cursorOptions, params);
-
-		INSTR_TIME_SET_CURRENT(planduration);
-		INSTR_TIME_SUBTRACT(planduration, planstart);
-
-		/* calc differences of buffer counters. */
-		if (es->buffers)
-		{
-			memset(&bufusage, 0, sizeof(BufferUsage));
-			BufferUsageAccumDiff(&bufusage, &pgBufferUsage, &bufusage_start);
-		}
-
-		/* 1) Capture memory counters only once: */
-		if (es->memory)
-		{
-			MemoryContextSwitchTo(saved_ctx);
-			MemoryContextMemConsumed(planner_ctx, &mem_counters);
-		}
-
-		ExplainOnePlan(
-			plan,
-			into,
-			es,
-			queryString,
-			params,
-			queryEnv,
-			&planduration,
-			(es->buffers  ? &bufusage    : NULL),
-			(es->memory   ? &mem_counters: NULL)
-		);
-	}
-}
-
-
 /*
  * PlanStateAnalyzeWalker Tree walker callback that visits each PlanState node in the
  * plan tree and extracts analyze statistics from CustomScanState tasks using
@@ -2246,6 +2163,7 @@ PlanStateAnalyzeWalker(PlanState *planState, void *ctx)
 }
 
 
+/* *INDENT-OFF* */
 /*
  * ExplainWorkerPlan produces explain output into es. If es->analyze, it also executes
  * the given plannedStmt and sends the results to dest. It puts total time to execute in
@@ -2467,7 +2385,10 @@ ExplainWorkerPlan(PlannedStmt *plannedstmt, DistributedSubPlan *subPlan, DestRec
 	ExplainCloseGroup("Query", NULL, true, es);
 }
 
+/* *INDENT-ON* */
 
+
+/* *INDENT-OFF* */
 /*
  * Compute elapsed time in seconds since given timestamp.
  *
@@ -2830,3 +2751,5 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 
 	ExplainCloseGroup("Serialization", "Serialization", true, es);
 }
+
+/* *INDENT-ON* */
