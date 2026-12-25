@@ -2220,6 +2220,12 @@ MasterAggregateExpression(Aggref *originalAggregate,
 			newMasterAggregate->aggkind = AGGKIND_NORMAL;
 			newMasterAggregate->aggfilter = NULL;
 			newMasterAggregate->aggtranstype = INTERNALOID;
+
+			/*
+			 * Accept INTERNAL transition deserialization only from this
+			 * planner-created aggregate. See CITUS_PLANNER_COMBINE_AGG_LOCATION.
+			 */
+			newMasterAggregate->location = CITUS_PLANNER_COMBINE_AGG_LOCATION;
 			newMasterAggregate->aggargtypes = list_make3_oid(OIDOID, workerReturnType,
 															 resultType);
 			newMasterAggregate->aggsplit = AGGSPLIT_SIMPLE;

@@ -32,6 +32,7 @@
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
+#include "distributed/multi_logical_optimizer.h"
 #include "distributed/version_compat.h"
 
 PG_FUNCTION_INFO_V1(worker_partial_agg_sfunc);
@@ -817,6 +818,42 @@ DeserializeBoxValue(Oid deserialFunc, Datum value, bool valueNull,
 }
 
 
+/*
+ * IsPlannerCombineAggref returns whether aggref is the combine aggregate
+ * that the Citus planner created for aggregate agg: it carries
+ * CITUS_PLANNER_COMBINE_AGG_LOCATION, its first argument is a constant equal
+ * to agg, and its second argument is a column of the worker result.
+ *
+ * A direct SQL call has no Aggref when it runs as a window function, or an
+ * Aggref whose location is a parse location. A view, a rule, or a BEGIN
+ * ATOMIC body comes back with location -1. Reading a plan back from a string
+ * also resets location to -1.
+ */
+static bool
+IsPlannerCombineAggref(Aggref *aggref, Oid agg)
+{
+	if (aggref == NULL ||
+		aggref->location != CITUS_PLANNER_COMBINE_AGG_LOCATION ||
+		list_length(aggref->args) != 3)
+	{
+		return false;
+	}
+
+	TargetEntry *aggArg = linitial_node(TargetEntry, aggref->args);
+	TargetEntry *stateArg = lsecond_node(TargetEntry, aggref->args);
+
+	if (!IsA(aggArg->expr, Const) || !IsA(stateArg->expr, Var))
+	{
+		return false;
+	}
+
+	Const *aggConst = (Const *) aggArg->expr;
+
+	return !aggConst->constisnull &&
+		   DatumGetObjectId(aggConst->constvalue) == agg;
+}
+
+
 static Datum
 CoordinatorCombineAggSfuncCore(PG_FUNCTION_ARGS, bool isBinaryInput)
 {
@@ -849,16 +886,32 @@ CoordinatorCombineAggSfuncCore(PG_FUNCTION_ARGS, bool isBinaryInput)
 
 	if (aggform->aggtranstype == INTERNALOID)
 	{
-		if (aggform->aggdeserialfn == InvalidOid)
+		/*
+		 * The planner sends INTERNAL states only through the binary combine
+		 * aggregate, so the text form keeps the 14.x behavior.
+		 */
+		if (aggform->aggdeserialfn == InvalidOid || !isBinaryInput)
 		{
 			ereport(ERROR,
 					(errmsg(
 						 "coord_combine_agg_sfunc does not support aggregates with INTERNAL transition state")));
 		}
-		else
+
+		/*
+		 * Do not pass caller bytes to the aggregate deserialization function
+		 * unless the Citus planner created this combine aggregate.
+		 */
+		if (!IsPlannerCombineAggref(AggGetAggref(fcinfo), box->agg))
 		{
-			deserialFunc = aggform->aggdeserialfn;
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot combine an INTERNAL aggregate transition state "
+							"outside a Citus distributed query plan"),
+					 errdetail("coord_binary_combine_agg is used internally by "
+							   "the Citus planner.")));
 		}
+
+		deserialFunc = aggform->aggdeserialfn;
 	}
 
 	Oid combine = aggform->aggcombinefn;
