@@ -888,12 +888,14 @@ CoordinatorCombineAggSfuncCore(PG_FUNCTION_ARGS, bool isBinaryInput)
 	{
 		/*
 		 * The planner sends INTERNAL states only through the binary combine
-		 * aggregate, so the text form keeps the 14.x behavior.
+		 * aggregate, so the text form keeps the 14.x error message. Report
+		 * feature_not_supported. A bare ereport is an internal error (XX000).
 		 */
 		if (aggform->aggdeserialfn == InvalidOid || !isBinaryInput)
 		{
 			ereport(ERROR,
-					(errmsg(
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg(
 						 "coord_combine_agg_sfunc does not support aggregates with INTERNAL transition state")));
 		}
 
