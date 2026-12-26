@@ -13,6 +13,7 @@
 #include "access/genam.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_extension_d.h"
 #include "catalog/pg_foreign_data_wrapper.h"
@@ -48,6 +49,9 @@ static char * ExtractNewExtensionVersion(Node *parseTree);
 static void AddSchemaFieldIfMissing(CreateExtensionStmt *stmt);
 static List * FilterDistributedExtensions(List *extensionObjectList);
 static List * ExtensionNameListToObjectAddressList(List *extensionObjectList);
+static bool IsAtOrAboveObjectMarkingCutoff(const char *version);
+static bool ParseCitusExtensionVersion(const char *version, int *major, int *minor,
+									   int *revision);
 static void MarkExistingObjectDependenciesDistributedIfSupported(void);
 static List * GetAllViews(void);
 static bool ShouldPropagateExtensionCommand(Node *parseTree);
@@ -483,6 +487,84 @@ PreprocessAlterExtensionUpdateStmt(Node *node, const char *queryString,
 								ENABLE_DDL_PROPAGATION);
 
 	return NodeDDLTaskList(NON_COORDINATOR_NODES, commands);
+}
+
+
+/*
+ * ShouldMarkObjectsOnCitusUpdate checks whether updating to the available
+ * version could require marking newly supported distributed objects.
+ */
+bool
+ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt)
+{
+	/* prevent a concurrent update from changing the source version under us */
+	Relation relation = NULL;
+	ObjectAddress extension = get_object_address(OBJECT_EXTENSION,
+												 (Node *) makeString(stmt->extname),
+												 &relation, ShareUpdateExclusiveLock,
+												 false);
+	const char *installedVersion = get_extension_version(extension.objectId);
+
+	return !IsAtOrAboveObjectMarkingCutoff(installedVersion) &&
+		   !InstalledAndAvailableVersionsSame();
+}
+
+
+/*
+ * IsAtOrAboveObjectMarkingCutoff checks for SQL version 13.1-1 or later.
+ * Database propagation was the last addition. Advance the cutoff when a new
+ * object type needs marking on upgrade. Unknown labels keep the old behavior.
+ */
+static bool
+IsAtOrAboveObjectMarkingCutoff(const char *version)
+{
+	int major = 0;
+	int minor = 0;
+	int revision = 0;
+
+	if (!ParseCitusExtensionVersion(version, &major, &minor, &revision))
+	{
+		return false;
+	}
+
+	if (major != 13)
+	{
+		return major > 13;
+	}
+	if (minor != 1)
+	{
+		return minor > 1;
+	}
+
+	return revision >= 1;
+}
+
+
+/*
+ * ParseCitusExtensionVersion accepts only major.minor-revision with no
+ * leading zeros in any component.
+ */
+static bool
+ParseCitusExtensionVersion(const char *version, int *major, int *minor, int *revision)
+{
+	int *components[] = { major, minor, revision };
+	const char separators[] = { '.', '-', '\0' };
+
+	for (int i = 0; i < lengthof(components); i++)
+	{
+		char *end = NULL;
+		unsigned long component = strtoul(version, &end, 10);
+		if (*version < '0' || *version > '9' || component > INT_MAX ||
+			(*version == '0' && end != version + 1) || *end != separators[i])
+		{
+			return false;
+		}
+
+		*components[i] = (int) component;
+		version = end + 1;
+	}
+
+	return true;
 }
 
 
