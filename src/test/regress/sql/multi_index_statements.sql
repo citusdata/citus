@@ -256,6 +256,30 @@ DROP INDEX CONCURRENTLY IF EXISTS ith_b_idx;
 CREATE INDEX CONCURRENTLY ith_b_idx ON index_test_hash(b);
 SELECT indisvalid AS "Index Valid?" FROM pg_index WHERE indexrelid='ith_b_idx'::regclass;
 
+-- IF NOT EXISTS must not touch the flags of an existing index
+CREATE INDEX CONCURRENTLY ith_ine_idx ON index_test_hash(a);
+CLUSTER index_test_hash USING ith_ine_idx;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ith_ine_idx ON index_test_hash(a);
+SELECT indisvalid, indisclustered FROM pg_index WHERE indexrelid='ith_ine_idx'::regclass;
+
+-- the name belongs to an index on another table
+CREATE INDEX ith_other_idx ON index_test_range(b);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ith_other_idx ON index_test_hash(b);
+SELECT indisvalid FROM pg_index WHERE indexrelid='ith_other_idx'::regclass;
+
+-- the name belongs to a table
+CREATE INDEX CONCURRENTLY IF NOT EXISTS index_test_range ON index_test_hash(b);
+
+-- a new index must stay INVALID when a worker fails
+INSERT INTO index_test_hash (a, b) VALUES (1, 1), (1, 2);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ith_fail_idx ON index_test_hash(a);
+SELECT indisvalid FROM pg_index WHERE indexrelid='ith_fail_idx'::regclass;
+
+DROP INDEX CONCURRENTLY IF EXISTS ith_fail_idx;
+DROP INDEX ith_ine_idx;
+DROP INDEX ith_other_idx;
+DELETE FROM index_test_hash WHERE a = 1;
+
 \c - - - :worker_1_port
 SET search_path TO multi_index_statements;
 
