@@ -908,7 +908,14 @@ citus_ProcessUtilityInternal(PlannedStmt *pstmt,
 	 */
 	if (EnableDDLPropagation)
 	{
-		if (ops && ops->postprocess)
+		/*
+		 * CREATE INDEX without a DDL job has nothing to postprocess. If the index
+		 * already exists, PostprocessIndexStmt would mark it invalid and no job
+		 * would mark it valid again.
+		 */
+		bool skipPostprocess = IsA(parsetree, IndexStmt) && ddlJobs == NIL;
+
+		if (ops && ops->postprocess && !skipPostprocess)
 		{
 			List *processJobs = ops->postprocess(parsetree, queryString);
 
