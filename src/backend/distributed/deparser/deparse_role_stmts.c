@@ -17,6 +17,7 @@
 #include "lib/stringinfo.h"
 #include "nodes/parsenodes.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 
 #include "pg_version_compat.h"
 
@@ -60,10 +61,52 @@ char *
 DeparseAlterRoleSetStmt(Node *node)
 {
 	AlterRoleSetStmt *stmt = castNode(AlterRoleSetStmt, node);
+	const char *value = stmt->setstmt->kind == VAR_SET_CURRENT ?
+						GetConfigOptionByName(stmt->setstmt->name, NULL, false) : "";
+
+	return DeparseAlterRoleSetStmtWithValue(stmt, value);
+}
+
+
+/*
+ * DeparseAlterRoleSetStmtWithValue preserves the raw value of an empty list
+ * that cannot be represented by VariableSetStmt arguments.
+ */
+char *
+DeparseAlterRoleSetStmtWithValue(AlterRoleSetStmt *stmt, const char *value)
+{
 	StringInfoData buf = { 0 };
 	initStringInfo(&buf);
 
+	bool emptyList = stmt->setstmt->kind == VAR_SET_VALUE &&
+					 stmt->setstmt->args == NIL;
+	if (emptyList)
+	{
+		stmt = copyObject(stmt);
+		stmt->setstmt->kind = VAR_SET_CURRENT;
+	}
+
 	AppendAlterRoleSetStmt(&buf, stmt);
+
+	if (stmt->setstmt->kind == VAR_SET_CURRENT)
+	{
+		/*
+		 * Empty lists cannot be expressed as SET ... TO ''. We temporarily set
+		 * the configuration parameter to its raw value so that FROM CURRENT
+		 * captures it, and then restore the destination session setting.
+		 */
+		const char *name = quote_literal_cstr(stmt->setstmt->name);
+		char *body = psprintf(
+			"DECLARE saved_value pg_catalog.text := pg_catalog.current_setting(%s); "
+			"BEGIN "
+			"PERFORM pg_catalog.set_config(%s, %s, true); "
+			"%s; "
+			"PERFORM pg_catalog.set_config(%s, saved_value, true); "
+			"END",
+			name, name, quote_literal_cstr(value), buf.data, name);
+
+		return psprintf("DO %s", quote_literal_cstr(body));
+	}
 
 	return buf.data;
 }
