@@ -1,0 +1,2 @@
+-- citus_columnar--14.3-1--14.4-1
+-- bump version to 14.4-1
