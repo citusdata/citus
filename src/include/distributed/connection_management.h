@@ -207,8 +207,17 @@ typedef struct MultiConnection
 	instr_time connectionEstablishmentStart;
 	instr_time connectionEstablishmentEnd;
 
+	/*
+	 * Whether there was a period in between in which we did not wait for the connection,
+	 * for instance because the executor returned a batch of rows to the client.
+	 */
+	bool connectionEstablishmentPaused;
+
 	/* membership in list of connections in ConnectionHashEntry */
 	dlist_node connectionNode;
+
+	/* hash entry that has the connection in its list, we never remove hash entries */
+	struct ConnectionHashEntry *connectionHashEntry;
 
 	/* information about the associated remote transaction */
 	RemoteTransaction remoteTransaction;
@@ -263,6 +272,18 @@ typedef struct ConnectionHashEntry
 
 	/* connection for metadata operations in the current transaction, if any */
 	MultiConnection *metadataConnection;
+
+	/*
+	 * How long it normally takes to establish a connection, and how long it took to
+	 * establish the fastest one of each of the last two rounds, in microseconds. A
+	 * round consists of connections that we established at the same time.
+	 */
+	double normalEstablishmentTime;
+	double latestEstablishmentTime;
+	double previousEstablishmentTime;
+
+	/* when the latest connection was ready */
+	instr_time latestEstablishmentEnd;
 
 	/* connections list is valid or not */
 	bool isValid;
@@ -336,6 +357,7 @@ extern void CloseNodeConnectionsAfterTransaction(char *nodeName, int nodePort);
 extern MultiConnection * ConnectionAvailableToNode(char *hostName, int nodePort,
 												   const char *userName,
 												   const char *database);
+extern int AvailableSiblingConnectionCount(MultiConnection *connection, uint32 flags);
 extern void CloseConnection(MultiConnection *connection);
 extern void ShutdownAllConnections(void);
 extern void ShutdownConnection(MultiConnection *connection);
@@ -347,6 +369,8 @@ extern void ForceConnectionCloseAtTransactionEnd(MultiConnection *connection);
 extern void ClaimConnectionExclusively(MultiConnection *connection);
 extern void UnclaimConnection(MultiConnection *connection);
 extern void MarkConnectionConnected(MultiConnection *connection, bool newConnection);
+extern double NormalConnectionEstablishmentTime(MultiConnection *connection);
+extern double EstimateConnectionEstablishmentTime(MultiConnection *connection);
 
 /* waiteventset utilities */
 extern int CitusAddWaitEventSetToSet(WaitEventSet *set, uint32 events, pgsocket fd,

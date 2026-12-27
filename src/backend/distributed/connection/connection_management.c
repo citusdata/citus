@@ -46,6 +46,30 @@
 #include "distributed/worker_log_messages.h"
 
 
+/*
+ * If it takes longer than normal to establish connections, we assume that the nodes are
+ * busy. What is normal depends on the network and the hardware, so we use the fastest
+ * time that the session has measured. There is a minimum because small delays do not mean
+ * that the nodes are busy. There is a maximum because a session that has only seen busy
+ * nodes does not know what is normal.
+ */
+#define MIN_NORMAL_ESTABLISHMENT_TIME_MS 20
+#define MAX_NORMAL_ESTABLISHMENT_TIME_MS 40
+
+/*
+ * A single slow connection could be a coincidence. However, if it is the first one of the
+ * session and takes this long, the nodes are probably very busy, for instance because many
+ * sessions started at the same time.
+ */
+#define VERY_SLOW_ESTABLISHMENT_TIME_MS 400
+
+/*
+ * If it took long to establish a connection because the nodes were busy, that says
+ * nothing about the present after this time.
+ */
+#define ESTABLISHMENT_TIME_MAX_AGE_MS 5000
+
+
 int NodeConnectionTimeout = 30000;
 int MaxCachedConnectionsPerWorker = 1;
 int MaxCachedConnectionLifetime = 10 * MS_PER_MINUTE;
@@ -61,8 +85,11 @@ static void StartConnectionEstablishment(MultiConnection *connectionn,
 										 ConnectionHashKey *key);
 static MultiConnection * FindAvailableConnection(ConnectionHashEntry *entry,
 												 uint32 flags);
+static bool IsConnectionAvailable(ConnectionHashEntry *entry,
+								  MultiConnection *connection, uint32 flags);
 static void FreeConnParamsHashEntryFields(ConnParamsHashEntry *entry);
 static void AfterXactHostConnectionHandling(ConnectionHashEntry *entry, bool isCommit);
+static void RecordConnectionEstablishmentTime(MultiConnection *connection);
 static bool ShouldShutdownConnection(MultiConnection *connection, const int
 									 cachedConnectionCount);
 static bool RemoteTransactionIdle(MultiConnection *connection);
@@ -338,6 +365,12 @@ StartNodeUserDatabaseConnection(uint32 flags, const char *hostname, int32 port,
 		 */
 		entry->isValid = false;
 		entry->metadataConnection = NULL;
+
+		/* until we have measured something, we do not assume that the node is busy */
+		entry->normalEstablishmentTime = MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0;
+		entry->latestEstablishmentTime = entry->normalEstablishmentTime;
+		entry->previousEstablishmentTime = entry->normalEstablishmentTime;
+		INSTR_TIME_SET_ZERO(entry->latestEstablishmentEnd);
 		entry->connections = MemoryContextAlloc(ConnectionContext,
 												sizeof(dlist_head));
 		dlist_init(entry->connections);
@@ -368,6 +401,11 @@ StartNodeUserDatabaseConnection(uint32 flags, const char *hostname, int32 port,
 			{
 				IncrementStatCounterForMyDb(STAT_CONNECTION_REUSED);
 			}
+			else
+			{
+				/* an earlier command ended before the connection was established */
+				connection->connectionEstablishmentPaused = true;
+			}
 
 			if (flags & REQUIRE_METADATA_CONNECTION)
 			{
@@ -392,6 +430,7 @@ StartNodeUserDatabaseConnection(uint32 flags, const char *hostname, int32 port,
 	MultiConnection *connection = MemoryContextAllocZero(ConnectionContext,
 														 sizeof(MultiConnection));
 	connection->initializationState = POOL_STATE_NOT_INITIALIZED;
+	connection->connectionHashEntry = entry;
 	dlist_push_tail(entry->connections, &connection->connectionNode);
 
 	/* these two flags are by nature cannot happen at the same time */
@@ -491,59 +530,10 @@ FindAvailableConnection(ConnectionHashEntry *entry, uint32 flags)
 			continue;
 		}
 
-		if (flags & OUTSIDE_TRANSACTION)
+		if (IsConnectionAvailable(entry, connection, flags))
 		{
-			/* don't return connections that are used in transactions */
-			if (connection->
-				remoteTransaction.transactionState != REMOTE_TRANS_NOT_STARTED)
-			{
-				continue;
-			}
-
-			/*
-			 * Nor the metadata connection of this transaction, as the caller
-			 * might claim it or run a separate transaction over it.
-			 */
-			if (connection == metadataConnection &&
-				!(flags & REQUIRE_METADATA_CONNECTION))
-			{
-				continue;
-			}
+			return connection;
 		}
-
-		/* don't return claimed connections */
-		if (connection->claimedExclusively)
-		{
-			/* connection is in use for an ongoing operation */
-			continue;
-		}
-
-		if (connection->forceCloseAtTransactionEnd &&
-			!connection->remoteTransaction.beginSent)
-		{
-			/*
-			 * This is a connection that should be closed, probably because
-			 * of old connection options or removing a node. This will
-			 * automatically be closed at the end of the transaction. But, if we are still
-			 * inside a transaction, we should keep using this connection as long as a remote
-			 * transaction is in progress over the connection. The main use for this case
-			 * is having some commands inside a transaction block after removing nodes. And, we
-			 * currently allow very limited operations after removing a node inside a
-			 * transaction block (e.g., no placement access can happen).
-			 */
-			continue;
-		}
-
-		if (connection->initializationState != POOL_STATE_INITIALIZED)
-		{
-			/*
-			 * If the connection has not been initialized, it should not be
-			 * considered as available.
-			 */
-			continue;
-		}
-
-		return connection;
 	}
 
 	if (requireMetadataConnection)
@@ -571,6 +561,99 @@ FindAvailableConnection(ConnectionHashEntry *entry, uint32 flags)
 	}
 
 	return NULL;
+}
+
+
+/*
+ * IsConnectionAvailable returns whether the given connection, which belongs to the
+ * given hash entry, can be returned to a caller that uses the given flags. It does not
+ * check whether metadata requests need to use a different connection.
+ */
+static bool
+IsConnectionAvailable(ConnectionHashEntry *entry, MultiConnection *connection,
+					  uint32 flags)
+{
+	if (flags & OUTSIDE_TRANSACTION)
+	{
+		/* don't return connections that are used in transactions */
+		if (connection->
+			remoteTransaction.transactionState != REMOTE_TRANS_NOT_STARTED)
+		{
+			return false;
+		}
+
+		/*
+		 * Nor the metadata connection of this transaction, as the caller
+		 * might claim it or run a separate transaction over it.
+		 */
+		if (connection == entry->metadataConnection &&
+			!(flags & REQUIRE_METADATA_CONNECTION))
+		{
+			return false;
+		}
+	}
+
+	/* don't return claimed connections */
+	if (connection->claimedExclusively)
+	{
+		/* connection is in use for an ongoing operation */
+		return false;
+	}
+
+	if (connection->forceCloseAtTransactionEnd &&
+		!connection->remoteTransaction.beginSent)
+	{
+		/*
+		 * This is a connection that should be closed, probably because
+		 * of old connection options or removing a node. This will
+		 * automatically be closed at the end of the transaction. But, if we are still
+		 * inside a transaction, we should keep using this connection as long as a remote
+		 * transaction is in progress over the connection. The main use for this case
+		 * is having some commands inside a transaction block after removing nodes. And, we
+		 * currently allow very limited operations after removing a node inside a
+		 * transaction block (e.g., no placement access can happen).
+		 */
+		return false;
+	}
+
+	if (connection->initializationState != POOL_STATE_INITIALIZED)
+	{
+		/*
+		 * If the connection has not been initialized, it should not be
+		 * considered as available.
+		 */
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * AvailableSiblingConnectionCount returns how many connections to the same node,
+ * user and database as the given connection are available for the given flags.
+ * StartNodeUserDatabaseConnection returns these connections before it establishes new
+ * ones, unless the flags include FORCE_NEW_CONNECTION.
+ */
+int
+AvailableSiblingConnectionCount(MultiConnection *connection, uint32 flags)
+{
+	ConnectionHashEntry *entry = connection->connectionHashEntry;
+	int availableConnectionCount = 0;
+
+	dlist_iter iter;
+	dlist_foreach(iter, entry->connections)
+	{
+		MultiConnection *sibling =
+			dlist_container(MultiConnection, connectionNode, iter.cur);
+
+		if (IsConnectionAvailable(entry, sibling, flags))
+		{
+			availableConnectionCount++;
+		}
+	}
+
+	return availableConnectionCount;
 }
 
 
@@ -1350,6 +1433,10 @@ StartConnectionEstablishment(MultiConnection *connection, ConnectionHashKey *key
 											  false);
 	INSTR_TIME_SET_CURRENT(connection->connectionEstablishmentStart);
 
+	/* restarted connections still have the values of the previous attempt */
+	INSTR_TIME_SET_ZERO(connection->connectionEstablishmentEnd);
+	connection->connectionEstablishmentPaused = false;
+
 	/* do not increment for restarted connections */
 	if (connection->connectionId == 0)
 	{
@@ -1643,8 +1730,103 @@ MarkConnectionConnected(MultiConnection *connection, bool newConnection)
 
 	if (newConnection)
 	{
+		RecordConnectionEstablishmentTime(connection);
+
 		IncrementStatCounterForMyDb(STAT_CONNECTION_ESTABLISHMENT_SUCCEEDED);
 	}
+}
+
+
+/*
+ * RecordConnectionEstablishmentTime remembers how long it took to establish the given
+ * connection, which just became ready, for EstimateConnectionEstablishmentTime.
+ */
+static void
+RecordConnectionEstablishmentTime(MultiConnection *connection)
+{
+	ConnectionHashEntry *entry = connection->connectionHashEntry;
+
+	if (connection->connectionEstablishmentPaused)
+	{
+		/* the time also includes a period in which we did something else */
+		return;
+	}
+
+	instr_time duration = connection->connectionEstablishmentEnd;
+	INSTR_TIME_SUBTRACT(duration, connection->connectionEstablishmentStart);
+	double establishmentTime = INSTR_TIME_GET_MICROSEC(duration);
+
+	entry->normalEstablishmentTime =
+		Max(MIN_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0,
+			Min(entry->normalEstablishmentTime, establishmentTime));
+
+	if (INSTR_TIME_GET_MICROSEC(connection->connectionEstablishmentStart) <
+		INSTR_TIME_GET_MICROSEC(entry->latestEstablishmentEnd))
+	{
+		/*
+		 * We established this connection and the previous one at the same time. That
+		 * alone can slow them down, so only the fastest one of them counts.
+		 */
+		entry->latestEstablishmentTime = Min(entry->latestEstablishmentTime,
+											 establishmentTime);
+	}
+	else
+	{
+		entry->previousEstablishmentTime = entry->latestEstablishmentTime;
+		entry->latestEstablishmentTime = establishmentTime;
+
+		if (INSTR_TIME_IS_ZERO(entry->latestEstablishmentEnd) &&
+			establishmentTime >= VERY_SLOW_ESTABLISHMENT_TIME_MS * 1000.0)
+		{
+			/* do not wait for a second slow round to conclude that the node is busy */
+			entry->previousEstablishmentTime = establishmentTime;
+		}
+	}
+
+	entry->latestEstablishmentEnd = connection->connectionEstablishmentEnd;
+}
+
+
+/*
+ * NormalConnectionEstablishmentTime returns how long it takes to establish a connection
+ * to the same node, user and database as the given connection if the nodes are not busy,
+ * in microseconds.
+ */
+double
+NormalConnectionEstablishmentTime(MultiConnection *connection)
+{
+	return connection->connectionHashEntry->normalEstablishmentTime;
+}
+
+
+/*
+ * EstimateConnectionEstablishmentTime returns how long it probably takes at the moment
+ * to establish a connection to the same node, user and database as the given
+ * connection, in microseconds. If that is longer than normal, the nodes are probably
+ * busy.
+ */
+double
+EstimateConnectionEstablishmentTime(MultiConnection *connection)
+{
+	ConnectionHashEntry *entry = connection->connectionHashEntry;
+
+	/*
+	 * A single slow round could be a coincidence. We only expect more than the normal
+	 * time if both of the last two rounds took longer than that. A very slow first round
+	 * counts as two.
+	 */
+	double establishmentTime =
+		Min(entry->latestEstablishmentTime,
+			Max(entry->previousEstablishmentTime, entry->normalEstablishmentTime));
+
+	if (MillisecondsPassedSince(entry->latestEstablishmentEnd) >
+		ESTABLISHMENT_TIME_MAX_AGE_MS)
+	{
+		/* if the nodes were busy, they might not be busy anymore */
+		return Min(establishmentTime, entry->normalEstablishmentTime);
+	}
+
+	return establishmentTime;
 }
 
 
