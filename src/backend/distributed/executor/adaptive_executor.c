@@ -2973,10 +2973,14 @@ WorthwhileConnectionCount(WorkerPool *workerPool, int newConnectionCount)
 	double minWorkPerConnection =
 		BUSY_NODE_WORK_FACTOR * (establishmentTime - normalEstablishmentTime);
 
-	while (newConnectionCount > 0 &&
-		   sharedWork <
-		   minWorkPerConnection * (activeConnectionCount + newConnectionCount))
+	while (newConnectionCount > 0)
 	{
+		int connectionCount = activeConnectionCount + newConnectionCount;
+		if (sharedWork >= minWorkPerConnection * connectionCount)
+		{
+			break;
+		}
+
 		newConnectionCount--;
 	}
 
