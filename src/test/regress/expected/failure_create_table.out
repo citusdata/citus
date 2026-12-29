@@ -109,7 +109,7 @@ SELECT run_command_on_workers($$SELECT count(*) FROM information_schema.tables W
 (2 rows)
 
 -- Now, kill the connection after sending create table command with worker_apply_shard_ddl_command UDF
-SELECT citus.mitmproxy('conn.onQuery(query="SELECT worker_apply_shard_ddl_command").after(1).kill()');
+SELECT citus.mitmproxy('conn.onQuery(query="SELECT pg_catalog.worker_apply_shard_ddl_command").after(1).kill()');
  mitmproxy
 ---------------------------------------------------------------------
 
@@ -140,7 +140,7 @@ SELECT run_command_on_workers($$SELECT count(*) FROM information_schema.tables W
 -- with worker_apply_shard_ddl_command UDF.
 BEGIN;
     SET LOCAL citus.multi_shard_modify_mode TO 'sequential';
-    SELECT citus.mitmproxy('conn.onQuery(query="SELECT worker_apply_shard_ddl_command").after(1).kill()');
+    SELECT citus.mitmproxy('conn.onQuery(query="SELECT pg_catalog.worker_apply_shard_ddl_command").after(1).kill()');
  mitmproxy
 ---------------------------------------------------------------------
 

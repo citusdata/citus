@@ -191,14 +191,14 @@ SELECT run_command_on_workers($$SELECT count(*) FROM information_schema.tables W
 -- Now, cancel the connection when we issue CREATE TABLE on
 -- workers. Note that, when there is a colocated table, interrupts
 -- are not held and we can cancel in the middle of the execution
-SELECT citus.mitmproxy('conn.onQuery(query="^SELECT worker_apply_shard_ddl_command").cancel(' || pg_backend_pid() || ')');
+SELECT citus.mitmproxy('conn.onQuery(query="^SELECT pg_catalog.worker_apply_shard_ddl_command").cancel(' || pg_backend_pid() || ')');
 SELECT create_distributed_table('test_table', 'id', colocate_with => 'colocated_table');
 SELECT count(*) FROM pg_dist_shard WHERE logicalrelid='create_distributed_table_non_empty_failure.test_table'::regclass;
 
 -- Now, kill the connection when we issue CREATE TABLE on
 -- workers. Note that, when there is a colocated table, interrupts
 -- are not held and we can cancel in the middle of the execution
-SELECT citus.mitmproxy('conn.onQuery(query="^SELECT worker_apply_shard_ddl_command").kill()');
+SELECT citus.mitmproxy('conn.onQuery(query="^SELECT pg_catalog.worker_apply_shard_ddl_command").kill()');
 SELECT create_distributed_table('test_table', 'id', colocate_with => 'colocated_table');
 SELECT count(*) FROM pg_dist_shard WHERE logicalrelid='create_distributed_table_non_empty_failure.test_table'::regclass;
 SELECT run_command_on_workers($$SELECT count(*) FROM information_schema.tables WHERE table_schema = 'create_distributed_table_non_empty_failure' and table_name LIKE 'test_table%'$$);

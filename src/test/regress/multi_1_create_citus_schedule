@@ -94,6 +94,7 @@ test: stat_counters
 
 test: function_propagation
 test: force_search_path_in_execute
+test: worker_command_search_path
 test: citus_internal_distribute_object
 test: drop_database
 test: extract_deparse

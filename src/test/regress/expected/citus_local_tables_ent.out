@@ -53,10 +53,10 @@ INSERT INTO citus_local_table VALUES (2,2);
 NOTICE:  executing the command locally: INSERT INTO citus_local_tables_ent.citus_local_table_1511000 (a, b) VALUES (2, 2)
 -- grant access
 GRANT SELECT ON TABLE citus_local_table TO user_can_select_a_1;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1511000, 'citus_local_tables_ent', 'GRANT select ON citus_local_table TO user_can_select_a_1')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1511000, 'citus_local_tables_ent', 'GRANT select ON citus_local_table TO user_can_select_a_1')
 -- enable row level security
 ALTER TABLE citus_local_table ENABLE ROW LEVEL SECURITY;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1511000, 'citus_local_tables_ent', 'ALTER TABLE citus_local_table ENABLE ROW LEVEL SECURITY;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1511000, 'citus_local_tables_ent', 'ALTER TABLE citus_local_table ENABLE ROW LEVEL SECURITY;')
 -- switch user, it should not be able to see any rows since row level security is enabled
 SET ROLE user_can_select_a_1;
 SELECT * FROM citus_local_table ORDER BY 1, 2;
@@ -71,7 +71,7 @@ CREATE POLICY user_mod ON citus_local_table
 FOR SELECT
 TO user_can_select_a_1
 USING (current_user = 'user_can_select_a_1' and a=1);
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1511000, 'citus_local_tables_ent', 'CREATE POLICY user_mod ON citus_local_tables_ent.citus_local_table FOR SELECT TO user_can_select_a_1 USING (((CURRENT_USER = ''user_can_select_a_1''::name) AND (a = 1)))')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1511000, 'citus_local_tables_ent', 'CREATE POLICY user_mod ON citus_local_tables_ent.citus_local_table FOR SELECT TO user_can_select_a_1 USING (((CURRENT_USER = ''user_can_select_a_1''::name) AND (a = 1)))')
 -- switch user, it should be able to see rows with a=1
 SET ROLE user_can_select_a_1;
 SELECT * FROM citus_local_table ORDER BY 1, 2;
