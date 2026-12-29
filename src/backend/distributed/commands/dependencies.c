@@ -65,7 +65,8 @@ static List * GetDependencyCreateDDLCommands(const ObjectAddress *dependency,
 											 bool bundlePartitionMetadata);
 static List * GetDependencyCreateDDLCommandsForMetadataReplay(const ObjectAddress *
 															  dependency,
-															  bool bundlePartitionMetadata);
+															  bool bundlePartitionMetadata
+															  );
 static char * TemporaryRoutineOwnerExecuteGrant(Oid functionId);
 static bool ShouldPropagateObject(const ObjectAddress *address);
 static char * DropTableIfExistsCommand(Oid relationId);
@@ -1031,7 +1032,7 @@ GetAllDependencyCreateDDLCommands(const List *dependencies, bool bundlePartition
  */
 static List *
 GetDependencyCreateDDLCommandsForMetadataReplay(const ObjectAddress *dependency,
-											   bool bundlePartitionMetadata)
+												bool bundlePartitionMetadata)
 {
 	if (getObjectClass(dependency) == OCLASS_PROC)
 	{
