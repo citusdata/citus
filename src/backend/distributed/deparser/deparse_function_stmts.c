@@ -628,7 +628,7 @@ AppendGrantOnFunctionFunctions(StringInfo buf, GrantStmt *stmt)
 		 */
 		ObjectWithArgs *function = (ObjectWithArgs *) lfirst(cell);
 
-		appendStringInfoString(buf, NameListToString(function->objname));
+		appendStringInfoString(buf, NameListToQuotedString(function->objname));
 		if (!function->args_unspecified)
 		{
 			/* if args are specified, we should append "(arg1, arg2, ...)" to the function name */

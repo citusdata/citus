@@ -232,6 +232,27 @@ FROM run_command_on_workers($$
 $$);
 RESET ROLE;
 
+-- Routine defaults remain owner-protected even when ACL replay changes roles.
+SET ROLE replay_dependency_owner;
+SET citus.enable_ddl_propagation TO off;
+CREATE FUNCTION replay_dependency.guarded_function(
+	value replay_dependency.superuser_free[] DEFAULT '{x}')
+RETURNS int LANGUAGE sql AS 'SELECT 1';
+REVOKE EXECUTE ON FUNCTION replay_dependency.guarded_function(replay_dependency.superuser_free[]) FROM PUBLIC;
+CREATE TABLE replay_dependency.routine_table (
+	id bigint, value int DEFAULT replay_dependency.guarded_function());
+SET citus.enable_ddl_propagation TO on;
+SELECT create_distributed_table('replay_dependency.routine_table', 'id');
+RESET ROLE;
+SELECT bool_and(success AND result = 't')
+FROM run_command_on_workers($$
+	SELECT pg_get_userbyid(proowner) = 'replay_dependency_owner'
+		AND NOT EXISTS (
+			SELECT 1 FROM aclexplode(proacl) acl
+			WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE')
+	FROM pg_proc WHERE oid = 'replay_dependency.guarded_function(replay_dependency.superuser_free[])'::regprocedure
+$$);
+
 -- The repair entry point also replays through an extension-owner connection.
 SET ROLE replay_dependency_owner;
 SET citus.enable_ddl_propagation TO off;
