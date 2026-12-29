@@ -54,6 +54,7 @@
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/regproc.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -2565,7 +2566,8 @@ GetObjectsForGrantStmt(ObjectType objectType, Oid objectId)
 
 /*
  * GrantOnFunctionDDLCommands creates a list of ddl command for replicating the permissions
- * of roles on distributed functions.
+ * of roles on distributed functions. Explicit ACLs replace default execution
+ * grants rather than adding to them.
  */
 List *
 GrantOnFunctionDDLCommands(Oid functionOid)
@@ -2584,9 +2586,16 @@ GrantOnFunctionDDLCommands(Oid functionOid)
 	Acl *acl = DatumGetAclPCopy(aclDatum);
 	AclItem *aclDat = ACL_DAT(acl);
 	int aclNum = ACL_NUM(acl);
+	Oid ownerId = ((Form_pg_proc) GETSTRUCT(proctup))->proowner;
+	char *ownerName = GetUserNameFromId(ownerId, false);
 	List *commands = NIL;
 
 	ReleaseSysCache(proctup);
+
+	/* A NULL ACL uses defaults; even an empty explicit ACL replaces them. */
+	commands = lappend(commands, psprintf("REVOKE EXECUTE ON ROUTINE %s FROM PUBLIC, %s;",
+										  format_procedure_qualified(functionOid),
+										  quote_identifier(ownerName)));
 
 	for (int i = 0; i < aclNum; i++)
 	{
