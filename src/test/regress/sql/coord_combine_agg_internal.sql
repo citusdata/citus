@@ -44,6 +44,20 @@ $$;
 SELECT coord_binary_combine_agg('string_agg(text,text)'::regprocedure,
 								state, NULL::text)
 FROM partial_state_binary;
+-- The binary form must fail with the same SQLSTATE.
+DO $$
+DECLARE
+	state bytea;
+BEGIN
+	SELECT partial_state_binary.state INTO state FROM partial_state_binary;
+	PERFORM coord_binary_combine_agg('string_agg(text,text)'::regprocedure,
+									 state, NULL::text);
+	RAISE EXCEPTION 'binary form did not fail';
+EXCEPTION
+	WHEN feature_not_supported THEN
+		RAISE NOTICE 'binary form sqlstate %', SQLSTATE;
+END;
+$$;
 
 CREATE VIEW combine_text_view AS
 SELECT coord_combine_agg('string_agg(text,text)'::regprocedure,
