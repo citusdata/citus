@@ -121,8 +121,50 @@ SELECT proname, pronargs, proacl FROM pg_proc WHERE proname IN ('function_notice
 SELECT proname, pronargs, proacl FROM pg_proc WHERE proname IN ('function_notice', 'function_hello', 'not_distributed_function') ORDER BY 1, 2;
 \c - - - :master_port
 
+-- An added or reactivated node must match the coordinator's routine ACLs.
+SET search_path TO grant_on_function, public;
+SET citus.enable_metadata_sync TO off;
+CREATE FUNCTION acl_replay_default() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION "acl_replay_private case"() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE PROCEDURE acl_replay_empty() LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION acl_replay_grantee_only() RETURNS int LANGUAGE sql AS 'SELECT 1';
+ALTER FUNCTION "acl_replay_private case"() OWNER TO function_user_2;
+ALTER PROCEDURE acl_replay_empty() OWNER TO function_user_2;
+ALTER FUNCTION acl_replay_grantee_only() OWNER TO function_user_2;
+REVOKE EXECUTE ON FUNCTION "acl_replay_private case"() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION "acl_replay_private case"() TO function_user_1;
+REVOKE EXECUTE ON ROUTINE acl_replay_empty(), acl_replay_grantee_only() FROM PUBLIC, function_user_2;
+GRANT EXECUTE ON FUNCTION acl_replay_grantee_only() TO function_user_1;
+RESET citus.enable_metadata_sync;
+
+SELECT create_distributed_function('acl_replay_default()');
+SELECT create_distributed_function('"acl_replay_private case"()');
+SELECT create_distributed_function('acl_replay_empty()');
+SELECT create_distributed_function('acl_replay_grantee_only()');
+
+-- Force validation of a replacement of a routine whose owner lacks EXECUTE.
+SET citus.enable_ddl_propagation TO off;
+CREATE OR REPLACE PROCEDURE acl_replay_empty() LANGUAGE sql AS 'SELECT 2';
+RESET citus.enable_ddl_propagation;
+
+\set routine_state_query 'SELECT jsonb_object_agg(proname, jsonb_build_array(prosrc, proacl IS NULL, ARRAY(SELECT acl::text FROM unnest(proacl) acl ORDER BY 1))) AS routine_state FROM pg_proc WHERE pronamespace = ''grant_on_function''::regnamespace AND proname LIKE ''acl_replay_%'''
+:routine_state_query \gset coordinator_
+
 -- add the previously removed node
 SELECT 1 FROM citus_add_node('localhost', :worker_2_port);
+
+\c - - - :worker_2_port
+:routine_state_query \gset worker_
+SELECT :'worker_routine_state'::jsonb = :'coordinator_routine_state'::jsonb AS routines_match;
+\unset worker_routine_state
+\c - - - :master_port
+SELECT 1 FROM citus_activate_node('localhost', :worker_1_port);
+\c - - - :worker_1_port
+:routine_state_query \gset worker_
+SELECT :'worker_routine_state'::jsonb = :'coordinator_routine_state'::jsonb AS routines_match;
+\c - - - :master_port
+DROP ROUTINE grant_on_function.acl_replay_default(), grant_on_function."acl_replay_private case"(),
+             grant_on_function.acl_replay_empty(), grant_on_function.acl_replay_grantee_only();
 
 -- check if the grants are propagated correctly
 SELECT proname, pronargs, proacl FROM pg_proc WHERE proname IN ('function_notice', 'function_hello') ORDER BY 1, 2;

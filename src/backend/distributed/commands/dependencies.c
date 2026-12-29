@@ -16,11 +16,15 @@
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/objectaddress.h"
+#include "catalog/pg_proc.h"
 #include "commands/extension.h"
 #include "lib/stringinfo.h"
 #include "storage/lmgr.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
+#include "utils/regproc.h"
+#include "utils/syscache.h"
 
 #include "distributed/commands.h"
 #include "distributed/commands/utility_hook.h"
@@ -57,6 +61,9 @@ static char * ObjectExistsOnNodeCommand(const ObjectAddress *target);
 static bool RemoteCommandOnNodeReturnsRow(const char *nodeName, uint32 nodePort,
 										  const char *command);
 static List * GetDependencyCreateDDLCommands(const ObjectAddress *dependency);
+static List * GetDependencyCreateDDLCommandsForMetadataReplay(const ObjectAddress *
+															  dependency);
+static char * TemporaryRoutineOwnerExecuteGrant(Oid functionId);
 static bool ShouldPropagateObject(const ObjectAddress *address);
 static char * DropTableIfExistsCommand(Oid relationId);
 
@@ -195,9 +202,9 @@ EnsureObjectAndDependenciesExistOnAllNodes(const ObjectAddress *target)
 static void
 EnsureObjectExistsOnAllNodes(const ObjectAddress *target, bool forceRecreate)
 {
-	List *ddlCommands = GetDependencyCreateDDLCommands(target);
+	List *protectedDDLCommands = GetDependencyCreateDDLCommandsForMetadataReplay(target);
 
-	if (list_length(ddlCommands) == 0)
+	if (list_length(protectedDDLCommands) == 0)
 	{
 		bool missingOk = false;
 		char *objectIdentity = getObjectIdentity(target, missingOk);
@@ -206,7 +213,6 @@ EnsureObjectExistsOnAllNodes(const ObjectAddress *target, bool forceRecreate)
 	}
 
 	/* since we are executing DDL commands, disable propagation */
-	List *protectedDDLCommands = ProtectMetadataReplayCommandList(ddlCommands, target);
 	protectedDDLCommands =
 		list_concat(list_make1(DISABLE_DDL_PROPAGATION), protectedDDLCommands);
 
@@ -446,7 +452,8 @@ EnsureRequiredObjectSetExistOnAllNodes(const ObjectAddress *target,
 		ddlCommands = list_concat(ddlCommands, dependencyCommands);
 		protectedDDLCommands =
 			list_concat(protectedDDLCommands,
-						ProtectMetadataReplayCommandList(dependencyCommands, object));
+						GetDependencyCreateDDLCommandsForMetadataReplay(
+							object));
 
 		/* create a new list with objects that actually created commands */
 		if (list_length(dependencyCommands) > 0)
@@ -985,6 +992,88 @@ GetAllDependencyCreateDDLCommands(const List *dependencies)
 
 
 /*
+ * Routine definitions can evaluate expressions, but their generated ACL replay
+ * cannot. Keep SET ROLE/GRANT/RESET ROLE outside the restricted owner context so
+ * that PostgreSQL can preserve the original grantor.
+ */
+static List *
+GetDependencyCreateDDLCommandsForMetadataReplay(const ObjectAddress *dependency)
+{
+	if (getObjectClass(dependency) == OCLASS_PROC)
+	{
+		List *commands = CreateFunctionDDLCommandsIdempotent(dependency);
+		commands = ProtectMetadataReplayCommandList(commands, dependency);
+		char *ownerExecuteGrant = TemporaryRoutineOwnerExecuteGrant(dependency->objectId);
+		if (ownerExecuteGrant != NULL)
+		{
+			commands = lcons(ownerExecuteGrant, commands);
+		}
+		return list_concat(commands, GrantOnFunctionDDLCommands(dependency->objectId));
+	}
+
+	return ProtectMetadataReplayCommandList(
+		GetDependencyCreateDDLCommands(dependency), dependency);
+}
+
+
+/*
+ * PostgreSQL validators require EXECUTE even for an owner's CREATE OR REPLACE.
+ * The complete command list is atomic in every replay transport, so its final
+ * ACL replay removes this temporary grant, and any failure rolls it back.
+ */
+static char *
+TemporaryRoutineOwnerExecuteGrant(Oid functionId)
+{
+	HeapTuple tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(functionId));
+	if (!HeapTupleIsValid(tuple))
+	{
+		elog(ERROR, "cache lookup failed for function %u", functionId);
+	}
+
+	Oid ownerId = ((Form_pg_proc) GETSTRUCT(tuple))->proowner;
+	bool aclIsNull = false;
+	SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_proacl, &aclIsNull);
+	ReleaseSysCache(tuple);
+
+	if (aclIsNull ||
+		object_aclcheck(ProcedureRelationId, functionId, ownerId, ACL_EXECUTE) ==
+		ACLCHECK_OK)
+	{
+		return NULL;
+	}
+
+	char *identity = format_procedure_qualified(functionId);
+	char *owner = GetUserNameFromId(ownerId, false);
+	char *ownerName = quote_literal_cstr(owner);
+	char *grant = psprintf("GRANT EXECUTE ON ROUTINE %s TO %s", identity,
+						   quote_identifier(owner));
+
+	/*
+	 * GRANT updates and locks the routine's catalog tuple until transaction end.
+	 * Recheck its identity and owner afterwards, before any definition executes,
+	 * to reject concurrent renames or ownership changes without committing a grant.
+	 */
+	char *body = psprintf(
+		"DECLARE routine_id pg_catalog.oid := pg_catalog.to_regprocedure(%s); "
+		"BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p "
+		"WHERE p.oid = routine_id "
+		"AND pg_catalog.pg_get_userbyid(p.proowner) = %s "
+		"AND NOT pg_catalog.has_function_privilege(p.proowner, p.oid, 'EXECUTE')) "
+		"THEN EXECUTE %s; "
+		"IF pg_catalog.to_regprocedure(%s) IS DISTINCT FROM routine_id "
+		"OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p "
+		"WHERE p.oid = routine_id "
+		"AND pg_catalog.pg_get_userbyid(p.proowner) = %s) "
+		"THEN RAISE EXCEPTION 'routine identity or owner changed during metadata replay'; "
+		"END IF; END IF; END",
+		quote_literal_cstr(identity), ownerName, quote_literal_cstr(grant),
+		quote_literal_cstr(identity), ownerName);
+
+	return psprintf("DO %s", quote_literal_cstr(body));
+}
+
+
+/*
  * GetAllDependencyCreateDDLCommandsForMetadataReplay returns the commands that
  * recreate the given dependencies, each marked with the owner of the object it
  * recreates.
@@ -997,11 +1086,10 @@ GetAllDependencyCreateDDLCommandsForMetadataReplay(const List *dependencies)
 	ObjectAddress *dependency = NULL;
 	foreach_declared_ptr(dependency, dependencies)
 	{
-		List *dependencyCommands = GetDependencyCreateDDLCommands(dependency);
-
 		commands =
 			list_concat(commands,
-						ProtectMetadataReplayCommandList(dependencyCommands, dependency));
+						GetDependencyCreateDDLCommandsForMetadataReplay(
+							dependency));
 	}
 
 	return commands;
