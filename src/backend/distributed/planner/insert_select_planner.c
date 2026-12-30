@@ -1944,8 +1944,12 @@ CreateNonPushableInsertSelectPlan(uint64 planId, Query *parse, ParamListInfo bou
 	 */
 	Query *selectQueryCopy = copyObject(selectQuery);
 
-	/* plan the subquery, this may be another distributed query */
-	int cursorOptions = CURSOR_OPT_PARALLEL_OK;
+	/*
+	 * Plan the subquery, this may be another distributed query. If we
+	 * repartition the results, the queries of its tasks become part of other
+	 * queries.
+	 */
+	int cursorOptions = CURSOR_OPT_PARALLEL_OK | CURSOR_OPT_TASKS_WITHOUT_PARAMETERS;
 	PlannedStmt *selectPlan = pg_plan_query(selectQueryCopy, NULL, cursorOptions,
 											boundParams);
 

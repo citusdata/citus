@@ -2734,6 +2734,9 @@ CreateAndPushPlannerRestrictionContext(DistributedPlanningContext *planContext,
 
 	plannerRestrictionContext->memoryContext = CurrentMemoryContext;
 
+	plannerRestrictionContext->tasksMustNotHaveParameters =
+		(planContext->cursorOptions & CURSOR_OPT_TASKS_WITHOUT_PARAMETERS) != 0;
+
 	/* we'll apply logical AND as we add tables */
 	plannerRestrictionContext->relationRestrictionContext->allReferenceTables = true;
 

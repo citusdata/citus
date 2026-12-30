@@ -1,0 +1,621 @@
+--
+-- LARGE_CONSTANT_PARAMETERS
+--
+-- Tests citus.enable_parameters_for_large_constants: the queries on the shards
+-- refer to constants of at least 1kB as parameters instead of containing them.
+--
+CREATE SCHEMA large_constant_parameters;
+SET search_path TO large_constant_parameters;
+SET citus.next_shard_id TO 1695000;
+SET citus.shard_count TO 4;
+SET citus.shard_replication_factor TO 1;
+\a
+-- cube is a user-defined type with nearest neighbor search, like the types of pgvector
+SET client_min_messages TO WARNING;
+CREATE EXTENSION cube;
+RESET client_min_messages;
+CREATE DOMAIN document AS text CHECK (length(value) > 0);
+CREATE TYPE named_document AS (name text, doc text);
+CREATE TABLE items (id int, category int, doc text, data jsonb, pos cube, created timestamp);
+SELECT create_distributed_table('items', 'id');
+create_distributed_table
+
+(1 row)
+CREATE INDEX items_pos ON items USING gist (pos);
+INSERT INTO items
+SELECT i, i % 5, repeat(chr(97 + i % 3), 1000 + i), jsonb_build_object('key', i % 7, 'text', repeat('x', 1100)),
+       cube(array_fill(i::float8, ARRAY[100])), timestamp '2026-01-01' + i * interval '1 day'
+FROM generate_series(1, 100) i;
+CREATE TABLE categories (category int, name text);
+SELECT create_reference_table('categories');
+create_reference_table
+
+(1 row)
+INSERT INTO categories SELECT i, 'category ' || i FROM generate_series(1, 7) i;
+ANALYZE items, categories;
+-- large constants, in queries we refer to them by their name
+CREATE TABLE constants (name text, value text);
+INSERT INTO constants VALUES
+    ('{text}', repeat('b', 1050)),
+    ('{other_text}', repeat('b', 1060)),
+    ('{small_text}', repeat('b', 1019)),
+    ('{array}', (SELECT array_agg(i)::text FROM generate_series(1, 1000, 3) i)),
+    ('{dates}', (SELECT array_agg((date '2026-02-15' + i * interval '1 month')::date)::text FROM generate_series(0, 300) i)),
+    ('{json}', jsonb_build_object('key', 3, 'text', repeat('x', 1100))::text),
+    ('{cube}', cube(array_fill(41.2::float8, ARRAY[100]), array_fill(41.4::float8, ARRAY[100]))::text),
+    ('{cubes}', array_fill(cube(array_fill(7::float8, ARRAY[100])), ARRAY[2])::text),
+    ('{composite}', ROW('x', repeat('b', 1050))::named_document::text),
+    ('{regclasses}', array_fill('items'::regclass, ARRAY[300])::text);
+CREATE FUNCTION add_constants(command text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    constant record;
+BEGIN
+    FOR constant IN SELECT * FROM constants LOOP
+        command := replace(command, constant.name, quote_literal(constant.value));
+    END LOOP;
+    RETURN command;
+END;
+$$;
+-- shows the queries on the shards and the conditions in their plans, abbreviates large constants
+CREATE FUNCTION explain_shard_queries(query text, options text DEFAULT 'VERBOSE, COSTS OFF')
+RETURNS SETOF text LANGUAGE plpgsql AS $$
+DECLARE
+    line text;
+BEGIN
+    FOR line IN EXECUTE format('EXPLAIN (%s) %s', options, add_constants(query)) LOOP
+        IF line ~ '^\s*(Query|Filter|Order By|Error|INSERT/SELECT method|MERGE INTO copies method):' THEN
+            RETURN NEXT regexp_replace(trim(line), '''[^'']{255,}''', '''...''', 'g');
+        END IF;
+    END LOOP;
+END;
+$$;
+-- returns the result of a query, after checking that it does not depend on the setting
+CREATE FUNCTION same_results(query text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    with_constants text;
+    with_parameters text;
+BEGIN
+    SET LOCAL citus.enable_parameters_for_large_constants TO off;
+    EXECUTE 'CREATE TEMP TABLE result AS ' || add_constants(query);
+    SELECT string_agg(result::text, ' ' ORDER BY result::text) FROM result INTO with_constants;
+    DROP TABLE result;
+
+    SET LOCAL citus.enable_parameters_for_large_constants TO on;
+    EXECUTE 'CREATE TEMP TABLE result AS ' || add_constants(query);
+    SELECT string_agg(result::text, ' ' ORDER BY result::text) FROM result INTO with_parameters;
+    DROP TABLE result;
+
+    IF with_constants IS DISTINCT FROM with_parameters THEN
+        RETURN format('DIFFERENT: %s, %s', with_constants, with_parameters);
+    END IF;
+    RETURN with_parameters;
+END;
+$$;
+-- a nearest neighbor search mentions the constant twice, the shards find the same plan
+BEGIN;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SET LOCAL citus.enable_parameters_for_large_constants TO off;
+SELECT explain_shard_queries('SELECT id FROM items ORDER BY pos <-> {cube} LIMIT 3');
+explain_shard_queries
+Query: SELECT id, (pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) LIMIT '3'::bigint
+Order By: (items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube)
+(2 rows)
+SET LOCAL citus.enable_parameters_for_large_constants TO on;
+SELECT explain_shard_queries('SELECT id FROM items ORDER BY pos <-> {cube} LIMIT 3');
+explain_shard_queries
+Query: SELECT id, (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) LIMIT '3'::bigint
+Order By: (items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube)
+(2 rows)
+SELECT explain_shard_queries('SELECT id FROM items ORDER BY pos <-> {cube} LIMIT 3',
+                             'ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF');
+explain_shard_queries
+Query: SELECT id, (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) LIMIT '3'::bigint
+Order By: (items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube)
+(2 rows)
+COMMIT;
+SELECT same_results('SELECT id FROM items ORDER BY pos <-> {cube} LIMIT 3');
+same_results
+(40) (41) (42)
+(1 row)
+-- parameters of built-in types do not need a cast, and constants can have the same or different values
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE doc < {text} OR doc > {other_text} OR doc = {text}');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE ((doc OPERATOR(pg_catalog.<) $1) OR (doc OPERATOR(pg_catalog.>) $2) OR (doc OPERATOR(pg_catalog.=) $1))
+Filter: ((items.doc < '...'::text) OR (items.doc > '...'::text) OR (items.doc = '...'::text))
+(2 rows)
+SELECT same_results('SELECT count(*) FROM items WHERE doc < {text} OR doc > {other_text} OR doc = {text}');
+same_results
+(97)
+(1 row)
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE id = ANY ({array})');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (id OPERATOR(pg_catalog.=) ANY ($1))
+Filter: (items.id = ANY ('...'::integer[]))
+(2 rows)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE id = ANY ({array})');
+same_results
+(34,1717)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE data @> {json}');
+same_results
+(14,679)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE pos = ANY ({cubes}::cube[])');
+same_results
+(1,7)
+(1 row)
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE (''x'', doc)::named_document < {composite}::named_document');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (ROW('x'::text, doc)::large_constant_parameters.named_document OPERATOR(pg_catalog.<) $1::large_constant_parameters.named_document)
+Filter: (ROW('x'::text, items.doc)::large_constant_parameters.named_document < '...'::large_constant_parameters.named_document)
+(2 rows)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE (''x'', doc)::named_document < {composite}::named_document');
+same_results
+(50,2108)
+(1 row)
+-- we do not use parameters for small constants
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE doc < {small_text}');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) '...'::text)
+Filter: (items.doc < '...'::text)
+(2 rows)
+-- in these cases a parameter would have another meaning or is not allowed
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE doc < {text} COLLATE "C"');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) '...'::text COLLATE "C")
+Filter: (items.doc < '...'::text COLLATE "C")
+(2 rows)
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE doc::char(1040) < {text}::char(1040)');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE ((doc)::character(1040) OPERATOR(pg_catalog.<) '...'::character(1040))
+Filter: ((items.doc)::character(1040) < '...'::character(1040))
+(2 rows)
+SELECT explain_shard_queries($$SELECT count(*) FROM items WHERE doc < JSON_VALUE(data, '$.name' DEFAULT {text} ON EMPTY)$$);
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) JSON_VALUE(data, '$."name"' RETURNING text DEFAULT '...'::text ON EMPTY))
+Filter: (items.doc < JSON_VALUE(items.data, '$."name"' RETURNING text DEFAULT '...'::text ON EMPTY))
+(2 rows)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE doc < {text} COLLATE "C"');
+same_results
+(50,2108)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE doc::char(1040) < {text}::char(1040)');
+same_results
+(46,1930)
+(1 row)
+SELECT same_results($$SELECT count(*), sum(id) FROM items WHERE doc < JSON_VALUE(data, '$.name' DEFAULT {text} ON EMPTY)$$);
+same_results
+(50,2108)
+(1 row)
+SELECT same_results(format('SELECT count(*), sum(id) FROM items, JSON_TABLE(data, ''$'' COLUMNS (key int PATH ''$.key ? (@ > 3 || @ == "%s")'')) WHERE key IS NOT NULL', repeat('x', 1100)));
+same_results
+(42,2121)
+(1 row)
+SET client_min_messages TO WARNING;
+SELECT line LIKE '%EXTRACT(bbb%' AS query_has_constant
+FROM explain_shard_queries('SELECT count(extract({text} FROM created)) FROM items') line WHERE line LIKE 'Query:%';
+query_has_constant
+t
+(1 row)
+RESET client_min_messages;
+-- a shard query only has parameters if it mentions all constants
+SET citus.explain_all_tasks TO on;
+SELECT explain_shard_queries('SELECT id FROM items WHERE (id = 1 AND pos <-> {cube} < 500) OR (id = 2 AND doc < {text})');
+explain_shard_queries
+Query: SELECT id FROM large_constant_parameters.items_1695000 items WHERE ((id OPERATOR(pg_catalog.=) 1) AND ((pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) OPERATOR(pg_catalog.<) '500'::double precision))
+Filter: ((items.id = 1) AND ((items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) < '500'::double precision))
+Query: SELECT id FROM large_constant_parameters.items_1695003 items WHERE ((id OPERATOR(pg_catalog.=) 2) AND (doc OPERATOR(pg_catalog.<) '...'::text))
+Filter: ((items.doc < '...'::text) AND (items.id = 2))
+(4 rows)
+SELECT explain_shard_queries('SELECT id FROM items WHERE ((id = 1 AND category = 1) OR (id = 2 AND doc < {text})) AND pos <-> {cube} < 500');
+explain_shard_queries
+Query: SELECT id FROM large_constant_parameters.items_1695000 items WHERE (((id OPERATOR(pg_catalog.=) 1) AND (category OPERATOR(pg_catalog.=) 1)) AND ((pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) OPERATOR(pg_catalog.<) '500'::double precision))
+Filter: ((items.id = 1) AND (items.category = 1) AND ((items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) < '500'::double precision))
+Query: SELECT id FROM large_constant_parameters.items_1695003 items WHERE (((id OPERATOR(pg_catalog.=) 2) AND (doc OPERATOR(pg_catalog.<) $1)) AND ((pos OPERATOR(large_constant_parameters.<->) $2::large_constant_parameters.cube) OPERATOR(pg_catalog.<) '500'::double precision))
+Filter: ((items.doc < '...'::text) AND (items.id = 2) AND ((items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) < '500'::double precision))
+(4 rows)
+RESET citus.explain_all_tasks;
+SELECT same_results('SELECT id FROM items WHERE (id = 1 AND pos <-> {cube} < 500) OR (id = 2 AND doc < {text})');
+same_results
+(1)
+(1 row)
+SELECT same_results('SELECT id FROM items WHERE ((id = 1 AND category = 1) OR (id = 2 AND doc < {text})) AND pos <-> {cube} < 500');
+same_results
+(1)
+(1 row)
+-- we do not use parameters if there are too many constants
+SELECT constants, line LIKE '%$1%' AS query_has_parameters
+FROM generate_series(100, 101) constants,
+     explain_shard_queries((SELECT 'SELECT count(*) FROM items WHERE ' || string_agg(format('doc <> %L', repeat('c', 1100 + i)), ' AND ')
+                            FROM generate_series(1, constants) i)) line
+WHERE line LIKE 'Query:%' ORDER BY constants;
+constants|query_has_parameters
+100|t
+101|f
+(2 rows)
+-- different kinds of queries
+SELECT same_results('SELECT category, count(*) FROM items WHERE doc < {text} GROUP BY category HAVING max(doc) < {other_text}');
+same_results
+(0,9) (1,11) (2,9) (3,10) (4,11)
+(1 row)
+SELECT same_results('SELECT doc < {text} AS smaller, count(*) FROM items GROUP BY doc < {text}');
+same_results
+(f,50) (t,50)
+(1 row)
+SELECT same_results($$SELECT id, length(trim('c' FROM replace(doc, {text}, 'cc'))), count(*) FROM items WHERE id < 4 GROUP BY id, replace(doc, {text}, 'cc')$$);
+same_results
+(1,1001,1) (2,0,1) (3,1003,1)
+(1 row)
+SELECT same_results('SELECT DISTINCT category, doc < {text} FROM items WHERE id < 7');
+same_results
+(0,f) (1,t) (2,f) (3,t) (4,t)
+(1 row)
+SELECT same_results('SELECT id, rank() OVER (PARTITION BY id ORDER BY pos <-> {cube}) FROM items WHERE id < 4');
+same_results
+(1,1) (2,1) (3,1)
+(1 row)
+SELECT same_results('SELECT count(*), sum(i.id) FROM items i JOIN items j USING (id) WHERE i.doc < {text} AND j.doc < {other_text}');
+same_results
+(50,2108)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items JOIN categories USING (category) WHERE doc < {text}');
+same_results
+(41,1718)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM categories LEFT JOIN items ON (items.category = categories.category AND doc < {text})');
+same_results
+(44,1718)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM (SELECT id FROM items WHERE doc < {text} UNION ALL SELECT id FROM items WHERE doc > {other_text}) u');
+same_results
+(97,4885)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM (SELECT id, min(pos <-> {cube}) AS distance FROM items GROUP BY id) s WHERE distance < 100');
+same_results
+(20,830)
+(1 row)
+SELECT same_results('WITH nearest AS MATERIALIZED (SELECT id FROM items ORDER BY pos <-> {cube} LIMIT 5) SELECT count(*), sum(id) FROM items JOIN nearest USING (id) WHERE doc < {text}');
+same_results
+(4,164)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE id IN (SELECT id FROM items WHERE doc < {text}) AND EXISTS (SELECT 1 FROM categories WHERE name > {text})');
+same_results
+(50,2108)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items JOIN (VALUES (1, {text}), (2, {other_text})) v(category, doc) USING (category) WHERE items.doc < v.doc');
+same_results
+(21,866)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items JOIN unnest({array}::int[]) u(id) USING (id)');
+same_results
+(34,1717)
+(1 row)
+-- names in constants refer to the same objects on all nodes
+SELECT explain_shard_queries($$SELECT count(*) FROM (SELECT DISTINCT id FROM items WHERE to_regclass('large_constant_parameters.items') = ANY ({regclasses}::regclass[])) i$$);
+explain_shard_queries
+Query: SELECT count(*) AS count FROM (SELECT FROM (SELECT DISTINCT items.id FROM large_constant_parameters.items_1695000 items WHERE ((to_regclass('large_constant_parameters.items'::text))::oid OPERATOR(pg_catalog.=) ANY (($1)::oid[]))) i) worker_subquery
+(1 row)
+SELECT same_results($$SELECT count(*) FROM (SELECT DISTINCT id FROM items WHERE to_regclass('large_constant_parameters.items') = ANY ({regclasses}::regclass[])) i$$);
+same_results
+(100)
+(1 row)
+-- the encoding of the client does not matter
+INSERT INTO items (id, doc) VALUES (101, repeat(chr(233), 600));
+SET client_encoding TO 'LATIN1';
+SELECT same_results('SELECT id FROM items WHERE doc = repeat(chr(233), 600)');
+same_results
+(101)
+(1 row)
+RESET client_encoding;
+DELETE FROM items WHERE id = 101;
+-- workers would not use the values of the parameters to plan the query
+SET plan_cache_mode TO force_generic_plan;
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE doc < {text}');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) '...'::text)
+Filter: (items.doc < '...'::text)
+(2 rows)
+RESET plan_cache_mode;
+-- without the binary protocol
+SET citus.enable_binary_protocol TO off;
+SELECT same_results('SELECT id FROM items ORDER BY pos <-> {cube} LIMIT 3');
+same_results
+(40) (41) (42)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE id = ANY ({array})');
+same_results
+(34,1717)
+(1 row)
+SELECT same_results('SELECT count(*), sum(id) FROM items WHERE data @> {json}');
+same_results
+(14,679)
+(1 row)
+RESET citus.enable_binary_protocol;
+-- prepared statements, functions and cursors
+SELECT value AS large_cube FROM constants WHERE name = '{cube}' \gset
+SELECT value AS large_text FROM constants WHERE name = '{text}' \gset
+PREPARE nearest(cube, int) AS SELECT id FROM items ORDER BY pos <-> $1 LIMIT $2;
+EXECUTE nearest(:'large_cube', 1);
+id
+41
+(1 row)
+EXECUTE nearest(:'large_cube', 1);
+id
+41
+(1 row)
+EXECUTE nearest(:'large_cube', 1);
+id
+41
+(1 row)
+EXECUTE nearest(:'large_cube', 1);
+id
+41
+(1 row)
+EXECUTE nearest(:'large_cube', 1);
+id
+41
+(1 row)
+EXECUTE nearest(:'large_cube', 2);
+id
+41
+42
+(2 rows)
+EXECUTE nearest('(7)', 1);
+id
+1
+(1 row)
+BEGIN;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SELECT explain_shard_queries('EXECUTE nearest({cube}, 1)');
+explain_shard_queries
+Query: SELECT id, (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) LIMIT '1'::bigint
+Order By: (items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube)
+(2 rows)
+SELECT explain_shard_queries('EXECUTE nearest({cube}, 1)', 'ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF');
+explain_shard_queries
+Query: SELECT id, (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) LIMIT '1'::bigint
+Order By: (items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube)
+(2 rows)
+COMMIT;
+PREPARE smaller AS SELECT count(*) FROM items WHERE doc < :'large_text';
+EXECUTE smaller;
+count
+50
+(1 row)
+EXECUTE smaller;
+count
+50
+(1 row)
+SELECT value AS large_dates FROM constants WHERE name = '{dates}' \gset
+PREPARE on_dates AS SELECT count(*) FROM items WHERE created::date = ANY (:'large_dates'::date[]);
+EXECUTE on_dates;
+count
+2
+(1 row)
+SET datestyle TO 'German';
+EXECUTE on_dates;
+count
+2
+(1 row)
+SELECT explain_shard_queries('EXECUTE on_dates');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE ((created)::date OPERATOR(pg_catalog.=) ANY ($1))
+Filter: ((items.created)::date = ANY ('...'::date[]))
+(2 rows)
+RESET datestyle;
+PREPARE smaller_document(document) AS SELECT count(*) FROM (SELECT DISTINCT id FROM items WHERE doc < $1) i;
+SELECT explain_shard_queries('EXECUTE smaller_document({text})');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM (SELECT FROM (SELECT DISTINCT items.id FROM large_constant_parameters.items_1695000 items WHERE (items.doc OPERATOR(pg_catalog.<) ($1::large_constant_parameters.document)::text)) i) worker_subquery
+Filter: (items.doc < '...'::text)
+(2 rows)
+EXECUTE smaller_document(:'large_text');
+count
+50
+(1 row)
+CREATE FUNCTION count_smaller(limit_doc text) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    result bigint;
+BEGIN
+    SELECT count(*) INTO result FROM items WHERE doc < limit_doc;
+    RETURN result;
+END;
+$$;
+SELECT count_smaller(:'large_text');
+count_smaller
+50
+(1 row)
+BEGIN;
+DECLARE nearest_items CURSOR FOR SELECT id FROM items ORDER BY pos <-> :'large_cube' LIMIT 4;
+FETCH 1 FROM nearest_items;
+id
+41
+(1 row)
+FETCH 2 FROM nearest_items;
+id
+42
+40
+(2 rows)
+COMMIT;
+-- one shard after the other
+BEGIN;
+SET LOCAL citus.multi_shard_modify_mode TO 'sequential';
+SELECT id FROM items ORDER BY pos <-> :'large_cube' LIMIT 3;
+id
+41
+42
+40
+(3 rows)
+COMMIT;
+-- the executor returns rows before it sends the queries of all shards
+SET citus.shard_count TO 16;
+CREATE TABLE points (id int, pos cube);
+SELECT create_distributed_table('points', 'id', colocate_with => 'none');
+create_distributed_table
+
+(1 row)
+INSERT INTO points SELECT id, pos FROM items;
+SET citus.enable_sorted_merge TO off;
+SET citus.executor_batch_size TO 1;
+SET citus.max_adaptive_executor_pool_size TO 1;
+SELECT id FROM points WHERE pos <-> :'large_cube' < 105 ORDER BY id;
+id
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+(21 rows)
+RESET citus.max_adaptive_executor_pool_size;
+RESET citus.executor_batch_size;
+RESET citus.enable_sorted_merge;
+-- queries of shards that become part of other queries
+SET citus.enable_repartition_joins TO on;
+SELECT same_results('SELECT count(*), sum(i.id) FROM items i JOIN items j ON (i.category = j.category) WHERE i.doc < {text} AND j.doc > {text}');
+same_results
+(496,20898)
+(1 row)
+SELECT same_results('SELECT i.id, j.id AS other_id FROM items i JOIN items j ON (i.category = j.category) ORDER BY i.pos <-> {cube}, j.pos <-> {cube} LIMIT 3');
+same_results
+(41,36) (41,41) (41,46)
+(1 row)
+SET citus.enable_single_hash_repartition_joins TO on;
+SELECT same_results('SELECT count(*), sum(i.id) FROM items i JOIN items j ON (i.id = j.category) WHERE i.doc < {text} AND j.doc > {text}');
+same_results
+(28,75)
+(1 row)
+RESET citus.enable_single_hash_repartition_joins;
+RESET citus.enable_repartition_joins;
+CREATE TABLE copies (id int, doc text);
+SELECT create_distributed_table('copies', 'id', colocate_with => 'items');
+create_distributed_table
+
+(1 row)
+SELECT explain_shard_queries('INSERT INTO copies SELECT id + 1000, doc FROM items WHERE doc < {text}');
+explain_shard_queries
+INSERT/SELECT method: repartition
+Query: SELECT (id OPERATOR(pg_catalog.+) 1000) AS id, doc FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) '...'::text)
+Filter: (items.doc < '...'::text)
+(3 rows)
+BEGIN;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SELECT explain_shard_queries('INSERT INTO copies SELECT id + 2000, doc FROM items ORDER BY pos <-> {cube} LIMIT 3');
+explain_shard_queries
+INSERT/SELECT method: pull to coordinator
+Query: SELECT (id OPERATOR(pg_catalog.+) 2000) AS id, doc, (pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) AS worker_column_3 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) LIMIT '3'::bigint
+Order By: (items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube)
+(3 rows)
+COMMIT;
+SELECT explain_shard_queries('MERGE INTO copies USING (SELECT id + 3000 AS id, doc FROM items WHERE doc < {text}) s ON (copies.id = s.id) WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.doc)');
+explain_shard_queries
+MERGE INTO copies method: repartition
+Query: SELECT (id OPERATOR(pg_catalog.+) 3000) AS id, doc FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) '...'::text)
+Filter: (items.doc < '...'::text)
+(3 rows)
+INSERT INTO copies SELECT id, doc FROM items WHERE doc < :'large_text';
+INSERT INTO copies SELECT id + 1000, doc FROM items WHERE doc < :'large_text';
+INSERT INTO copies SELECT id + 2000, doc FROM items ORDER BY pos <-> :'large_cube' LIMIT 3;
+MERGE INTO copies USING (SELECT id + 3000 AS id, doc FROM items WHERE doc < :'large_text') s ON (copies.id = s.id)
+WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.doc);
+SELECT id / 1000 AS part, count(*), sum(id) FROM copies GROUP BY 1 ORDER BY 1;
+part|count|sum
+0|50|2108
+1|50|52108
+2|3|6123
+3|50|152108
+(4 rows)
+UPDATE copies SET doc = 'x' WHERE doc < :'large_text';
+DELETE FROM copies WHERE doc < :'large_text' OR doc = 'x';
+SELECT count(*) FROM copies;
+count
+1
+(1 row)
+-- we do not send the conditions of policies to the shards, so their constants do not need a parameter
+CREATE USER large_constant_user;
+GRANT USAGE ON SCHEMA large_constant_parameters TO large_constant_user;
+GRANT SELECT ON items, constants TO large_constant_user;
+CREATE POLICY near_items ON items FOR SELECT TO large_constant_user USING (pos <-> :'large_cube' < 50);
+ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+SET ROLE large_constant_user;
+SELECT count(*), sum(id) FROM items;
+count|sum
+10|415
+(1 row)
+SELECT count(*), sum(id) FROM items WHERE doc < :'large_text';
+count|sum
+7|292
+(1 row)
+SELECT count(*), sum(id) FROM (SELECT DISTINCT id FROM items) i;
+count|sum
+10|415
+(1 row)
+SELECT explain_shard_queries('SELECT count(*) FROM items WHERE doc < {text}');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM large_constant_parameters.items_1695000 items WHERE (doc OPERATOR(pg_catalog.<) $1)
+Filter: ((items.doc < '...'::text) AND ((items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) < '50'::double precision))
+(2 rows)
+SELECT explain_shard_queries('SELECT count(*) FROM (SELECT DISTINCT id FROM items WHERE doc < {text}) i');
+explain_shard_queries
+Query: SELECT count(*) AS count FROM (SELECT FROM (SELECT DISTINCT items.id FROM large_constant_parameters.items_1695000 items WHERE (items.doc OPERATOR(pg_catalog.<) $1)) i) worker_subquery
+Filter: ((items.doc < '...'::text) AND ((items.pos OPERATOR(large_constant_parameters.<->) '...'::large_constant_parameters.cube) < '50'::double precision))
+(2 rows)
+RESET ROLE;
+-- local execution on a worker
+\c - - - :worker_1_port
+SET search_path TO large_constant_parameters;
+BEGIN;
+SET LOCAL citus.log_local_commands TO on;
+SELECT id FROM items ORDER BY pos <-> :'large_cube' LIMIT 3;
+NOTICE:  executing the command locally: SELECT id, (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695000 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) LIMIT '3'::bigint
+NOTICE:  executing the command locally: SELECT id, (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) AS worker_column_2 FROM large_constant_parameters.items_1695002 items WHERE true ORDER BY (pos OPERATOR(large_constant_parameters.<->) $1::large_constant_parameters.cube) LIMIT '3'::bigint
+id
+41
+42
+40
+(3 rows)
+SET LOCAL citus.log_local_commands TO off;
+SELECT count(*), sum(id) FROM items WHERE (id = 1 AND pos <-> :'large_cube' < 500) OR (id = 2 AND doc < :'large_text') OR id > 90;
+count|sum
+11|956
+(1 row)
+-- shards on this node use the same rounded numbers as shards on other nodes
+SET LOCAL extra_float_digits TO 1;
+SELECT array_agg(i / 7::float8) AS large_floats FROM generate_series(1, 200) i \gset
+SELECT count(*) FROM items WHERE id / 7::float8 = ANY (:'large_floats');
+count
+100
+(1 row)
+SET LOCAL extra_float_digits TO 0;
+SELECT count(*) FROM items WHERE id / 7::float8 = ANY (:'large_floats');
+count
+14
+(1 row)
+SET LOCAL citus.enable_parameters_for_large_constants TO off;
+SELECT count(*) FROM items WHERE id / 7::float8 = ANY (:'large_floats');
+count
+14
+(1 row)
+COMMIT;
+\c - - - :master_port
+SET client_min_messages TO WARNING;
+DROP SCHEMA large_constant_parameters CASCADE;
+DROP USER large_constant_user;

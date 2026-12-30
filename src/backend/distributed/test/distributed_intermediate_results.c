@@ -54,7 +54,8 @@ partition_task_list_results(PG_FUNCTION_ARGS)
 	Query *parsedQuery = ParseQueryString(queryString, NULL, 0);
 	PlannedStmt *queryPlan = pg_plan_query(parsedQuery,
 										   queryString,
-										   CURSOR_OPT_PARALLEL_OK,
+										   CURSOR_OPT_PARALLEL_OK |
+										   CURSOR_OPT_TASKS_WITHOUT_PARAMETERS,
 										   NULL);
 	if (!IsCitusCustomScan(queryPlan->planTree))
 	{
@@ -125,7 +126,8 @@ redistribute_task_list_results(PG_FUNCTION_ARGS)
 	Query *parsedQuery = ParseQueryString(queryString, NULL, 0);
 	PlannedStmt *queryPlan = pg_plan_query(parsedQuery,
 										   queryString,
-										   CURSOR_OPT_PARALLEL_OK,
+										   CURSOR_OPT_PARALLEL_OK |
+										   CURSOR_OPT_TASKS_WITHOUT_PARAMETERS,
 										   NULL);
 	if (!IsCitusCustomScan(queryPlan->planTree))
 	{

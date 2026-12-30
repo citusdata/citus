@@ -156,6 +156,14 @@ typedef struct Job
 	uint32 colocationId; /* common colocation group ID of the relations */
 
 	/*
+	 * Constants of jobQuery to which the query strings of the tasks refer as
+	 * parameters $1, $2, and so on, and the same constants as text. See
+	 * large_constant_parameters.c.
+	 */
+	List *largeConstantList;
+	List *largeConstantTextList;
+
+	/*
 	 * Cached copy of jobQuery with Param nodes ($1, $2, ...) still intact,
 	 * used for prepared statement caching. Populated lazily on first
 	 * execution and reused across subsequent executions to avoid a
@@ -671,6 +679,7 @@ extern List * QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 									   relationRestrictionContext,
 									   List *prunedRelationShardList, TaskType taskType,
 									   bool modifyRequiresCoordinatorEvaluation,
+									   List *largeConstantList,
 									   DeferredErrorMessage **planningError);
 
 extern bool ModifyLocalTableJob(Job *job);

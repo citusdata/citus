@@ -66,6 +66,7 @@
 #include "distributed/coordinator_protocol.h"
 #include "distributed/deparse_shard_query.h"
 #include "distributed/intermediate_results.h"
+#include "distributed/large_constant_parameters.h"
 #include "distributed/listutils.h"
 #include "distributed/log_utils.h"
 #include "distributed/metadata_cache.h"
@@ -187,6 +188,7 @@ static Task * QueryPushdownTaskCreate(Query *originalQuery, int shardIndex,
 									  TaskType taskType,
 									  bool modifyRequiresCoordinatorEvaluation,
 									  bool updateQualsForOuterJoin,
+									  List *largeConstantList,
 									  DeferredErrorMessage **planningError);
 static List * SqlTaskList(Job *job);
 static void PruneOrClausesForTaskFragments(Query *taskQuery,
@@ -2173,6 +2175,11 @@ BuildJobTreeTaskList(Job *jobTree, PlannerRestrictionContext *plannerRestriction
 		List *sqlTaskList = NIL;
 		ListCell *assignedSqlTaskCell = NULL;
 
+		if (!plannerRestrictionContext->tasksMustNotHaveParameters)
+		{
+			SetLargeConstants(job);
+		}
+
 		/* create sql tasks for the job, and prune redundant data fetch tasks */
 		if (job->subqueryPushdown)
 		{
@@ -2187,7 +2194,7 @@ BuildJobTreeTaskList(Job *jobTree, PlannerRestrictionContext *plannerRestriction
 												   plannerRestrictionContext->
 												   relationRestrictionContext,
 												   prunedRelationShardList, READ_TASK,
-												   false,
+												   false, job->largeConstantList,
 												   &deferredErrorMessage);
 			if (deferredErrorMessage != NULL)
 			{
@@ -2223,8 +2230,12 @@ BuildJobTreeTaskList(Job *jobTree, PlannerRestrictionContext *plannerRestriction
 		{
 			Task *assignedSqlTask = (Task *) lfirst(assignedSqlTaskCell);
 
-			/* we don't support parameters in the physical planner */
-			if (assignedSqlTask->taskType == READ_TASK)
+			/*
+			 * We don't support parameters in the physical planner, except for
+			 * large constants. In that case, we already set the field when we
+			 * deparsed the query of the task.
+			 */
+			if (assignedSqlTask->taskType == READ_TASK && job->largeConstantList == NIL)
 			{
 				assignedSqlTask->parametersInQueryStringResolved =
 					job->parametersInJobQueryResolved;
@@ -2264,13 +2275,14 @@ BuildJobTreeTaskList(Job *jobTree, PlannerRestrictionContext *plannerRestriction
  * pushdown job. For this, it is being checked whether the query is router
  * plannable per target shard interval. For those router plannable worker
  * queries, we create a SQL task and append the task to the task list that is going
- * to be executed.
+ * to be executed. The query strings of the tasks refer to the constants in
+ * largeConstantList as parameters.
  */
 List *
 QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 						 RelationRestrictionContext *relationRestrictionContext,
 						 List *prunedRelationShardList, TaskType taskType, bool
-						 modifyRequiresCoordinatorEvaluation,
+						 modifyRequiresCoordinatorEvaluation, List *largeConstantList,
 						 DeferredErrorMessage **planningError)
 {
 	List *sqlTaskList = NIL;
@@ -2444,6 +2456,7 @@ QueryPushdownSqlTaskList(Query *query, uint64 jobId,
 													 taskType,
 													 modifyRequiresCoordinatorEvaluation,
 													 updateQualsForOuterJoin,
+													 largeConstantList,
 													 planningError);
 		if (*planningError != NULL)
 		{
@@ -2651,7 +2664,7 @@ static Task *
 QueryPushdownTaskCreate(Query *originalQuery, int shardIndex,
 						RelationRestrictionContext *restrictionContext, uint32 taskId,
 						TaskType taskType, bool modifyRequiresCoordinatorEvaluation,
-						bool updateQualsForOuterJoin,
+						bool updateQualsForOuterJoin, List *largeConstantList,
 						DeferredErrorMessage **planningError)
 {
 	Query *taskQuery = copyObject(originalQuery);
@@ -2776,10 +2789,16 @@ QueryPushdownTaskCreate(Query *originalQuery, int shardIndex,
 	if ((taskType == MODIFY_TASK && !modifyRequiresCoordinatorEvaluation) ||
 		taskType == READ_TASK)
 	{
-		pg_get_query_def(taskQuery, queryString);
+		bool hasParameters = DeparseQueryWithParameters(taskQuery, largeConstantList,
+														queryString);
 		ereport(DEBUG4, (errmsg("distributed statement: %s",
 								queryString->data)));
 		SetTaskQueryString(subqueryTask, queryString->data);
+
+		if (largeConstantList != NIL)
+		{
+			subqueryTask->parametersInQueryStringResolved = !hasParameters;
+		}
 	}
 
 	subqueryTask->dependentTaskList = NULL;
@@ -2961,10 +2980,13 @@ SqlTaskList(Job *job)
 
 		/* transform the updated task query to a SQL query string */
 		StringInfo sqlQueryString = makeStringInfo();
-		pg_get_query_def(taskQuery, sqlQueryString);
+		bool hasParameters = DeparseQueryWithParameters(taskQuery,
+														job->largeConstantList,
+														sqlQueryString);
 
 		Task *sqlTask = CreateBasicTask(jobId, taskIdIndex, READ_TASK,
 										sqlQueryString->data);
+		sqlTask->parametersInQueryStringResolved = !hasParameters;
 		sqlTask->dependentTaskList = dataFetchTaskList;
 		sqlTask->relationShardList = BuildRelationShardList(fragmentRangeTableList,
 															fragmentCombination);

@@ -157,6 +157,7 @@
 #include "distributed/distributed_execution_locks.h"
 #include "distributed/executor_util.h"
 #include "distributed/intermediate_result_pruning.h"
+#include "distributed/large_constant_parameters.h"
 #include "distributed/listutils.h"
 #include "distributed/local_executor.h"
 #include "distributed/multi_executor.h"
@@ -214,6 +215,14 @@ typedef struct DistributedExecution
 
 	/* Parameters for parameterized plans. Can be NULL. */
 	ParamListInfo paramListInfo;
+
+	/*
+	 * The types and values of these parameters in the form in which we send
+	 * them to other nodes. For large constants, we set them at the start. For
+	 * other parameters, they are NULL until we send the first query.
+	 */
+	Oid *parameterTypes;
+	const char **parameterValues;
 
 	/* list of workers involved in the execution */
 	List *workerList;
@@ -829,7 +838,6 @@ AdaptiveExecutorStart(CitusScanState *scanState)
 {
 	DistributedPlan *distributedPlan = scanState->distributedPlan;
 	EState *executorState = ScanStateGetExecutorState(scanState);
-	ParamListInfo paramListInfo = executorState->es_param_list_info;
 	bool randomAccess = true;
 	bool interTransactions = false;
 	int targetPoolSize = MaxAdaptiveExecutorPoolSize;
@@ -845,6 +853,9 @@ AdaptiveExecutorStart(CitusScanState *scanState)
 														"AdaptiveExecutor",
 														ALLOCSET_DEFAULT_SIZES);
 	MemoryContext oldContext = MemoryContextSwitchTo(memoryContext);
+
+	ParamListInfo paramListInfo =
+		ParamListInfoForTasks(job, executorState->es_param_list_info);
 
 	TupleDesc tupleDescriptor = ScanStateGetTupleDescriptor(scanState);
 	TupleDestination *defaultTupleDest = NULL;
@@ -926,9 +937,10 @@ AdaptiveExecutorStart(CitusScanState *scanState)
 	 * In some rare cases, we have prepared statements that pass a parameter
 	 * and never used in the query, mark such parameters' type as Invalid(0),
 	 * which will be used later in ExtractParametersFromParamList() to map them
-	 * to a generic datatype. Skip for dynamic parameters.
+	 * to a generic datatype. Skip for dynamic parameters, and for large
+	 * constants, since they are not parameters in the job query.
 	 */
-	if (paramListInfo && !paramListInfo->paramFetch)
+	if (paramListInfo && !paramListInfo->paramFetch && job->largeConstantList == NIL)
 	{
 		/*
 		 * A cached statement is deparsed from the saved template, which still
@@ -959,6 +971,12 @@ AdaptiveExecutorStart(CitusScanState *scanState)
 		jobIdList,
 		localExecutionSupported,
 		distributedPlan->useSortedMerge);
+
+	if (job->largeConstantList != NIL)
+	{
+		ExtractLargeConstantsForRemoteExecution(job, &execution->parameterTypes,
+												&execution->parameterValues);
+	}
 
 	/* compute batch size from GUC or work_mem */
 	execution->maxBatchSize = CalculateMaxBatchSize(tupleDescriptor);
@@ -1241,9 +1259,12 @@ static void
 RunLocalExecution(CitusScanState *scanState, DistributedExecution *execution)
 {
 	EState *estate = ScanStateGetExecutorState(scanState);
+	ParamListInfo paramListInfo =
+		ParamListInfoForLocalTasks(scanState->distributedPlan->workerJob,
+								   estate->es_param_list_info);
 	bool isUtilityCommand = false;
 	uint64 rowsProcessed = ExecuteLocalTaskListExtended(execution->localTaskList,
-														estate->es_param_list_info,
+														paramListInfo,
 														scanState->distributedPlan,
 														execution->defaultTupleDest,
 														isUtilityCommand);
@@ -4301,16 +4322,21 @@ SendNextQuery(TaskPlacementExecution *placementExecution,
 	if (paramListInfo != NULL && !task->parametersInQueryStringResolved)
 	{
 		int parameterCount = paramListInfo->numParams;
-		Oid *parameterTypes = NULL;
-		const char **parameterValues = NULL;
 
-		/* force evaluation of bound params */
-		paramListInfo = copyParamList(paramListInfo);
+		/* all tasks have the same parameters, so convert them only once */
+		if (execution->parameterValues == NULL)
+		{
+			/* force evaluation of bound params */
+			paramListInfo = copyParamList(paramListInfo);
 
-		ExtractParametersForRemoteExecution(paramListInfo, &parameterTypes,
-											&parameterValues);
+			ExtractParametersForRemoteExecution(paramListInfo,
+												&execution->parameterTypes,
+												&execution->parameterValues);
+		}
+
 		querySent = SendRemoteCommandParams(connection, queryString, parameterCount,
-											parameterTypes, parameterValues,
+											execution->parameterTypes,
+											execution->parameterValues,
 											binaryResults);
 	}
 	else
