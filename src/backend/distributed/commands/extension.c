@@ -495,9 +495,10 @@ ShouldMarkObjectsOnCitusUpdate(AlterExtensionStmt *stmt)
 
 
 /*
- * IsAtOrAboveObjectMarkingCutoff checks for SQL version 13.1-1 or later.
- * Database propagation was the last addition. Advance the cutoff when a new
- * object type needs marking on upgrade. Unknown labels keep the old behavior.
+ * IsAtOrAboveObjectMarkingCutoff checks for SQL version 12.1-1 or later.
+ * 12.1 was the last release to extend what the upgrade scan can mark. Advance
+ * the cutoff when a new object type needs marking on upgrade. Unknown labels
+ * keep the old behavior.
  */
 static bool
 IsAtOrAboveObjectMarkingCutoff(const char *version)
@@ -511,9 +512,9 @@ IsAtOrAboveObjectMarkingCutoff(const char *version)
 		return false;
 	}
 
-	if (major != 13)
+	if (major != 12)
 	{
-		return major > 13;
+		return major > 12;
 	}
 	if (minor != 1)
 	{

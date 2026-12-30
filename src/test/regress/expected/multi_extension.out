@@ -1408,6 +1408,32 @@ SELECT * FROM multi_extension.print_extension_changes();
                  | function citus_schema_move(regnamespace,text,integer,citus.shard_transfer_mode) void
 (5 rows)
 
+-- An update from before 12.1 to the available version still marks this local view.
+BEGIN;
+SET LOCAL citus.enable_metadata_sync TO off;
+CREATE VIEW multi_extension.marking_probe AS SELECT 1 AS n;
+SET LOCAL citus.enable_metadata_sync TO on;
+PREPARE check_upgrade_mark AS
+  SELECT installed_version = default_version AS at_default,
+         EXISTS (SELECT FROM pg_dist_object WHERE (classid, objid, objsubid) =
+                 ('pg_class'::regclass, 'multi_extension.marking_probe'::regclass, 0)) AS marked
+  FROM pg_available_extensions WHERE name = 'citus';
+ALTER EXTENSION citus UPDATE TO '12.0-1';
+EXECUTE check_upgrade_mark;
+ at_default | marked
+---------------------------------------------------------------------
+ f          | f
+(1 row)
+
+ALTER EXTENSION citus UPDATE;
+EXECUTE check_upgrade_mark;
+ at_default | marked
+---------------------------------------------------------------------
+ t          | t
+(1 row)
+
+DEALLOCATE check_upgrade_mark;
+ROLLBACK;
 DROP TABLE multi_extension.prev_objects, multi_extension.extension_diff;
 -- show running version
 SHOW citus.version;
