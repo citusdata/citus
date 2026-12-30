@@ -42,6 +42,7 @@
 #include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/snapmgr.h"
 
 #include "pg_version_constants.h"
@@ -1019,13 +1020,15 @@ FetchRemoteExplainFromWorkers(Task *task, ExplainState *es, ParamListInfo params
 		ExecuteCriticalRemoteCommand(connection, "SAVEPOINT citus_explain_savepoint");
 
 		/* run explain query */
-		int numParams = params ? params->numParams : 0;
+		int numParams = 0;
 		Oid *paramTypes = NULL;
 		const char **paramValues = NULL;
 		PGresult *queryResult = NULL;
 
-		if (params)
+		/* the query string contains the values if the parameters are resolved */
+		if (!task->parametersInQueryStringResolved && params)
 		{
+			numParams = params->numParams;
 			ExtractParametersFromParamList(params, &paramTypes, &paramValues, false);
 		}
 
@@ -1442,9 +1445,13 @@ worker_save_query_explain_analyze(PG_FUNCTION_ARGS)
 		bufusage_start = pgBufferUsage;
 	}
 
+	/* use the values of parameters, if the planner does so without EXPLAIN ANALYZE */
+	ParamListInfo planParams =
+		plan_cache_mode == PLAN_CACHE_MODE_FORCE_GENERIC_PLAN ? NULL : boundParams;
+
 	INSTR_TIME_SET_CURRENT(planStart);
 
-	PlannedStmt *plan = pg_plan_query(query, NULL, CURSOR_OPT_PARALLEL_OK, NULL);
+	PlannedStmt *plan = pg_plan_query(query, NULL, CURSOR_OPT_PARALLEL_OK, planParams);
 
 	INSTR_TIME_SET_CURRENT(planDuration);
 	INSTR_TIME_SUBTRACT(planDuration, planStart);
