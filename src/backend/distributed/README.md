@@ -2003,9 +2003,9 @@ WHERE
 (1 row)
 ```
 
-When `ALTER EXTENSION citus UPDATE` changes the installed version to the `default_version` in `citus.control`, Citus can scan existing objects to populate `pg_dist_object`. Citus skips this scan if the starting SQL version is `13.1-1` or later. Citus 13.1 added database propagation, and no later release has added an object type that needs this scan. Unrecognized starting versions remain eligible for marking.
+When `ALTER EXTENSION citus UPDATE` changes the installed version to the `default_version` in `citus.control`, Citus can scan existing objects to populate `pg_dist_object`. Citus skips this scan if the starting SQL version is `12.1-1` or later. No release after 12.1 has extended what this scan can mark. Citus 13.1 added database propagation, but this scan never finds a database that is missing from `pg_dist_object`. Unrecognized starting versions remain eligible for marking.
 
-An explicit `UPDATE TO` an intermediate version still runs its SQL scripts without marking objects. If that step reaches `13.1-1` or later, a subsequent update to the default also skips the scan. These updates do not repair missing `pg_dist_object` entries.
+An explicit `UPDATE TO` an intermediate version still runs its SQL scripts without marking objects. If that step reaches `12.1-1` or later, a subsequent update to the default also skips the scan. These updates do not repair missing `pg_dist_object` entries.
 
 ### How Are `pg_dist_object` and `pg_depend` Related?
 
