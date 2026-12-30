@@ -4511,12 +4511,7 @@ fi
 { $as_echo "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_curl_curl_global_init" >&5
 $as_echo "$ac_cv_lib_curl_curl_global_init" >&6; }
 if test "x$ac_cv_lib_curl_curl_global_init" = xyes; then :
-  cat >>confdefs.h <<_ACEOF
-#define HAVE_LIBCURL 1
-_ACEOF
-
   LIBS="-lcurl $LIBS"
-
 else
   as_fn_error $? "libcurl not found
 If you have libcurl already installed, see config.log for details on the

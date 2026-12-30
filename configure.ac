@@ -64,11 +64,13 @@ fi
 
 # check we're building against a supported version of PostgreSQL
 citusac_pg_config_version=$($PG_CONFIG --version 2>/dev/null)
-version_num=$(echo "$citusac_pg_config_version"|
-              $SED -e 's/^PostgreSQL \([[0-9]]*\)\(\.[[0-9]]*\)\{0,1\}\(.*\)$/\1\2/')
+# Extract major@<:@.minor@:>@ from "PostgreSQL X@<:@.Y@:>@ ..."
+version_num=$(printf '%s\n' "$citusac_pg_config_version" \
+  | $SED -nE 's/^PostgreSQL@<:@@<:@:space:@:>@@:>@+([[0-9]]+(\.[[0-9]]+)?).*/\1/p')
 
-# if PostgreSQL version starts with two digits, the major version is those digits
-version_num=$(echo "$version_num"| $SED -e 's/^\([[0-9]]\{2\}\)\(.*\)$/\1/')
+# If it starts with two digits (10+), keep only the major.
+version_num=$(printf '%s\n' "$version_num" \
+  | $SED -E 's/^([[0-9]]{2}).*$/\1/')
 
 if test -z "$version_num"; then
   AC_MSG_ERROR([Could not detect PostgreSQL version from pg_config.])
@@ -80,7 +82,7 @@ AC_SUBST(with_pg_version_check)
 
 if test "$with_pg_version_check" = no; then
     AC_MSG_NOTICE([building against PostgreSQL $version_num (skipped compatibility check)])
-elif test "$version_num" != '16' -a  "$version_num" != '17' -a  "$version_num" != '18'; then
+elif test "$version_num" != '16' -a  "$version_num" != '17' -a "$version_num" != '18'; then
    AC_MSG_ERROR([Citus is not compatible with the detected PostgreSQL version ${version_num}.])
 else
    AC_MSG_NOTICE([building against PostgreSQL $version_num])
@@ -203,7 +205,7 @@ PGAC_ARG_BOOL(with, libcurl, yes,
               [AC_DEFINE([HAVE_CITUS_LIBCURL], 1, [Define to 1 to build with libcurl support. (--with-libcurl)])])
 
 if test "$with_libcurl" = yes; then
-  AC_CHECK_LIB(curl, curl_global_init, [],
+  AC_CHECK_LIB(curl, curl_global_init, [LIBS="-lcurl $LIBS"],
               [AC_MSG_ERROR([libcurl not found
 If you have libcurl already installed, see config.log for details on the
 failure. It is possible the compiler isn't looking in the proper directory.
