@@ -28,7 +28,7 @@ copy-decoder-files-to-build-dir:
 build-cdc-decoders:
 	$(foreach base_decoder,$(cdc_base_decoders),$(MAKE) DECODER=$(base_decoder) build-cdc-decoder;)
 
-install-cdc-decoders:
+install-cdc-decoders: build-cdc-decoders
 	$(foreach base_decoder,$(cdc_base_decoders),$(MAKE) DECODER=$(base_decoder) -C build-cdc-$(base_decoder) install;)
 
 clean-cdc-decoders:
