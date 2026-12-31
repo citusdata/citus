@@ -2091,7 +2091,7 @@ RouterJob(Query *originalQuery, PlannerRestrictionContext *plannerRestrictionCon
 												 prunedShardIntervalListList,
 												 MODIFY_TASK,
 												 requiresCoordinatorEvaluation,
-												 planningError);
+												 NIL, planningError);
 		if (*planningError)
 		{
 			return NULL;

@@ -1050,6 +1050,13 @@ deallocate insert_query;
 PREPARE update_query AS UPDATE simple SET name=$1 WHERE name=$2;
 EXPLAIN :default_explain_flags EXECUTE update_query('x', 'y');
 EXPLAIN :default_analyze_flags EXECUTE update_query('x', 'y');
+
+-- workers do not use the values of the parameters in this case
+BEGIN;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL plan_cache_mode TO force_generic_plan;
+EXPLAIN :default_analyze_flags EXECUTE update_query('x', 'y');
+ROLLBACK;
 deallocate update_query;
 
 -- prepared deletes
@@ -1166,6 +1173,10 @@ EXPLAIN :default_analyze_flags EXECUTE q1('(1)');
 PREPARE q2(int_wrapper_type) AS WITH a AS (UPDATE tbl SET b = $1 WHERE a = 1 RETURNING *) SELECT * FROM a;
 EXPLAIN (COSTS false) EXECUTE q2('(1)');
 EXPLAIN :default_analyze_flags EXECUTE q2('(1)');
+
+PREPARE q3(int_wrapper_type) AS SELECT * FROM tbl WHERE b = $1;
+EXPLAIN (COSTS false) EXECUTE q3('(1)');
+EXPLAIN :default_analyze_flags EXECUTE q3('(1)');
 
 -- EXPLAIN ANALYZE shouldn't execute SubPlans twice (bug #4212)
 SET search_path TO multi_explain;

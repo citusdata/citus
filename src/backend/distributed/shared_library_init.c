@@ -72,6 +72,7 @@
 #include "distributed/distributed_planner.h"
 #include "distributed/errormessage.h"
 #include "distributed/intermediate_result_pruning.h"
+#include "distributed/large_constant_parameters.h"
 #include "distributed/local_distributed_join_planner.h"
 #include "distributed/local_executor.h"
 #include "distributed/local_multi_copy.h"
@@ -1616,6 +1617,22 @@ RegisterCitusConfigVariables(void)
 		PGC_USERSET,
 		GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 		WarnIfDeprecatedPseudoconstantQualsGucIsSet, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		"citus.enable_parameters_for_large_constants",
+		gettext_noop("Enables sending large constants to shards as query "
+					 "parameters."),
+		gettext_noop("When a SELECT query on multiple shards contains a large "
+					 "constant, such as the embedding in a vector search, every "
+					 "shard otherwise receives the full text of the constant, as "
+					 "often as the query mentions it. With this enabled, the "
+					 "query strings refer to constants of at least 1kB as "
+					 "parameters, and every shard receives their values once."),
+		&EnableParametersForLargeConstants,
+		true,
+		PGC_USERSET,
+		GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+		NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
 		"citus.enable_prepared_statement_caching",

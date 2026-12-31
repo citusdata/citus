@@ -28,6 +28,12 @@
 
 #define CURSOR_OPT_FORCE_DISTRIBUTED 0x080000
 
+/*
+ * To be set if the query strings of the tasks become part of other queries, in
+ * which the parameters of the tasks would be unknown.
+ */
+#define CURSOR_OPT_TASKS_WITHOUT_PARAMETERS 0x100000
+
 
 /* level of planner calls */
 extern int PlannerLevel;
@@ -141,6 +147,9 @@ typedef struct PlannerRestrictionContext
 	 */
 	FastPathRestrictionContext *fastPathRestrictionContext;
 	MemoryContext memoryContext;
+
+	/* set for queries that are planned with CURSOR_OPT_TASKS_WITHOUT_PARAMETERS */
+	bool tasksMustNotHaveParameters;
 
 #if PG_VERSION_NUM >= PG_VERSION_18
 

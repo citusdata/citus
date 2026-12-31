@@ -42,6 +42,7 @@
 #include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/snapmgr.h"
 
 #include "pg_version_constants.h"
@@ -62,6 +63,7 @@
 #include "distributed/insert_select_executor.h"
 #include "distributed/insert_select_planner.h"
 #include "distributed/jsonbutils.h"
+#include "distributed/large_constant_parameters.h"
 #include "distributed/listutils.h"
 #include "distributed/merge_planner.h"
 #include "distributed/multi_executor.h"
@@ -204,10 +206,11 @@ static void ExplainJob(CitusScanState *scanState, Job *job, ExplainState *es,
 static void ExplainMapMergeJob(MapMergeJob *mapMergeJob, ExplainState *es);
 static void ExplainTaskList(CitusScanState *scanState, List *taskList, ExplainState *es,
 							ParamListInfo params);
-static RemoteExplainPlan * RemoteExplain(Task *task, ExplainState *es, ParamListInfo
-										 params);
+static RemoteExplainPlan * RemoteExplain(Job *job, Task *task, ExplainState *es,
+										 ParamListInfo params);
 static RemoteExplainPlan * GetSavedRemoteExplain(Task *task, ExplainState *es);
-static RemoteExplainPlan * FetchRemoteExplainFromWorkers(Task *task, ExplainState *es,
+static RemoteExplainPlan * FetchRemoteExplainFromWorkers(Job *job, Task *task,
+														 ExplainState *es,
 														 ParamListInfo params);
 static void ExplainTask(CitusScanState *scanState, Task *task, int placementIndex,
 						List *explainOutputList,
@@ -355,7 +358,8 @@ NonPushableInsertSelectExplainScan(CustomScanState *node, List *ancestors,
 
 	ExplainOpenGroup("Select Query", "Select Query", false, es);
 
-	/* explain the inner SELECT query */
+	/* explain the inner SELECT query, with the options that we use to execute it */
+	int cursorOptions = CURSOR_OPT_TASKS_WITHOUT_PARAMETERS;
 	IntoClause *into = NULL;
 	ParamListInfo params = NULL;
 
@@ -365,7 +369,7 @@ NonPushableInsertSelectExplainScan(CustomScanState *node, List *ancestors,
 	 */
 	char *queryString = pstrdup("");
 
-	ExplainOneQuery(queryCopy, 0, into, es, queryString, params, NULL);
+	ExplainOneQuery(queryCopy, cursorOptions, into, es, queryString, params, NULL);
 
 	ExplainCloseGroup("Select Query", "Select Query", false, es);
 }
@@ -417,7 +421,8 @@ NonPushableMergeCommandExplainScan(CustomScanState *node, List *ancestors,
 
 	ExplainOpenGroup("Source Query", "Source Query", false, es);
 
-	/* explain the MERGE source query */
+	/* explain the MERGE source query, with the options that we use to execute it */
+	int cursorOptions = CURSOR_OPT_TASKS_WITHOUT_PARAMETERS;
 	IntoClause *into = NULL;
 	ParamListInfo params = NULL;
 
@@ -426,7 +431,7 @@ NonPushableMergeCommandExplainScan(CustomScanState *node, List *ancestors,
 	 * string, which is valid according to postgres.
 	 */
 	char *queryString = pstrdup("");
-	ExplainOneQuery(sourceQueryCopy, 0, into, es, queryString, params, NULL);
+	ExplainOneQuery(sourceQueryCopy, cursorOptions, into, es, queryString, params, NULL);
 
 	ExplainCloseGroup("Source Query", "Source Query", false, es);
 }
@@ -872,6 +877,7 @@ static void
 ExplainTaskList(CitusScanState *scanState, List *taskList, ExplainState *es,
 				ParamListInfo params)
 {
+	Job *job = scanState->distributedPlan->workerJob;
 	List *remoteExplainList = NIL;
 
 	/* if tasks are executed, we sort them by time; unless we are on a test env */
@@ -889,7 +895,7 @@ ExplainTaskList(CitusScanState *scanState, List *taskList, ExplainState *es,
 	Task *task = NULL;
 	foreach_declared_ptr(task, taskList)
 	{
-		RemoteExplainPlan *remoteExplain = RemoteExplain(task, es, params);
+		RemoteExplainPlan *remoteExplain = RemoteExplain(job, task, es, params);
 		remoteExplainList = lappend(remoteExplainList, remoteExplain);
 
 		if (!ExplainAllTasks)
@@ -908,10 +914,10 @@ ExplainTaskList(CitusScanState *scanState, List *taskList, ExplainState *es,
 
 
 /*
- * RemoteExplain fetches the remote EXPLAIN output for a single task.
+ * RemoteExplain fetches the remote EXPLAIN output for a single task of a job.
  */
 static RemoteExplainPlan *
-RemoteExplain(Task *task, ExplainState *es, ParamListInfo params)
+RemoteExplain(Job *job, Task *task, ExplainState *es, ParamListInfo params)
 {
 	/*
 	 * For EXPLAIN EXECUTE we still use the old method, so task->fetchedExplainAnalyzePlan
@@ -925,7 +931,7 @@ RemoteExplain(Task *task, ExplainState *es, ParamListInfo params)
 	}
 	else
 	{
-		return FetchRemoteExplainFromWorkers(task, es, params);
+		return FetchRemoteExplainFromWorkers(job, task, es, params);
 	}
 }
 
@@ -967,11 +973,12 @@ GetSavedRemoteExplain(Task *task, ExplainState *es)
 
 /*
  * FetchRemoteExplainFromWorkers fetches the remote EXPLAIN output for a single
- * task by querying it from worker nodes. It tries each shard placement until
- * one succeeds or all failed.
+ * task of a job by querying it from worker nodes. It tries each shard placement
+ * until one succeeds or all failed.
  */
 static RemoteExplainPlan *
-FetchRemoteExplainFromWorkers(Task *task, ExplainState *es, ParamListInfo params)
+FetchRemoteExplainFromWorkers(Job *job, Task *task, ExplainState *es,
+							  ParamListInfo params)
 {
 	List *taskPlacementList = task->taskPlacementList;
 	int placementCount = list_length(taskPlacementList);
@@ -1019,13 +1026,20 @@ FetchRemoteExplainFromWorkers(Task *task, ExplainState *es, ParamListInfo params
 		ExecuteCriticalRemoteCommand(connection, "SAVEPOINT citus_explain_savepoint");
 
 		/* run explain query */
-		int numParams = params ? params->numParams : 0;
+		int numParams = 0;
 		Oid *paramTypes = NULL;
 		const char **paramValues = NULL;
 		PGresult *queryResult = NULL;
 
-		if (params)
+		/* the query string contains the values if the parameters are resolved */
+		if (!task->parametersInQueryStringResolved && job->largeConstantList != NIL)
 		{
+			numParams = list_length(job->largeConstantList);
+			ExtractLargeConstantsForRemoteExecution(job, &paramTypes, &paramValues);
+		}
+		else if (!task->parametersInQueryStringResolved && params)
+		{
+			numParams = params->numParams;
 			ExtractParametersFromParamList(params, &paramTypes, &paramValues, false);
 		}
 
@@ -1442,9 +1456,13 @@ worker_save_query_explain_analyze(PG_FUNCTION_ARGS)
 		bufusage_start = pgBufferUsage;
 	}
 
+	/* use the values of parameters, if the planner does so without EXPLAIN ANALYZE */
+	ParamListInfo planParams =
+		plan_cache_mode == PLAN_CACHE_MODE_FORCE_GENERIC_PLAN ? NULL : boundParams;
+
 	INSTR_TIME_SET_CURRENT(planStart);
 
-	PlannedStmt *plan = pg_plan_query(query, NULL, CURSOR_OPT_PARALLEL_OK, NULL);
+	PlannedStmt *plan = pg_plan_query(query, NULL, CURSOR_OPT_PARALLEL_OK, planParams);
 
 	INSTR_TIME_SET_CURRENT(planDuration);
 	INSTR_TIME_SUBTRACT(planDuration, planStart);

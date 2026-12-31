@@ -2489,9 +2489,7 @@ Custom Scan (Citus Adaptive) (actual rows=10 loops=1)
   ->  Task
         Tuple data received from node: 40 bytes
         Node: host=localhost port=xxxxx dbname=regression
-        ->  Result (actual rows=10 loops=1)
-              One-Time Filter: (1 = $1)
-              ->  Seq Scan on ref_table_570021 ref_table (actual rows=10 loops=1)
+        ->  Seq Scan on ref_table_570021 ref_table (actual rows=10 loops=1)
 deallocate ref_select;
 DROP TABLE ref_table, dist_table;
 -- test EXPLAIN ANALYZE with different replication factors
@@ -2876,8 +2874,23 @@ Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
         Node: host=localhost port=xxxxx dbname=regression
         ->  Update on simple_570026 simple (actual rows=0 loops=1)
               ->  Seq Scan on simple_570026 simple (actual rows=0 loops=1)
+                    Filter: (name = 'y'::text)
+                    Rows Removed by Filter: 1
+-- workers do not use the values of the parameters in this case
+BEGIN;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL plan_cache_mode TO force_generic_plan;
+EXPLAIN :default_analyze_flags EXECUTE update_query('x', 'y');
+Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
+  Task Count: 2
+  Tasks Shown: One of 2
+  ->  Task
+        Node: host=localhost port=xxxxx dbname=regression
+        ->  Update on simple_570026 simple (actual rows=0 loops=1)
+              ->  Seq Scan on simple_570026 simple (actual rows=0 loops=1)
                     Filter: (name = $2)
                     Rows Removed by Filter: 1
+ROLLBACK;
 deallocate update_query;
 -- prepared deletes
 PREPARE delete_query AS DELETE FROM simple WHERE name=$1 OR name=$2;
@@ -2898,7 +2911,7 @@ Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
         Node: host=localhost port=xxxxx dbname=regression
         ->  Delete on simple_570026 simple (actual rows=0 loops=1)
               ->  Seq Scan on simple_570026 simple (actual rows=0 loops=1)
-                    Filter: ((name = $1) OR (name = $2))
+                    Filter: ((name = 'x'::text) OR (name = 'y'::text))
                     Rows Removed by Filter: 1
 deallocate delete_query;
 -- prepared distributed insert/select
@@ -2921,7 +2934,7 @@ Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
         Node: host=localhost port=xxxxx dbname=regression
         ->  Insert on simple_570026 citus_table_alias (actual rows=0 loops=1)
               ->  Seq Scan on simple_570026 simple (actual rows=0 loops=1)
-                    Filter: ((id IS NOT NULL) AND (name = ANY (ARRAY[$1, $2])))
+                    Filter: ((id IS NOT NULL) AND (name = ANY ('{x,y}'::text[])))
                     Rows Removed by Filter: 1
 deallocate distributed_insert_select;
 DROP TABLE simple;
@@ -3160,7 +3173,7 @@ Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
         Tuple data received from node: 0 bytes
         Node: host=localhost port=xxxxx dbname=regression
         ->  Seq Scan on tbl_570036 tbl (actual rows=0 loops=1)
-              Filter: ((b = $1) AND (a = 1))
+              Filter: ((b = '(1)'::multi_explain.int_wrapper_type) AND (a = 1))
 PREPARE q2(int_wrapper_type) AS WITH a AS (UPDATE tbl SET b = $1 WHERE a = 1 RETURNING *) SELECT * FROM a;
 EXPLAIN (COSTS false) EXECUTE q2('(1)');
 Custom Scan (Citus Adaptive)
@@ -3186,6 +3199,25 @@ Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
                 ->  Update on tbl_570036 tbl (actual rows=0 loops=1)
                       ->  Seq Scan on tbl_570036 tbl (actual rows=0 loops=1)
                             Filter: (a = 1)
+PREPARE q3(int_wrapper_type) AS SELECT * FROM tbl WHERE b = $1;
+EXPLAIN (COSTS false) EXECUTE q3('(1)');
+Custom Scan (Citus Adaptive)
+  Task Count: 2
+  Tasks Shown: One of 2
+  ->  Task
+        Node: host=localhost port=xxxxx dbname=regression
+        ->  Seq Scan on tbl_570036 tbl
+              Filter: (b = '(1)'::multi_explain.int_wrapper_type)
+EXPLAIN :default_analyze_flags EXECUTE q3('(1)');
+Custom Scan (Citus Adaptive) (actual rows=0 loops=1)
+  Task Count: 2
+  Tuple data received from nodes: 0 bytes
+  Tasks Shown: One of 2
+  ->  Task
+        Tuple data received from node: 0 bytes
+        Node: host=localhost port=xxxxx dbname=regression
+        ->  Seq Scan on tbl_570036 tbl (actual rows=0 loops=1)
+              Filter: (b = '(1)'::multi_explain.int_wrapper_type)
 -- EXPLAIN ANALYZE shouldn't execute SubPlans twice (bug #4212)
 SET search_path TO multi_explain;
 CREATE TABLE test_subplans (x int primary key, y int);

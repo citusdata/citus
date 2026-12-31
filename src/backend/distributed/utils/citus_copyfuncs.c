@@ -104,6 +104,8 @@ copyJobInfo(Job *newnode, Job *from)
 	COPY_NODE_FIELD(localPlannedStatements);
 	COPY_SCALAR_FIELD(parametersInJobQueryResolved);
 	COPY_SCALAR_FIELD(colocationId);
+	COPY_NODE_FIELD(largeConstantList);
+	COPY_NODE_FIELD(largeConstantTextList);
 	COPY_NODE_FIELD(savedJobQueryForCaching);
 }
 

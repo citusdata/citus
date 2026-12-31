@@ -398,6 +398,8 @@ OutJobFields(StringInfo str, const Job *node)
 	WRITE_NODE_FIELD(localPlannedStatements);
 	WRITE_BOOL_FIELD(parametersInJobQueryResolved);
 	WRITE_UINT_FIELD(colocationId);
+	WRITE_NODE_FIELD(largeConstantList);
+	WRITE_NODE_FIELD(largeConstantTextList);
 }
 
 
