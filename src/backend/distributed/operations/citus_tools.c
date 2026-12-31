@@ -240,6 +240,9 @@ ExecuteCommandsInParallelAndStoreResults(StringInfo *nodeNameArray, int *nodePor
 		char *nodeName = nodeNameArray[commandIndex]->data;
 		int nodePort = nodePortArray[commandIndex];
 
+		/* we did not wait for this connection while we established the previous ones */
+		connection->connectionEstablishmentPaused = commandIndex > 0;
+
 		FinishConnectionEstablishment(connection);
 
 		/* check whether connection attempt was successful */

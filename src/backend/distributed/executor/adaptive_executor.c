@@ -58,8 +58,9 @@
  *
  * For each pool:
  * - ManageWorkPool evaluates whether to open additional connections
- *   based on the number unassigned tasks that are ready to execute
- *   and the targetPoolSize of the execution.
+ *   based on the number unassigned tasks that are ready to execute,
+ *   the targetPoolSize of the execution, and whether the connections
+ *   get enough work to be worth the time it takes to establish them.
  *
  * Poll all connections:
  * - We use a WaitEventSet that contains all (non-failed) connections
@@ -183,6 +184,15 @@
 #include "distributed/worker_protocol.h"
 
 #define SLOW_START_DISABLED 0
+
+/*
+ * If it takes longer than normal to establish a connection, each connection needs to get
+ * a minimum amount of work, which is this factor times the difference.
+ */
+#define BUSY_NODE_WORK_FACTOR 2
+
+/* a task that has been running for this long is not a short one */
+#define LONG_TASK_TIME_MS 20
 
 
 /*
@@ -717,12 +727,19 @@ static WorkerSession * FindOrCreateWorkerSession(WorkerPool *workerPool,
 static void ManageWorkerPool(WorkerPool *workerPool);
 static bool ShouldWaitForSlowStart(WorkerPool *workerPool);
 static int CalculateNewConnectionCount(WorkerPool *workerPool);
-static bool UsingExistingSessionsCheaperThanEstablishingNewConnections(int
-																	   readyTaskCount,
-																	   WorkerPool *
-																	   workerPool);
+static int CostEffectiveConnectionCount(WorkerPool *workerPool, int newConnectionCount);
+static int WorthwhileConnectionCount(WorkerPool *workerPool, int newConnectionCount);
+static bool NeedsSecondReferenceTableReader(WorkerPool *workerPool);
+static bool UsingExistingSessionsCheaperThanEstablishingNewConnections(WorkerPool *
+																	   workerPool,
+																	   double
+																	   remainingTimeOfRunningTasks,
+																	   double
+																	   taskExecutionTime,
+																	   double
+																	   establishmentTime);
 static double AvgTaskExecutionTimeApproximation(WorkerPool *workerPool);
-static double AvgConnectionEstablishmentTime(WorkerPool *workerPool);
+static double LongestRunningTaskTime(WorkerPool *workerPool);
 static void OpenNewConnections(WorkerPool *workerPool, int newConnectionCount,
 							   TransactionProperties *transactionProperties);
 static void CheckConnectionTimeout(WorkerPool *workerPool);
@@ -2267,6 +2284,14 @@ RunDistributedExecution(DistributedExecution *execution, bool toCompletion)
 		WorkerSession *session = NULL;
 		foreach_declared_ptr(session, execution->sessionList)
 		{
+			MultiConnection *connection = session->connection;
+
+			if (connection->connectionState == MULTI_CONNECTION_CONNECTING)
+			{
+				/* the previous run returned a batch of rows before we were connected */
+				connection->connectionEstablishmentPaused = true;
+			}
+
 			ConnectionStateMachine(session);
 		}
 
@@ -2810,34 +2835,18 @@ CalculateNewConnectionCount(WorkerPool *workerPool)
 		 * than the target pool size.
 		 */
 		newConnectionCount = Min(newConnectionsForReadyTasks, maxNewConnectionCount);
-		if (EnableCostBasedConnectionEstablishment && newConnectionCount > 0 &&
-			initiatedConnectionCount <= MaxCachedConnectionsPerWorker &&
-			UsingExistingSessionsCheaperThanEstablishingNewConnections(
-				readyTaskCount, workerPool))
+
+		/*
+		 * The pool always gets its first connection. We only open additional ones if
+		 * they are worth their costs. If slow start is disabled, we do not check that
+		 * because parallelism is preferred over saving connections.
+		 */
+		if (EnableCostBasedConnectionEstablishment &&
+			ExecutorSlowStartInterval != SLOW_START_DISABLED &&
+			initiatedConnectionCount > 0 && newConnectionCount > 0)
 		{
-			/*
-			 * Before giving the decision, we do one more check. If the cost of
-			 * executing the remaining tasks over the existing sessions in the
-			 * pool is cheaper than establishing new connections and executing
-			 * the tasks over the new connections, we prefer the former.
-			 *
-			 * For cached connections we should ignore any optimizations as
-			 * cached connections are almost free to get. In other words,
-			 * as long as there are cached connections that the pool has
-			 * not used yet, aggressively use these already established
-			 * connections.
-			 *
-			 * Note that until MaxCachedConnectionsPerWorker has already been
-			 * established within the session, we still need to establish
-			 * the connections right now.
-			 *
-			 * Also remember that we are not trying to find the optimal number
-			 * of connections for the remaining tasks here. Our goal is to prevent
-			 * connection establishments that are absolutely unnecessary. In the
-			 * future, we may improve the calculations below to find the optimal
-			 * number of new connections required.
-			 */
-			return 0;
+			newConnectionCount =
+				CostEffectiveConnectionCount(workerPool, newConnectionCount);
 		}
 	}
 
@@ -2846,16 +2855,223 @@ CalculateNewConnectionCount(WorkerPool *workerPool)
 
 
 /*
+ * CostEffectiveConnectionCount returns how many of the given number of additional
+ * connections the worker pool should open, such that their benefits outweigh their
+ * costs.
+ */
+static int
+CostEffectiveConnectionCount(WorkerPool *workerPool, int newConnectionCount)
+{
+	DistributedExecution *execution = workerPool->distributedExecution;
+	WorkerSession *session = (WorkerSession *) linitial(workerPool->sessionList);
+
+	/*
+	 * Connections that are already open are free. They are cached, or an earlier
+	 * command in the same transaction opened them.
+	 */
+	bool outsideTransaction =
+		execution->transactionProperties.useRemoteTransactionBlocks ==
+		TRANSACTION_BLOCKS_DISALLOWED;
+	int openConnectionCount =
+		AvailableSiblingConnectionCount(session->connection,
+										outsideTransaction ? OUTSIDE_TRANSACTION : 0);
+
+	/*
+	 * Until there are MaxCachedConnectionsPerWorker connections, new connections stay
+	 * open after the transaction. Later queries benefit from them as well, so we do
+	 * not expect this execution alone to make up for their costs.
+	 */
+	int cacheableConnectionCount =
+		MaxCachedConnectionsPerWorker - list_length(workerPool->sessionList);
+
+	/* all other connections need to be worthwhile for this execution */
+	int worthwhileConnectionCount =
+		WorthwhileConnectionCount(workerPool, newConnectionCount);
+
+	if (worthwhileConnectionCount == 0 && NeedsSecondReferenceTableReader(workerPool))
+	{
+		/* a second reader of a reference table also helps later statements */
+		worthwhileConnectionCount = 1;
+	}
+
+	int costEffectiveConnectionCount =
+		Max(worthwhileConnectionCount,
+			Max(openConnectionCount, cacheableConnectionCount));
+
+	return Min(newConnectionCount, costEffectiveConnectionCount);
+}
+
+
+/*
+ * WorthwhileConnectionCount returns how many of the given number of additional
+ * connections are worth the time that it takes to establish them.
+ *
+ * Once a task has finished, we can tell whether the existing connections finish all
+ * tasks before the new connections are ready and could finish one. In that case, none of
+ * them are worth it. Otherwise, all of them usually are.
+ *
+ * However, if it takes longer than normal to establish a connection, the nodes are
+ * probably busy. New backends then mainly take CPU time away from other queries, and the
+ * more sessions open connections, the longer it takes. To avoid that, each connection
+ * needs to get a minimum amount of work, unless we expect that a single task takes as
+ * long as establishing a connection.
+ *
+ * For example, assume that it takes 50 ms to establish a connection, which is 30 ms more
+ * than normal, and that a pool has 1 connection and 150 ms of work left in short tasks.
+ * The existing connection finishes 50 ms of that in the meantime. A new connection would
+ * have to share the other 100 ms with it. That is 50 ms for each of them, but they need
+ * to get at least 2 * 30 = 60 ms. Hence, we do not open any connection.
+ */
+static int
+WorthwhileConnectionCount(WorkerPool *workerPool, int newConnectionCount)
+{
+	MultiConnection *connection =
+		((WorkerSession *) linitial(workerPool->sessionList))->connection;
+	double establishmentTime = EstimateConnectionEstablishmentTime(connection);
+	double normalEstablishmentTime = NormalConnectionEstablishmentTime(connection);
+
+	/* we assume that running tasks are halfway through */
+	double taskExecutionTime = AvgTaskExecutionTimeApproximation(workerPool);
+	double remainingTimeOfRunningTasks = taskExecutionTime / 2;
+
+	/*
+	 * If most tasks are short, the average hides that the pool has reached tasks that
+	 * take much longer. Once a task has been running for as long as it takes to establish
+	 * a connection, or for LONG_TASK_TIME_MS, we assume that the running tasks still need
+	 * as long as this one has been running so far, and that each waiting task takes that
+	 * long as well. Before that, it might just be slightly slower than the others.
+	 */
+	double longestRunningTaskTime = LongestRunningTaskTime(workerPool);
+	if (longestRunningTaskTime > taskExecutionTime &&
+		longestRunningTaskTime >= Min(establishmentTime, LONG_TASK_TIME_MS * 1000.0))
+	{
+		taskExecutionTime = longestRunningTaskTime;
+		remainingTimeOfRunningTasks = longestRunningTaskTime;
+	}
+
+	/* by default, the execution waits for all connections that it starts to establish */
+	double timeUntilAllAreReady =
+		Max(establishmentTime, ParallelConnectionEstablishmentTime(connection));
+
+	if (UsingExistingSessionsCheaperThanEstablishingNewConnections(workerPool,
+																   remainingTimeOfRunningTasks,
+																   taskExecutionTime,
+																   timeUntilAllAreReady))
+	{
+		return 0;
+	}
+
+	if (establishmentTime <= normalEstablishmentTime ||
+		taskExecutionTime >= establishmentTime)
+	{
+		return newConnectionCount;
+	}
+
+	int activeConnectionCount = workerPool->activeConnectionCount;
+	int runningTaskCount = activeConnectionCount - workerPool->idleConnectionCount;
+	double remainingWork = remainingTimeOfRunningTasks * runningTaskCount +
+						   taskExecutionTime * workerPool->readyTaskCount;
+
+	/* once the new connections are ready, all connections share the work that is left */
+	double sharedWork = remainingWork - activeConnectionCount * establishmentTime;
+	double minWorkPerConnection =
+		BUSY_NODE_WORK_FACTOR * (establishmentTime - normalEstablishmentTime);
+
+	while (newConnectionCount > 0)
+	{
+		int connectionCount = activeConnectionCount + newConnectionCount;
+		if (sharedWork >= minWorkPerConnection * connectionCount)
+		{
+			break;
+		}
+
+		newConnectionCount--;
+	}
+
+	return newConnectionCount;
+}
+
+
+/*
+ * NeedsSecondReferenceTableReader returns whether the worker pool should get a second
+ * connection because its tasks read from a reference table.
+ *
+ * If only one connection reads from a reference table, all tasks that read from it later
+ * in the same transaction need to use that connection as well, so they cannot run in
+ * parallel, even if they take very long. Once two connections have read from it, later
+ * tasks can use any connection (see FindPlacementListConnection).
+ *
+ * However, that only works if the second connection is ready before the first one has
+ * started the last task. Otherwise, the execution would wait for it without any benefit.
+ */
+static bool
+NeedsSecondReferenceTableReader(WorkerPool *workerPool)
+{
+	DistributedExecution *execution = workerPool->distributedExecution;
+
+	if (list_length(workerPool->sessionList) != 1 ||
+		dlist_is_empty(&workerPool->readyTaskQueue) ||
+		!IsMultiStatementTransaction() ||
+		execution->transactionProperties.useRemoteTransactionBlocks ==
+		TRANSACTION_BLOCKS_DISALLOWED)
+	{
+		return false;
+	}
+
+	/* the tasks usually read from the same tables, so we only look at the next one */
+	TaskPlacementExecution *placementExecution =
+		dlist_head_element(TaskPlacementExecution, workerReadyQueueNode,
+						   &workerPool->readyTaskQueue);
+	Task *task = placementExecution->shardCommandExecution->task;
+	bool readsFromReferenceTable = false;
+
+	RelationShard *relationShard = NULL;
+	foreach_declared_ptr(relationShard, task->relationShardList)
+	{
+		if (IsCitusTableType(relationShard->relationId, REFERENCE_TABLE))
+		{
+			readsFromReferenceTable = true;
+			break;
+		}
+	}
+
+	if (!readsFromReferenceTable)
+	{
+		return false;
+	}
+
+	/* be optimistic, the second connection might be as fast as the first one was */
+	MultiConnection *connection =
+		((WorkerSession *) linitial(workerPool->sessionList))->connection;
+	double establishmentTime =
+		Min(EstimateConnectionEstablishmentTime(connection),
+			MicrosecondsBetweenTimestamps(connection->connectionEstablishmentStart,
+										  connection->connectionEstablishmentEnd));
+	double taskExecutionTime = AvgTaskExecutionTimeApproximation(workerPool);
+	double remainingTimeOfRunningTask = taskExecutionTime / 2;
+
+	return !UsingExistingSessionsCheaperThanEstablishingNewConnections(workerPool,
+																	   remainingTimeOfRunningTask,
+																	   taskExecutionTime,
+																	   establishmentTime);
+}
+
+
+/*
  * UsingExistingSessionsCheaperThanEstablishingNewConnections returns true if
  * using the already established connections takes less time compared to opening
- * new connections based on the current execution's stats.
+ * new connections, given how long the running tasks still take, how long each of the
+ * other tasks takes, and how long it takes to establish a connection (in microseconds).
  *
  * The function returns false if the current execution has not established any connections
  * or finished any tasks (e.g., no stats to act on).
  */
 static bool
-UsingExistingSessionsCheaperThanEstablishingNewConnections(int readyTaskCount,
-														   WorkerPool *workerPool)
+UsingExistingSessionsCheaperThanEstablishingNewConnections(WorkerPool *workerPool,
+														   double
+														   remainingTimeOfRunningTasks,
+														   double taskExecutionTime,
+														   double establishmentTime)
 {
 	int activeConnectionCount = workerPool->activeConnectionCount;
 	if (workerPool->totalExecutedTasks < 1 || activeConnectionCount < 1)
@@ -2867,38 +3083,29 @@ UsingExistingSessionsCheaperThanEstablishingNewConnections(int readyTaskCount,
 		return false;
 	}
 
-	double avgTaskExecutionTime = AvgTaskExecutionTimeApproximation(workerPool);
-	double avgConnectionEstablishmentTime = AvgConnectionEstablishmentTime(workerPool);
-
-	/* we assume that we are halfway through the execution */
-	double remainingTimeForActiveTaskExecutionsToFinish = avgTaskExecutionTime / 2;
-
-	/*
-	 * We use "newConnectionCount" as if it is the task count as
-	 * we are only interested in this iteration of CalculateNewConnectionCount().
-	 */
-	double totalTimeToExecuteNewTasks = avgTaskExecutionTime * readyTaskCount;
-
+	/* the connection that gets the most tasks determines when we are done */
+	double maxNewTaskCountPerConnection =
+		ceil((double) workerPool->readyTaskCount / activeConnectionCount);
 	double estimatedExecutionTimeForNewTasks =
-		floor(totalTimeToExecuteNewTasks / activeConnectionCount);
+		taskExecutionTime * maxNewTaskCountPerConnection;
 
 	/*
 	 * First finish the already running tasks, and then use the connections
 	 * to execute the new tasks.
 	 */
 	double costOfExecutingTheTasksOverExistingConnections =
-		remainingTimeForActiveTaskExecutionsToFinish +
-		estimatedExecutionTimeForNewTasks;
+		remainingTimeOfRunningTasks + estimatedExecutionTimeForNewTasks;
 
 	/*
-	 * For every task, the executor is supposed to establish one
-	 * connection and then execute the task over the connection.
+	 * A new connection needs to be established before it can execute its first task.
+	 * It does not help if the existing connections finish all tasks before that task
+	 * is done.
 	 */
-	double costOfExecutingTheTasksOverNewConnection =
-		(avgTaskExecutionTime + avgConnectionEstablishmentTime);
+	double costOfExecutingATaskOverNewConnection =
+		establishmentTime + taskExecutionTime;
 
 	return (costOfExecutingTheTasksOverExistingConnections <=
-			costOfExecutingTheTasksOverNewConnection);
+			costOfExecutingATaskOverNewConnection);
 }
 
 
@@ -2911,6 +3118,8 @@ AvgTaskExecutionTimeApproximation(WorkerPool *workerPool)
 {
 	uint64 totalTaskExecutionTime = workerPool->totalTaskExecutionTime;
 	int taskCount = workerPool->totalExecutedTasks;
+	uint64 avgExecutedTaskTime =
+		taskCount == 0 ? 0 : totalTaskExecutionTime / taskCount;
 
 	instr_time now;
 	INSTR_TIME_SET_CURRENT(now);
@@ -2932,9 +3141,10 @@ AvgTaskExecutionTimeApproximation(WorkerPool *workerPool)
 
 			/*
 			 * Our approximation is that we assume that the task execution is
-			 * just in the halfway through.
+			 * just in the halfway through. A task that started recently probably
+			 * takes at least as long as the average of the finished ones.
 			 */
-			totalTaskExecutionTime += (2 * durationInMicroSecs);
+			totalTaskExecutionTime += Max(2 * durationInMicroSecs, avgExecutedTaskTime);
 			taskCount += 1;
 		}
 	}
@@ -2944,39 +3154,49 @@ AvgTaskExecutionTimeApproximation(WorkerPool *workerPool)
 
 
 /*
- * AvgConnectionEstablishmentTime calculates the average connection establishment times
- * for the input workerPool.
+ * LongestRunningTaskTime returns how long the longest running task of the worker
+ * pool has been running so far, in microseconds.
+ *
+ * If the pool has open connections but has not started any task yet, it is waiting
+ * for BEGIN, which might be blocked by an intermediate pgbouncer. We treat that like
+ * a running task, such that the pool does not depend on the existing connections.
  */
 static double
-AvgConnectionEstablishmentTime(WorkerPool *workerPool)
+LongestRunningTaskTime(WorkerPool *workerPool)
 {
-	double totalTimeMicrosec = 0;
-	int sessionCount = 0;
+	uint64 longestRunningTime = 0;
+
+	instr_time now;
+	INSTR_TIME_SET_CURRENT(now);
+
+	if (workerPool->totalExecutedTasks == 0 &&
+		workerPool->idleConnectionCount == workerPool->activeConnectionCount)
+	{
+		WorkerSession *firstSession = (WorkerSession *) linitial(workerPool->sessionList);
+		uint64 timeSincePoolStart =
+			MicrosecondsBetweenTimestamps(workerPool->poolStartTime, now);
+		uint64 timeSinceConnected =
+			MicrosecondsBetweenTimestamps(
+				firstSession->connection->connectionEstablishmentEnd, now);
+
+		return Min(timeSincePoolStart, timeSinceConnected);
+	}
 
 	WorkerSession *session = NULL;
 	foreach_declared_ptr(session, workerPool->sessionList)
 	{
-		MultiConnection *connection = session->connection;
-
-		/*
-		 * There could be MaxCachedConnectionsPerWorker connections that are
-		 * already connected. Those connections might skew the average
-		 * connection establishment times for the current execution. The reason
-		 * is that they are established earlier and the connection establishment
-		 * times might be different at the moment those connections are established.
-		 */
-		if (connection->connectionState == MULTI_CONNECTION_CONNECTED)
+		TaskPlacementExecution *placementExecution = session->currentTask;
+		if (placementExecution != NULL &&
+			placementExecution->executionState == PLACEMENT_EXECUTION_RUNNING)
 		{
-			long connectionEstablishmentTime =
-				MicrosecondsBetweenTimestamps(connection->connectionEstablishmentStart,
-											  connection->connectionEstablishmentEnd);
+			uint64 runningTime =
+				MicrosecondsBetweenTimestamps(placementExecution->startTime, now);
 
-			totalTimeMicrosec += connectionEstablishmentTime;
-			++sessionCount;
+			longestRunningTime = Max(longestRunningTime, runningTime);
 		}
 	}
 
-	return (sessionCount == 0) ? 0 : (totalTimeMicrosec / sessionCount);
+	return longestRunningTime;
 }
 
 
