@@ -51,18 +51,18 @@ create_distributed_table_concurrently
 
 step s2-print-status:
  -- sanity check on partitions
- SELECT * FROM pg_dist_shard
+ SELECT logicalrelid, shardstorage, shardminvalue, shardmaxvalue FROM pg_dist_shard
   WHERE logicalrelid = 'table_1'::regclass OR logicalrelid = 'table_2'::regclass
   ORDER BY shardminvalue::BIGINT, logicalrelid;
  -- sanity check on total elements in the table
  SELECT COUNT(*) FROM table_1;
 
-logicalrelid|shardid|shardstorage|shardminvalue|shardmaxvalue
+logicalrelid|shardstorage|shardminvalue|shardmaxvalue
 ---------------------------------------------------------------------
-table_1     |1400294|t           |  -2147483648|  -1073741825
-table_1     |1400295|t           |  -1073741824|           -1
-table_1     |1400296|t           |            0|   1073741823
-table_1     |1400297|t           |   1073741824|   2147483647
+table_1     |t           |  -2147483648|  -1073741825
+table_1     |t           |  -1073741824|           -1
+table_1     |t           |            0|   1073741823
+table_1     |t           |   1073741824|   2147483647
 (4 rows)
 
 count
@@ -119,18 +119,18 @@ create_distributed_table_concurrently
 
 step s2-print-status:
  -- sanity check on partitions
- SELECT * FROM pg_dist_shard
+ SELECT logicalrelid, shardstorage, shardminvalue, shardmaxvalue FROM pg_dist_shard
   WHERE logicalrelid = 'table_1'::regclass OR logicalrelid = 'table_2'::regclass
   ORDER BY shardminvalue::BIGINT, logicalrelid;
  -- sanity check on total elements in the table
  SELECT COUNT(*) FROM table_1;
 
-logicalrelid|shardid|shardstorage|shardminvalue|shardmaxvalue
+logicalrelid|shardstorage|shardminvalue|shardmaxvalue
 ---------------------------------------------------------------------
-table_1     |1400299|t           |  -2147483648|  -1073741825
-table_1     |1400300|t           |  -1073741824|           -1
-table_1     |1400301|t           |            0|   1073741823
-table_1     |1400302|t           |   1073741824|   2147483647
+table_1     |t           |  -2147483648|  -1073741825
+table_1     |t           |  -1073741824|           -1
+table_1     |t           |            0|   1073741823
+table_1     |t           |   1073741824|   2147483647
 (4 rows)
 
 count
@@ -187,18 +187,18 @@ create_distributed_table_concurrently
 
 step s2-print-status:
  -- sanity check on partitions
- SELECT * FROM pg_dist_shard
+ SELECT logicalrelid, shardstorage, shardminvalue, shardmaxvalue FROM pg_dist_shard
   WHERE logicalrelid = 'table_1'::regclass OR logicalrelid = 'table_2'::regclass
   ORDER BY shardminvalue::BIGINT, logicalrelid;
  -- sanity check on total elements in the table
  SELECT COUNT(*) FROM table_1;
 
-logicalrelid|shardid|shardstorage|shardminvalue|shardmaxvalue
+logicalrelid|shardstorage|shardminvalue|shardmaxvalue
 ---------------------------------------------------------------------
-table_1     |1400304|t           |  -2147483648|  -1073741825
-table_1     |1400305|t           |  -1073741824|           -1
-table_1     |1400306|t           |            0|   1073741823
-table_1     |1400307|t           |   1073741824|   2147483647
+table_1     |t           |  -2147483648|  -1073741825
+table_1     |t           |  -1073741824|           -1
+table_1     |t           |            0|   1073741823
+table_1     |t           |   1073741824|   2147483647
 (4 rows)
 
 count
@@ -255,18 +255,18 @@ create_distributed_table_concurrently
 
 step s2-print-status:
  -- sanity check on partitions
- SELECT * FROM pg_dist_shard
+ SELECT logicalrelid, shardstorage, shardminvalue, shardmaxvalue FROM pg_dist_shard
   WHERE logicalrelid = 'table_1'::regclass OR logicalrelid = 'table_2'::regclass
   ORDER BY shardminvalue::BIGINT, logicalrelid;
  -- sanity check on total elements in the table
  SELECT COUNT(*) FROM table_1;
 
-logicalrelid|shardid|shardstorage|shardminvalue|shardmaxvalue
+logicalrelid|shardstorage|shardminvalue|shardmaxvalue
 ---------------------------------------------------------------------
-table_1     |1400309|t           |  -2147483648|  -1073741825
-table_1     |1400310|t           |  -1073741824|           -1
-table_1     |1400311|t           |            0|   1073741823
-table_1     |1400312|t           |   1073741824|   2147483647
+table_1     |t           |  -2147483648|  -1073741825
+table_1     |t           |  -1073741824|           -1
+table_1     |t           |            0|   1073741823
+table_1     |t           |   1073741824|   2147483647
 (4 rows)
 
 count
@@ -755,6 +755,57 @@ shardcount|replicationfactor|distributioncolumntype|distributioncolumncollation
          4|                1|                    21|                          0
          4|                1|                    23|                          0
 (2 rows)
+
+citus_remove_node
+---------------------------------------------------------------------
+
+(1 row)
+
+
+starting permutation: s1-create-concurrently-table_default_colocated s3-acquire-split-advisory-lock s1-create-concurrently-table_1 s4-vacuum-metadata s2-create-table_2 s3-release-split-advisory-lock
+step s1-create-concurrently-table_default_colocated:
+ SELECT create_distributed_table_concurrently('table_default_colocated', 'id');
+
+create_distributed_table_concurrently
+---------------------------------------------------------------------
+
+(1 row)
+
+step s3-acquire-split-advisory-lock:
+    SELECT pg_advisory_lock(44000, 55152);
+
+pg_advisory_lock
+---------------------------------------------------------------------
+
+(1 row)
+
+step s1-create-concurrently-table_1:
+ SELECT create_distributed_table_concurrently('table_1', 'id');
+ <waiting ...>
+step s4-vacuum-metadata: 
+ VACUUM pg_dist_node, pg_dist_placement, pg_dist_transaction, pg_dist_shard, pg_dist_object, pg_dist_partition, pg_dist_colocation;
+
+step s2-create-table_2:
+ SELECT create_distributed_table('table_2', 'id');
+
+create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+step s3-release-split-advisory-lock:
+    SELECT pg_advisory_unlock(44000, 55152);
+
+pg_advisory_unlock
+---------------------------------------------------------------------
+t
+(1 row)
+
+step s1-create-concurrently-table_1: <... completed>
+create_distributed_table_concurrently
+---------------------------------------------------------------------
+
+(1 row)
 
 citus_remove_node
 ---------------------------------------------------------------------

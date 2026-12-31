@@ -465,7 +465,7 @@ SELECT table_name, citus_table_type, distribution_column, shard_count, access_me
  table_type_citus_local | local            | <none>              |           1 | heap
 (3 rows)
 
-SELECT c.relname, a.amname FROM pg_class c, pg_am a where c.relname SIMILAR TO 'table_type\D*' AND c.relnamespace = 'alter_table_set_access_method'::regnamespace AND c.relam = a.oid;
+SELECT c.relname, a.amname FROM pg_class c, pg_am a where c.relname SIMILAR TO 'table_type\D*' AND c.relnamespace = 'alter_table_set_access_method'::regnamespace AND c.relam = a.oid ORDER BY c.relname;
         relname         | amname
 ---------------------------------------------------------------------
  table_type_citus_local | heap
@@ -522,7 +522,7 @@ SELECT table_name, citus_table_type, distribution_column, shard_count, access_me
  table_type_citus_local | local            | <none>              |           1 | columnar
 (3 rows)
 
-SELECT c.relname, a.amname FROM pg_class c, pg_am a where c.relname SIMILAR TO 'table_type\D*' AND c.relnamespace = 'alter_table_set_access_method'::regnamespace AND c.relam = a.oid;
+SELECT c.relname, a.amname FROM pg_class c, pg_am a where c.relname SIMILAR TO 'table_type\D*' AND c.relnamespace = 'alter_table_set_access_method'::regnamespace AND c.relam = a.oid ORDER BY c.relname;
         relname         |  amname
 ---------------------------------------------------------------------
  table_type_citus_local | columnar

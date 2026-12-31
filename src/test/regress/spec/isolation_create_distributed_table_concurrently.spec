@@ -121,10 +121,12 @@ step "s2-create-table_2-none"
 	SELECT create_distributed_table('table_2', 'id', colocate_with => 'none');
 }
 
+// leave out the shard ids: setup only moves pg_dist_shardid_seq forward, so they
+// change when the spec is repeated in the same cluster
 step "s2-print-status"
 {
 	-- sanity check on partitions
-	SELECT * FROM pg_dist_shard
+	SELECT logicalrelid, shardstorage, shardminvalue, shardmaxvalue FROM pg_dist_shard
 		WHERE logicalrelid = 'table_1'::regclass OR logicalrelid = 'table_2'::regclass
 		ORDER BY shardminvalue::BIGINT, logicalrelid;
 
@@ -171,6 +173,11 @@ step "s4-print-waiting-advisory-locks"
 step "s4-print-colocations"
 {
 	SELECT shardcount, replicationfactor, distributioncolumntype, distributioncolumncollation FROM pg_dist_colocation ORDER BY colocationid;
+}
+
+step "s4-vacuum-metadata"
+{
+	VACUUM pg_dist_node, pg_dist_placement, pg_dist_transaction, pg_dist_shard, pg_dist_object, pg_dist_partition, pg_dist_colocation;
 }
 
 // show concurrent insert is NOT blocked by create_distributed_table_concurrently
@@ -220,3 +227,8 @@ permutation "s2-begin" "s2-create-table_2" "s1-create-concurrently-table_none_co
 
 // show concurrent colocate_with => 'none' and colocate_with => 'none' are allowed.
 permutation "s2-begin" "s2-create-table_2-none" "s1-create-concurrently-table_none_colocated" "s4-print-waiting-advisory-locks" "s2-commit" "s4-print-colocations"
+
+// show create_distributed_table_concurrently completes when the metadata gets vacuumed, e.g. by autovacuum,
+// while it replicates. The WAL senders replay the invalidations of the VACUUM while decoding, so they must not
+// read the metadata tables (which PG19 disallows) to restart Citus when decoding the next change.
+permutation "s1-create-concurrently-table_default_colocated" "s3-acquire-split-advisory-lock" "s1-create-concurrently-table_1" "s4-vacuum-metadata" "s2-create-table_2" "s3-release-split-advisory-lock"
