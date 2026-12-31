@@ -2907,7 +2907,7 @@ TruncateTriggerCreateCommand(Oid relationId)
 	char *tableName = generate_qualified_relation_name(relationId);
 
 	appendStringInfo(triggerCreateCommand,
-					 "SELECT worker_create_truncate_trigger(%s)",
+					 "SELECT pg_catalog.worker_create_truncate_trigger(%s)",
 					 quote_literal_cstr(tableName));
 
 	TableDDLCommand *triggerDDLCommand = makeTableDDLCommandString(

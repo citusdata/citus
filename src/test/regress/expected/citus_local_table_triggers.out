@@ -27,7 +27,7 @@ NOTICE:  copying the data has completed
 
 CREATE TABLE citus_local_table (value int);
 ALTER TABLE citus_local_table ADD CONSTRAINT fkey_to_dummy_1 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507001, 'citus_local_table_triggers', 1507000, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table ADD CONSTRAINT fkey_to_dummy_1 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507001, 'citus_local_table_triggers', 1507000, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table ADD CONSTRAINT fkey_to_dummy_1 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);')
 ---------------------------------------------------------------------
 -- DELETE trigger --
 ---------------------------------------------------------------------
@@ -48,7 +48,7 @@ BEGIN;
     CREATE TRIGGER insert_42_trigger
     AFTER DELETE ON citus_local_table
     FOR EACH ROW EXECUTE FUNCTION insert_42();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_42_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_42_trigger
     AFTER DELETE ON citus_local_table
     FOR EACH ROW EXECUTE FUNCTION insert_42();')
     -- select should print two rows with "42" as delete from citus_local_table will
@@ -67,7 +67,7 @@ ROLLBACK;
 BEGIN;
     CREATE TABLE reference_table(value int);
     SELECT create_reference_table('reference_table');
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507006, 'citus_local_table_triggers', 'CREATE TABLE citus_local_table_triggers.reference_table (value integer) USING heap');SELECT worker_apply_shard_ddl_command (1507006, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.reference_table OWNER TO postgres')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507006, 'citus_local_table_triggers', 'CREATE TABLE citus_local_table_triggers.reference_table (value integer) USING heap');SELECT pg_catalog.worker_apply_shard_ddl_command (1507006, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.reference_table OWNER TO postgres')
  create_reference_table
 ---------------------------------------------------------------------
 
@@ -110,7 +110,7 @@ BEGIN;
     CREATE TRIGGER increment_value_trigger
     AFTER INSERT ON citus_local_table
     FOR EACH ROW EXECUTE FUNCTION increment_value();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER increment_value_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER increment_value_trigger
     AFTER INSERT ON citus_local_table
     FOR EACH ROW EXECUTE FUNCTION increment_value();')
     -- insert initial data to the table that increment_value_trigger will execute for
@@ -140,7 +140,7 @@ BEGIN;
     CREATE TRIGGER error_for_5_trigger
     BEFORE UPDATE OF value ON citus_local_table
     FOR EACH ROW EXECUTE FUNCTION error_for_5();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER error_for_5_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER error_for_5_trigger
     BEFORE UPDATE OF value ON citus_local_table
     FOR EACH ROW EXECUTE FUNCTION error_for_5();')
     -- below update will error out as trigger raises exception
@@ -173,7 +173,7 @@ BEGIN;
     AFTER TRUNCATE ON "interesting!schema"."citus_local!_table"
     FOR EACH STATEMENT EXECUTE FUNCTION dummy_function();
     ALTER TABLE "interesting!schema"."citus_local!_table" ADD CONSTRAINT fkey_to_dummy_2 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507007, 'interesting!schema', 1507000, 'citus_local_table_triggers', 'ALTER TABLE "interesting!schema"."citus_local!_table" ADD CONSTRAINT fkey_to_dummy_2 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507007, 'interesting!schema', 1507000, 'citus_local_table_triggers', 'ALTER TABLE "interesting!schema"."citus_local!_table" ADD CONSTRAINT fkey_to_dummy_2 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);')
     -- we shouldn't see truncate trigger on shard relation as we drop it
     SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -186,11 +186,11 @@ NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_comm
 ROLLBACK;
 CREATE TABLE "interesting!schema"."citus_local!_table"(value int);
 ALTER TABLE "interesting!schema"."citus_local!_table" ADD CONSTRAINT fkey_to_dummy_2 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507008, 'interesting!schema', 1507000, 'citus_local_table_triggers', 'ALTER TABLE "interesting!schema"."citus_local!_table" ADD CONSTRAINT fkey_to_dummy_2 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507008, 'interesting!schema', 1507000, 'citus_local_table_triggers', 'ALTER TABLE "interesting!schema"."citus_local!_table" ADD CONSTRAINT fkey_to_dummy_2 FOREIGN KEY (value) REFERENCES dummy_reference_table(a);')
 CREATE TRIGGER "trigger\'name"
 BEFORE INSERT ON "interesting!schema"."citus_local!_table"
 FOR EACH STATEMENT EXECUTE FUNCTION dummy_function();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'CREATE TRIGGER "trigger\\''name"
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'CREATE TRIGGER "trigger\\''name"
 BEFORE INSERT ON "interesting!schema"."citus_local!_table"
 FOR EACH STATEMENT EXECUTE FUNCTION dummy_function();')
 CREATE EXTENSION seg;
@@ -221,7 +221,7 @@ BEGIN;
 ROLLBACK;
 -- ALTER TRIGGER RENAME
 ALTER TRIGGER "trigger\'name" ON "interesting!schema"."citus_local!_table" RENAME TO "trigger\'name22";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TRIGGER "trigger\\''name" ON "interesting!schema"."citus_local!_table" RENAME TO "trigger\\''name22";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TRIGGER "trigger\\''name" ON "interesting!schema"."citus_local!_table" RENAME TO "trigger\\''name22";')
 -- show that triggers on both shell relation and shard relation are renamed
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -234,7 +234,7 @@ SELECT * FROM citus_local_table_triggers
 
 -- ALTER TABLE ENABLE REPLICA trigger
 ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE REPLICA TRIGGER "trigger\'name22";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE REPLICA TRIGGER "trigger\\''name22";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE REPLICA TRIGGER "trigger\\''name22";')
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
          tgname          |                      tgrelid                      | tgenabled
@@ -246,7 +246,7 @@ SELECT * FROM citus_local_table_triggers
 
 -- ALTER TABLE ENABLE ALWAYS trigger
 ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE ALWAYS TRIGGER "trigger\'name22";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE ALWAYS TRIGGER "trigger\\''name22";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE ALWAYS TRIGGER "trigger\\''name22";')
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
          tgname          |                      tgrelid                      | tgenabled
@@ -258,7 +258,7 @@ SELECT * FROM citus_local_table_triggers
 
 -- ALTER TABLE DISABLE trigger
 ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER "trigger\'name22";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER "trigger\\''name22";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER "trigger\\''name22";')
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
          tgname          |                      tgrelid                      | tgenabled
@@ -270,7 +270,7 @@ SELECT * FROM citus_local_table_triggers
 
 -- ALTER TABLE ENABLE trigger
 ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER "trigger\'name22";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER "trigger\\''name22";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER "trigger\\''name22";')
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
          tgname          |                      tgrelid                      | tgenabled
@@ -283,11 +283,11 @@ SELECT * FROM citus_local_table_triggers
 CREATE TRIGGER another_trigger
 AFTER DELETE ON "interesting!schema"."citus_local!_table"
 FOR EACH STATEMENT EXECUTE FUNCTION dummy_function();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'CREATE TRIGGER another_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'CREATE TRIGGER another_trigger
 AFTER DELETE ON "interesting!schema"."citus_local!_table"
 FOR EACH STATEMENT EXECUTE FUNCTION dummy_function();')
 ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER USER;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER USER;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER USER;')
 -- show that all triggers except the internal ones are disabled
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -301,7 +301,7 @@ SELECT * FROM citus_local_table_triggers
 (5 rows)
 
 ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER USER;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER USER;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER USER;')
 -- show that all triggers except the internal ones are enabled again
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -315,7 +315,7 @@ SELECT * FROM citus_local_table_triggers
 (5 rows)
 
 ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER ALL;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER ALL;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" DISABLE TRIGGER ALL;')
 -- show that all triggers including internal triggers are disabled
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -329,7 +329,7 @@ SELECT * FROM citus_local_table_triggers
 (5 rows)
 
 ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER ALL;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER ALL;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER ALL;')
 -- show that all triggers including internal triggers are enabled again
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -343,9 +343,9 @@ SELECT * FROM citus_local_table_triggers
 (5 rows)
 
 DROP TRIGGER another_trigger ON "interesting!schema"."citus_local!_table";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'DROP TRIGGER another_trigger ON "interesting!schema"."citus_local!_table";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'DROP TRIGGER another_trigger ON "interesting!schema"."citus_local!_table";')
 DROP TRIGGER "trigger\'name22" ON "interesting!schema"."citus_local!_table";
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'DROP TRIGGER "trigger\\''name22" ON "interesting!schema"."citus_local!_table";')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', E'DROP TRIGGER "trigger\\''name22" ON "interesting!schema"."citus_local!_table";')
 -- show that drop trigger works as expected
 SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -369,7 +369,7 @@ BEGIN;
 (2 rows)
 
     ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER ALL;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER ALL;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507008, 'interesting!schema', 'ALTER TABLE "interesting!schema"."citus_local!_table" ENABLE TRIGGER ALL;')
     -- .. and now it is enabled back
     SELECT * FROM citus_local_table_triggers
     WHERE tgname NOT LIKE 'RI_ConstraintTrigger%';
@@ -400,9 +400,9 @@ SELECT citus_add_local_table_to_metadata('another_citus_local_table');
 (1 row)
 
 ALTER TABLE another_citus_local_table ADD CONSTRAINT fkey_self FOREIGN KEY(value) REFERENCES another_citus_local_table(value);
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507009, 'citus_local_table_triggers', 1507009, 'citus_local_table_triggers', 'ALTER TABLE another_citus_local_table ADD CONSTRAINT fkey_self FOREIGN KEY(value) REFERENCES another_citus_local_table(value);')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507009, 'citus_local_table_triggers', 1507009, 'citus_local_table_triggers', 'ALTER TABLE another_citus_local_table ADD CONSTRAINT fkey_self FOREIGN KEY(value) REFERENCES another_citus_local_table(value);')
 ALTER TABLE citus_local_table ADD CONSTRAINT fkey_c_to_c FOREIGN KEY(value) REFERENCES another_citus_local_table(value) ON UPDATE CASCADE;
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507001, 'citus_local_table_triggers', 1507009, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table ADD CONSTRAINT fkey_c_to_c FOREIGN KEY(value) REFERENCES another_citus_local_table(value) ON UPDATE CASCADE;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507001, 'citus_local_table_triggers', 1507009, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table ADD CONSTRAINT fkey_c_to_c FOREIGN KEY(value) REFERENCES another_citus_local_table(value) ON UPDATE CASCADE;')
 CREATE TABLE reference_table(value int);
 SELECT create_reference_table('reference_table');
  create_reference_table
@@ -457,13 +457,13 @@ NOTICE:  executing the command locally: INSERT INTO citus_local_table_triggers.c
     CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON another_citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507009, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507009, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON another_citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100();')
     CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100();')
     UPDATE another_citus_local_table SET value=value-1;;
@@ -481,13 +481,13 @@ NOTICE:  executing the command locally: INSERT INTO citus_local_table_triggers.c
     CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON another_citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507009, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507009, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON another_citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();')
     CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();')
     UPDATE another_citus_local_table SET value=value-1;;
@@ -517,13 +517,13 @@ NOTICE:  executing the command locally: INSERT INTO citus_local_table_triggers.c
     CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON another_citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507009, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507009, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON another_citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();')
     CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (1507001, 'citus_local_table_triggers', 'CREATE TRIGGER insert_100_trigger
     AFTER UPDATE ON citus_local_table
     FOR EACH STATEMENT EXECUTE FUNCTION insert_100_local();')
     UPDATE another_citus_local_table SET value=value-1;;
@@ -548,11 +548,11 @@ CREATE TABLE par_another_citus_local_table_1 PARTITION OF par_another_citus_loca
 ALTER TABLE par_another_citus_local_table ADD CONSTRAINT fkey_self FOREIGN KEY(val) REFERENCES par_another_citus_local_table(val);
 ALTER TABLE par_citus_local_table ADD CONSTRAINT fkey_c_to_c FOREIGN KEY(val) REFERENCES par_another_citus_local_table(val) ON UPDATE CASCADE;
 SELECT citus_add_local_table_to_metadata('par_another_citus_local_table', cascade_via_foreign_keys=>true);
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507012, 'citus_local_table_triggers', 1507013, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_another_citus_local_table ATTACH PARTITION citus_local_table_triggers.par_another_citus_local_table_1 FOR VALUES FROM (1) TO (10000);')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507012, 'citus_local_table_triggers', 1507013, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_another_citus_local_table ATTACH PARTITION citus_local_table_triggers.par_another_citus_local_table_1 FOR VALUES FROM (1) TO (10000);')
 NOTICE:  executing the command locally: SELECT pg_catalog.citus_run_local_command($$SELECT worker_fix_partition_shard_index_names('citus_local_table_triggers.par_another_citus_local_table_val_key_1507012'::regclass, 'citus_local_table_triggers.par_another_citus_local_table_1_1507013', 'par_another_citus_local_table_1_val_key_1507013')$$)
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507014, 'citus_local_table_triggers', 1507015, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_citus_local_table ATTACH PARTITION citus_local_table_triggers.par_citus_local_table_1 FOR VALUES FROM (1) TO (10000);')
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507012, 'citus_local_table_triggers', 1507012, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_another_citus_local_table ADD CONSTRAINT fkey_self FOREIGN KEY (val) REFERENCES citus_local_table_triggers.par_another_citus_local_table(val)')
-NOTICE:  executing the command locally: SELECT worker_apply_inter_shard_ddl_command (1507014, 'citus_local_table_triggers', 1507012, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_citus_local_table ADD CONSTRAINT fkey_c_to_c FOREIGN KEY (val) REFERENCES citus_local_table_triggers.par_another_citus_local_table(val) ON UPDATE CASCADE')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507014, 'citus_local_table_triggers', 1507015, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_citus_local_table ATTACH PARTITION citus_local_table_triggers.par_citus_local_table_1 FOR VALUES FROM (1) TO (10000);')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507012, 'citus_local_table_triggers', 1507012, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_another_citus_local_table ADD CONSTRAINT fkey_self FOREIGN KEY (val) REFERENCES citus_local_table_triggers.par_another_citus_local_table(val)')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_inter_shard_ddl_command (1507014, 'citus_local_table_triggers', 1507012, 'citus_local_table_triggers', 'ALTER TABLE citus_local_table_triggers.par_citus_local_table ADD CONSTRAINT fkey_c_to_c FOREIGN KEY (val) REFERENCES citus_local_table_triggers.par_another_citus_local_table(val) ON UPDATE CASCADE')
  citus_add_local_table_to_metadata
 ---------------------------------------------------------------------
 

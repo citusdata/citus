@@ -245,7 +245,7 @@ NOTICE:  executing the command locally: INSERT INTO mx_add_coordinator.ref_70000
 TRUNCATE ref;
 NOTICE:  executing the command locally: TRUNCATE TABLE mx_add_coordinator.ref_xxxxx CASCADE
 ALTER TABLE ref RENAME COLUMN groupid TO a;
-NOTICE:  executing the command locally: SELECT worker_apply_shard_ddl_command (7000000, 'mx_add_coordinator', 'ALTER TABLE ref RENAME COLUMN groupid TO a;')
+NOTICE:  executing the command locally: SELECT pg_catalog.worker_apply_shard_ddl_command (7000000, 'mx_add_coordinator', 'ALTER TABLE ref RENAME COLUMN groupid TO a;')
 -- test that changes from a metadata node is reflected in the coordinator placement
 \c - - - :worker_1_port
 SET search_path TO mx_add_coordinator,public;
