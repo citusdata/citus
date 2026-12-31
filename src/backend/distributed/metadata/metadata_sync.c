@@ -25,6 +25,7 @@
 #include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "access/sysattr.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
@@ -106,6 +107,26 @@ int MetadataSyncCacheFlushInterval = 1000;
 int MetadataSyncSetBatchSize = 1000;
 
 
+/*
+ * ShardRangeCheck remembers the highest shardmaxvalue of a hash distributed table
+ * after adding a shard to it, see EnsureShardMetadataIsSane().
+ */
+typedef struct ShardRangeCheck
+{
+	Oid relationId;
+	int32 highestShardMaxValue;
+
+	/*
+	 * (Sub)transaction and command id right after adding the shard. If they are
+	 * still the same, then nothing else has been changed in this transaction.
+	 */
+	FullTransactionId transactionId;
+	CommandId commandId;
+} ShardRangeCheck;
+
+static ShardRangeCheck LastShardRangeCheck = { 0 };
+
+
 static void EnsureObjectMetadataIsSane(int distributionArgumentIndex,
 									   int colocationId);
 static List * GetFunctionDependenciesForObjects(ObjectAddress *objectAddress);
@@ -170,9 +191,9 @@ static void EnsurePartitionMetadataIsSane(Oid relationId, char distributionMetho
 										  int colocationId, char replicationModel,
 										  Var *distributionKey);
 static void EnsureCitusInitiatedOperation(void);
-static void EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
-									  text *shardMinValue,
-									  text *shardMaxValue);
+static int32 EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
+									   text *shardMinValue,
+									   text *shardMaxValue);
 static void EnsureShardPlacementMetadataIsSane(Oid relationId, int64 shardId,
 											   int64 placementId,
 											   int64 shardLength, int32 groupId);
@@ -3723,6 +3744,9 @@ citus_internal_add_shard_metadata(PG_FUNCTION_ARGS)
 	/* we want to serialize all the metadata changes to this table */
 	LockRelationOid(relationId, ShareUpdateExclusiveLock);
 
+	/* if we skip the checks, the next shard has to be compared with all the others */
+	int32 highestShardMaxValue = PG_INT32_MAX;
+
 	if (!ShouldSkipMetadataChecks())
 	{
 		/* this UDF is not allowed allowed for executing as a separate command */
@@ -3733,11 +3757,17 @@ citus_internal_add_shard_metadata(PG_FUNCTION_ARGS)
 		 * not sane, the user can only affect its own tables. Given that the
 		 * user is owner of the table, we should allow.
 		 */
-		EnsureShardMetadataIsSane(relationId, shardId, storageType, shardMinValue,
-								  shardMaxValue);
+		highestShardMaxValue =
+			EnsureShardMetadataIsSane(relationId, shardId, storageType, shardMinValue,
+									  shardMaxValue);
 	}
 
 	InsertShardRow(relationId, shardId, storageType, shardMinValue, shardMaxValue);
+
+	LastShardRangeCheck.relationId = relationId;
+	LastShardRangeCheck.highestShardMaxValue = highestShardMaxValue;
+	LastShardRangeCheck.transactionId = GetCurrentFullTransactionId();
+	LastShardRangeCheck.commandId = GetCurrentCommandId(false);
 
 	PG_RETURN_VOID();
 }
@@ -3762,8 +3792,11 @@ EnsureCitusInitiatedOperation(void)
 /*
  * EnsureShardMetadataIsSane ensures that the input values are safe
  * for inserting into pg_dist_shard metadata.
+ *
+ * Returns the highest shardmaxvalue among the shards of the relation, including the
+ * given one. Returns PG_INT32_MAX if shards of the relation do not have ranges.
  */
-static void
+static int32
 EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
 						  text *shardMinValue, text *shardMaxValue)
 {
@@ -3798,7 +3831,8 @@ EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
 							   "reference and local tables: %c", partitionMethod)));
 	}
 
-	List *distShardTupleList = LookupDistShardTuples(relationId);
+	int32 highestShardMaxValue = PG_INT32_MAX;
+
 	if (partitionMethod == DISTRIBUTE_BY_NONE)
 	{
 		if (shardMinValue != NULL || shardMaxValue != NULL)
@@ -3808,7 +3842,7 @@ EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
 							errmsg("Shards of reference or local table \"%s\" should "
 								   "have NULL shard ranges", relationName)));
 		}
-		else if (list_length(distShardTupleList) != 0)
+		else if (LookupDistShardTuples(relationId) != NIL)
 		{
 			char *relationName = get_rel_name(relationId);
 			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -3842,6 +3876,27 @@ EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
 								   shardMaxValueInt, get_rel_name(relationId))));
 		}
 
+		highestShardMaxValue = shardMaxValueInt;
+
+		/*
+		 * We usually add the shards of a table in the order of their ranges. If
+		 * nothing has been changed since we added the previous shard of the table,
+		 * then a shard that starts after the highest shardmaxvalue cannot overlap
+		 * with any other shard. In that case, avoid reading all shards of the table
+		 * again, as doing that for each shard takes quadratic time.
+		 *
+		 * Other Citus operations cannot add shards to the table in the meantime
+		 * because our caller holds a lock on it until the end of the transaction.
+		 */
+		if (LastShardRangeCheck.relationId == relationId &&
+			FullTransactionIdEquals(LastShardRangeCheck.transactionId,
+									GetCurrentFullTransactionIdIfAny()) &&
+			LastShardRangeCheck.commandId == GetCurrentCommandId(false) &&
+			LastShardRangeCheck.highestShardMaxValue < shardMinValueInt)
+		{
+			return highestShardMaxValue;
+		}
+
 		/*
 		 * We are only dealing with hash distributed tables, that's why we
 		 * can hard code data type and typemod.
@@ -3849,6 +3904,7 @@ EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
 		const int intervalTypeId = INT4OID;
 		const int intervalTypeMod = -1;
 
+		List *distShardTupleList = LookupDistShardTuples(relationId);
 		Relation distShardRelation = table_open(DistShardRelationId(), AccessShareLock);
 		TupleDesc distShardTupleDesc = RelationGetDescr(distShardRelation);
 
@@ -3890,10 +3946,14 @@ EnsureShardMetadataIsSane(Oid relationId, int64 shardId, char storageType,
 									   "%ld and %ld", get_rel_name(relationId),
 									   shardId, shardInterval->shardId)));
 			}
+
+			highestShardMaxValue = Max(highestShardMaxValue, DatumGetInt32(secondMax));
 		}
 
 		table_close(distShardRelation, NoLock);
 	}
+
+	return highestShardMaxValue;
 }
 
 

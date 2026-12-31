@@ -205,6 +205,22 @@ BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
 	SELECT citus_internal.update_placement_metadata(1420007, 10000, 11111);
 ROLLBACK;
 
+-- if the checks are skipped for a shard, the next one should still be compared with
+-- all the other shards
+\c - postgres - :worker_1_port
+SET search_path TO metadata_sync_helpers;
+BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+	SELECT assign_distributed_transaction_id(0, 8, '2021-07-09 15:41:55.542377+02');
+	SET application_name to 'citus_internal gpid=10000000001';
+	\set VERBOSITY terse
+	SELECT citus_internal.add_partition_metadata ('test_2'::regclass, 'h', 'col_1', 0, 's');
+	SET ROLE metadata_sync_helper_role;
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420000, 't'::"char", '51', '60');
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420001, 't'::"char", '10', '20');
+	RESET ROLE;
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420002, 't'::"char", '55', '58');
+ROLLBACK;
+
 -- non-existing users should fail to pass the checks
 \c - postgres - :worker_1_port
 SET search_path TO metadata_sync_helpers;
@@ -367,6 +383,45 @@ BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
 	SELECT citus_internal.add_shard_metadata(relationname, shardid, storagetype, shardminvalue, shardmaxvalue) FROM shard_data;
 ROLLBACK;
 
+-- shards can be added in any order as long as they do not overlap, but then we
+-- should not only compare a shard with the one that is added right before it
+BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+	SELECT assign_distributed_transaction_id(0, 8, '2021-07-09 15:41:55.542377+02');
+	SET application_name to 'citus_internal gpid=10000000001';
+	\set VERBOSITY terse
+	WITH shard_data(relationname, shardid, storagetype, shardminvalue, shardmaxvalue)
+		AS (VALUES ('test_2'::regclass, 1420000::bigint, 't'::"char", '10'::text, '20'::text),
+				   ('test_2'::regclass, 1420001::bigint, 't'::"char", '51'::text, '60'::text),
+				   ('test_2'::regclass, 1420002::bigint, 't'::"char", '21'::text, '30'::text),
+				   ('test_2'::regclass, 1420003::bigint, 't'::"char", '55'::text, '58'::text))
+	SELECT citus_internal.add_shard_metadata(relationname, shardid, storagetype, shardminvalue, shardmaxvalue) FROM shard_data;
+ROLLBACK;
+
+-- also when we add shards of another table in between
+BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+	SELECT assign_distributed_transaction_id(0, 8, '2021-07-09 15:41:55.542377+02');
+	SET application_name to 'citus_internal gpid=10000000001';
+	\set VERBOSITY terse
+	WITH shard_data(relationname, shardid, storagetype, shardminvalue, shardmaxvalue)
+		AS (VALUES ('test_2'::regclass, 1420000::bigint, 't'::"char", '51'::text, '60'::text),
+				   ('test_3'::regclass, 1420001::bigint, 't'::"char", '10'::text, '20'::text),
+				   ('test_2'::regclass, 1420002::bigint, 't'::"char", '55'::text, '58'::text))
+	SELECT citus_internal.add_shard_metadata(relationname, shardid, storagetype, shardminvalue, shardmaxvalue) FROM shard_data;
+ROLLBACK;
+
+-- also when rolling back to a savepoint brings back a shard that we deleted
+BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+	SELECT assign_distributed_transaction_id(0, 8, '2021-07-09 15:41:55.542377+02');
+	SET application_name to 'citus_internal gpid=10000000001';
+	\set VERBOSITY terse
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420000, 't'::"char", '51', '60');
+	SAVEPOINT before_delete;
+	SELECT citus_internal.delete_shard_metadata(1420000);
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420001, 't'::"char", '10', '20');
+	ROLLBACK TO SAVEPOINT before_delete;
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420002, 't'::"char", '55', '58');
+ROLLBACK;
+
 -- Now let's check valid pg_dist_object updates
 
 -- check with non-existing object type
@@ -500,6 +555,17 @@ BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
 	WITH shard_data(relationname, shardid, storagetype, shardminvalue, shardmaxvalue)
 		AS (VALUES ('test_2'::regclass, 1420001::bigint, 't'::"char", '20'::text, '30'::text))
 	SELECT citus_internal.add_shard_metadata(relationname, shardid, storagetype, shardminvalue, shardmaxvalue) FROM shard_data;
+ROLLBACK;
+
+-- we notice if an existing shard is modified after adding the last shard
+BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+	SELECT assign_distributed_transaction_id(0, 8, '2021-07-09 15:41:55.542377+02');
+	SET application_name to 'citus_internal gpid=10000000001';
+	\set VERBOSITY terse
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420000, 't'::"char", '10', '20');
+	-- manually extend the range of the shard, otherwise not likely
+	UPDATE pg_dist_shard SET shardmaxvalue = '60' WHERE shardid = 1420000;
+	SELECT citus_internal.add_shard_metadata('test_2'::regclass, 1420001, 't'::"char", '55', '58');
 ROLLBACK;
 
 \c - metadata_sync_helper_role - :worker_1_port
