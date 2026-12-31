@@ -185,8 +185,17 @@ FROM (SELECT pg_backend_pid() AS pid FROM many_shards
 SELECT min(connection_count()), max(connection_count()) FROM few_shards;
 COMMIT;
 
--- after 5 seconds, we assume that the nodes are not busy anymore
+-- After 5 seconds, the nodes might not be busy anymore. However, all connections took 1
+-- second so far, so new ones would probably not be ready before the tasks are finished.
 SELECT pg_sleep(5.1);
+BEGIN;
+SET LOCAL citus.executor_slow_start_interval TO '300ms';
+SELECT count(*) FROM many_shards WHERE pg_sleep(0.03) IS NOT NULL;
+SELECT min(connection_count()), max(connection_count()) FROM few_shards;
+COMMIT;
+
+-- As long as no task has finished, we do not know how long the tasks take, so we open
+-- connections.
 BEGIN;
 SELECT count(*) FROM few_shards WHERE pg_sleep(0.2) IS NOT NULL;
 SELECT min(connection_count()) > 1 AS opened_more_connections FROM few_shards;

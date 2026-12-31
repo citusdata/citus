@@ -64,7 +64,7 @@
 #define VERY_SLOW_ESTABLISHMENT_TIME_MS 400
 
 /*
- * How long the measured times count. After that, the nodes might not be busy anymore, so
+ * How long the last two times count. After that, the nodes might not be busy anymore, so
  * a slow connection does not say anything about the present. If they turn out to be still
  * busy (it takes longer than MAX_NORMAL_ESTABLISHMENT_TIME_MS again), the times count
  * twice as long as before, up to the maximum. Without that, the attempts of many sessions
@@ -74,11 +74,19 @@
 #define MAX_ESTABLISHMENT_TIME_MAX_AGE_MS 20000
 
 /*
- * When the measured times do not count anymore, we expect at most this factor times the
- * normal time, and at most MAX_NORMAL_ESTABLISHMENT_TIME_MS. We do not expect the normal
- * time, because connections that we establish at the same time slow each other down, even
- * if the nodes are not busy.
+ * Connections that we establish at the same time slow each other down, even if the nodes
+ * are not busy. That has two consequences:
+ *
+ * It probably takes PARALLEL_ESTABLISHMENT_TIME_FACTOR times as long as for the fastest
+ * connection of the session until several connections are ready, but at most
+ * MAX_NORMAL_ESTABLISHMENT_TIME_MS. If even the fastest connection took longer than
+ * that, we expect its time.
+ *
+ * When the last two times do not count anymore, we do not expect the normal time for the
+ * next connection, but at most RETRY_ESTABLISHMENT_TIME_FACTOR times that, and at most
+ * MAX_NORMAL_ESTABLISHMENT_TIME_MS.
  */
+#define PARALLEL_ESTABLISHMENT_TIME_FACTOR 2.0
 #define RETRY_ESTABLISHMENT_TIME_FACTOR 1.5
 
 
@@ -379,9 +387,9 @@ StartNodeUserDatabaseConnection(uint32 flags, const char *hostname, int32 port,
 		entry->metadataConnection = NULL;
 
 		/* until we have measured something, we do not assume that the node is busy */
-		entry->normalEstablishmentTime = MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0;
-		entry->latestEstablishmentTime = entry->normalEstablishmentTime;
-		entry->previousEstablishmentTime = entry->normalEstablishmentTime;
+		entry->fastestEstablishmentTime = MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0;
+		entry->latestEstablishmentTime = entry->fastestEstablishmentTime;
+		entry->previousEstablishmentTime = entry->fastestEstablishmentTime;
 		entry->establishmentTimeMaxAge = MIN_ESTABLISHMENT_TIME_MAX_AGE_MS;
 		INSTR_TIME_SET_ZERO(entry->latestEstablishmentEnd);
 		entry->connections = MemoryContextAlloc(ConnectionContext,
@@ -1769,9 +1777,11 @@ RecordConnectionEstablishmentTime(MultiConnection *connection)
 	INSTR_TIME_SUBTRACT(duration, connection->connectionEstablishmentStart);
 	double establishmentTime = INSTR_TIME_GET_MICROSEC(duration);
 
-	entry->normalEstablishmentTime =
-		Max(MIN_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0,
-			Min(entry->normalEstablishmentTime, establishmentTime));
+	bool firstMeasurement = INSTR_TIME_IS_ZERO(entry->latestEstablishmentEnd);
+
+	entry->fastestEstablishmentTime =
+		firstMeasurement ? establishmentTime :
+		Min(entry->fastestEstablishmentTime, establishmentTime);
 
 	if (establishmentTime <= MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0)
 	{
@@ -1806,7 +1816,7 @@ RecordConnectionEstablishmentTime(MultiConnection *connection)
 		entry->previousEstablishmentTime = entry->latestEstablishmentTime;
 		entry->latestEstablishmentTime = establishmentTime;
 
-		if (INSTR_TIME_IS_ZERO(entry->latestEstablishmentEnd) &&
+		if (firstMeasurement &&
 			establishmentTime >= VERY_SLOW_ESTABLISHMENT_TIME_MS * 1000.0)
 		{
 			/* do not wait for a second slow round to conclude that the node is busy */
@@ -1826,7 +1836,28 @@ RecordConnectionEstablishmentTime(MultiConnection *connection)
 double
 NormalConnectionEstablishmentTime(MultiConnection *connection)
 {
-	return connection->connectionHashEntry->normalEstablishmentTime;
+	double fastestEstablishmentTime =
+		connection->connectionHashEntry->fastestEstablishmentTime;
+
+	return Max(MIN_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0,
+			   Min(fastestEstablishmentTime, MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0));
+}
+
+
+/*
+ * ParallelConnectionEstablishmentTime returns how long it probably takes until several
+ * connections to the same node, user and database as the given connection are ready if
+ * we establish them at the same time and the nodes are not busy, in microseconds.
+ */
+double
+ParallelConnectionEstablishmentTime(MultiConnection *connection)
+{
+	double fastestEstablishmentTime =
+		connection->connectionHashEntry->fastestEstablishmentTime;
+
+	return Max(fastestEstablishmentTime,
+			   Min(PARALLEL_ESTABLISHMENT_TIME_FACTOR * fastestEstablishmentTime,
+				   MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0));
 }
 
 
@@ -1840,6 +1871,7 @@ double
 EstimateConnectionEstablishmentTime(MultiConnection *connection)
 {
 	ConnectionHashEntry *entry = connection->connectionHashEntry;
+	double normalEstablishmentTime = NormalConnectionEstablishmentTime(connection);
 
 	/*
 	 * A single slow round could be a coincidence. We only expect more than the normal
@@ -1848,14 +1880,14 @@ EstimateConnectionEstablishmentTime(MultiConnection *connection)
 	 */
 	double establishmentTime =
 		Min(entry->latestEstablishmentTime,
-			Max(entry->previousEstablishmentTime, entry->normalEstablishmentTime));
+			Max(entry->previousEstablishmentTime, normalEstablishmentTime));
 
 	double age = MillisecondsPassedSince(entry->latestEstablishmentEnd);
 	if (age > entry->establishmentTimeMaxAge)
 	{
 		/* if the nodes were busy, they might not be busy anymore */
 		return Min(establishmentTime,
-				   Min(RETRY_ESTABLISHMENT_TIME_FACTOR * entry->normalEstablishmentTime,
+				   Min(RETRY_ESTABLISHMENT_TIME_FACTOR * normalEstablishmentTime,
 					   MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0));
 	}
 

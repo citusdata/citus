@@ -2907,8 +2907,8 @@ CostEffectiveConnectionCount(WorkerPool *workerPool, int newConnectionCount)
  * connections are worth the time that it takes to establish them.
  *
  * Once a task has finished, we can tell whether the existing connections finish all
- * tasks before a new connection could finish its first one. In that case, none of them
- * are worth it. Otherwise, all of them usually are.
+ * tasks before the new connections are ready and could finish one. In that case, none of
+ * them are worth it. Otherwise, all of them usually are.
  *
  * However, if it takes longer than normal to establish a connection, the nodes are
  * probably busy. New backends then mainly take CPU time away from other queries, and the
@@ -2949,10 +2949,14 @@ WorthwhileConnectionCount(WorkerPool *workerPool, int newConnectionCount)
 		remainingTimeOfRunningTasks = longestRunningTaskTime;
 	}
 
+	/* by default, the execution waits for all connections that it starts to establish */
+	double timeUntilAllAreReady =
+		Max(establishmentTime, ParallelConnectionEstablishmentTime(connection));
+
 	if (UsingExistingSessionsCheaperThanEstablishingNewConnections(workerPool,
 																   remainingTimeOfRunningTasks,
 																   taskExecutionTime,
-																   establishmentTime))
+																   timeUntilAllAreReady))
 	{
 		return 0;
 	}

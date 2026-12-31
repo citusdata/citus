@@ -274,18 +274,18 @@ typedef struct ConnectionHashEntry
 	MultiConnection *metadataConnection;
 
 	/*
-	 * How long it normally takes to establish a connection, and how long it took to
-	 * establish the fastest one of each of the last two rounds, in microseconds. A
-	 * round consists of connections that we established at the same time.
+	 * How long it took to establish the fastest connection so far, and the fastest one
+	 * of each of the last two rounds, in microseconds. A round consists of connections
+	 * that we established at the same time.
 	 */
-	double normalEstablishmentTime;
+	double fastestEstablishmentTime;
 	double latestEstablishmentTime;
 	double previousEstablishmentTime;
 
 	/* when the latest connection was ready */
 	instr_time latestEstablishmentEnd;
 
-	/* how long the measured times count, in milliseconds */
+	/* how long the last two times count, in milliseconds */
 	int establishmentTimeMaxAge;
 
 	/* connections list is valid or not */
@@ -373,6 +373,7 @@ extern void ClaimConnectionExclusively(MultiConnection *connection);
 extern void UnclaimConnection(MultiConnection *connection);
 extern void MarkConnectionConnected(MultiConnection *connection, bool newConnection);
 extern double NormalConnectionEstablishmentTime(MultiConnection *connection);
+extern double ParallelConnectionEstablishmentTime(MultiConnection *connection);
 extern double EstimateConnectionEstablishmentTime(MultiConnection *connection);
 
 /* waiteventset utilities */
