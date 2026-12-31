@@ -97,7 +97,6 @@
 #include "distributed/version_compat.h"
 
 bool EnableRecurringOuterJoinPushdown = true;
-bool EnableOuterJoinsWithPseudoconstantQualsPrePG17 = false;
 
 /*
  * RecursivePlanningContext is used to recursively plan subqueries
