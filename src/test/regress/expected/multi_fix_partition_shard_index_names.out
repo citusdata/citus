@@ -726,7 +726,62 @@ RESET citus.log_remote_commands;
 DROP INDEX i4_renamed CASCADE;
 ALTER TABLE parent_table DROP CONSTRAINT pkey_cst CASCADE;
 ALTER TABLE parent_table DROP CONSTRAINT unique_cst CASCADE;
+-- the partition does not have to be colocated with its parent, but we should still
+-- fix the index names
+SET citus.next_shard_id TO 915100;
+SET citus.shard_count TO 3;
+CREATE TABLE not_colocated_parent (dist_col int, another_col int, partition_col timestamp) PARTITION BY RANGE (partition_col);
+SELECT create_distributed_table('not_colocated_parent', 'dist_col', colocate_with=>'none');
+ create_distributed_table
+---------------------------------------------------------------------
+
+(1 row)
+
+CREATE TABLE colocated_partition PARTITION OF not_colocated_parent FOR VALUES FROM ('2018-01-01') TO ('2019-01-01');
+CREATE TABLE not_colocated_partition PARTITION OF not_colocated_parent FOR VALUES FROM ('2019-01-01') TO ('2020-01-01');
+SELECT update_distributed_table_colocation('not_colocated_partition', colocate_with=>'none');
+ update_distributed_table_colocation
+---------------------------------------------------------------------
+
+(1 row)
+
+-- split the first shard of the parent, so that the partition has fewer shards and none of
+-- its shards are at the same index as the parent shard that they are attached to
+SELECT nodeid AS worker_1_node FROM pg_dist_node WHERE nodeport = :worker_1_port \gset
+SELECT nodeid AS worker_2_node FROM pg_dist_node WHERE nodeport = :worker_2_port \gset
+SELECT citus_split_shard_by_split_points(915100, ARRAY['-2000000000'], ARRAY[:worker_1_node, :worker_2_node], 'block_writes');
+ citus_split_shard_by_split_points
+---------------------------------------------------------------------
+
+(1 row)
+
+SET client_min_messages TO WARNING;
+CALL citus_cleanup_orphaned_resources();
+RESET client_min_messages;
+CREATE INDEX not_colocated_idx_1 ON not_colocated_parent(another_col);
+-- same if they are in the same colocation group but do not have the same shards, which
+-- might happen if we change the colocation while splitting the shard
+SELECT colocationid AS old_colocation_id FROM pg_dist_partition WHERE logicalrelid = 'not_colocated_partition'::regclass \gset
+UPDATE pg_dist_partition SET colocationid = (
+    SELECT colocationid FROM pg_dist_partition WHERE logicalrelid = 'not_colocated_parent'::regclass
+) WHERE logicalrelid = 'not_colocated_partition'::regclass;
+CREATE INDEX not_colocated_idx_2 ON not_colocated_parent(partition_col);
+UPDATE pg_dist_partition SET colocationid = :old_colocation_id WHERE logicalrelid = 'not_colocated_partition'::regclass;
+-- check that index names are correct (the first shard of the partition is not there
+-- anymore, it has been dropped together with the old shard of the parent)
+SELECT result FROM run_command_on_workers($$
+    SELECT string_agg(indexname, ', ' ORDER BY indexname) FROM pg_indexes
+    WHERE schemaname = 'fix_idx_names' AND tablename LIKE 'not_colocated_partition_%'
+$$) ORDER BY nodeport;
+                                              result
+---------------------------------------------------------------------
+ not_colocated_partition_another_col_idx_915108, not_colocated_partition_partition_col_idx_915108
+ not_colocated_partition_another_col_idx_915107, not_colocated_partition_partition_col_idx_915107
+(2 rows)
+
+DROP TABLE not_colocated_parent;
 SET client_min_messages TO WARNING;
 DROP SCHEMA fix_idx_names CASCADE;
+DROP USER user1;
 SET client_min_messages TO WARNING;
 DROP EXTENSION citus_columnar CASCADE;

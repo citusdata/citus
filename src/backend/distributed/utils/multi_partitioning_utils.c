@@ -58,7 +58,8 @@ static List * WorkerFixPartitionConstraintCommandList(Oid relationId, uint64 sha
 static void CreateFixPartitionShardIndexNames(Oid parentRelationId,
 											  Oid partitionRelationId,
 											  Oid parentIndexOid);
-static List * WorkerFixPartitionShardIndexNamesCommandList(uint64 parentShardId,
+static List * WorkerFixPartitionShardIndexNamesCommandList(ShardInterval *
+														   parentShardInterval,
 														   List *indexIdList,
 														   Oid partitionRelationId);
 static List * WorkerFixPartitionShardIndexNamesCommandListForParentShardIndex(char *
@@ -66,13 +67,21 @@ static List * WorkerFixPartitionShardIndexNamesCommandListForParentShardIndex(ch
 																			  Oid
 																			  parentIndexId,
 																			  Oid
-																			  partitionRelationId);
+																			  partitionRelationId,
+																			  ShardInterval
+																			  *
+																			  parentShardInterval);
 static List * WorkerFixPartitionShardIndexNamesCommandListForPartitionIndex(Oid
 																			partitionIndexId,
 																			char *
 																			qualifiedParentShardIndexName,
 																			Oid
-																			partitionId);
+																			partitionId,
+																			ShardInterval
+																			*
+																			parentShardInterval);
+static List * PartitionShardListForParentShard(Oid partitionId,
+											   ShardInterval *parentShardInterval);
 static List * CheckConstraintNameListForRelation(Oid relationId);
 static bool RelationHasConstraint(Oid relationId, char *constraintName);
 static char * RenameConstraintCommand(Oid relationId, char *constraintName,
@@ -182,7 +191,7 @@ worker_fix_pre_citus10_partitioned_table_constraint_names(PG_FUNCTION_ARGS)
  *      generate qualifiedParentShardIndexName -> parentShardIndex
  *      foreach inheritedPartitionIndex on parentIndex:
  *          get table relation of inheritedPartitionIndex -> partitionId
- *          foreach partitionShard in shardListOfPartitionid:
+ *          foreach partitionShard of partitionId that might be attached to parentShard:
  *              generate qualifiedPartitionShardName -> partitionShard
  *              generate newPartitionShardIndexName
  *              (the following happens in the worker node)
@@ -573,7 +582,7 @@ CreateFixPartitionShardIndexNames(Oid parentRelationId, Oid partitionRelationId,
 		uint64 parentShardId = parentShardInterval->shardId;
 
 		List *queryStringList =
-			WorkerFixPartitionShardIndexNamesCommandList(parentShardId,
+			WorkerFixPartitionShardIndexNamesCommandList(parentShardInterval,
 														 parentIndexIdList,
 														 partitionRelationId);
 		if (queryStringList != NIL)
@@ -614,7 +623,7 @@ CreateFixPartitionShardIndexNames(Oid parentRelationId, Oid partitionRelationId,
  * all child index names of parent indexes on given shard of parent partitioned table.
  */
 static List *
-WorkerFixPartitionShardIndexNamesCommandList(uint64 parentShardId,
+WorkerFixPartitionShardIndexNamesCommandList(ShardInterval *parentShardInterval,
 											 List *parentIndexIdList,
 											 Oid partitionRelationId)
 {
@@ -629,17 +638,18 @@ WorkerFixPartitionShardIndexNamesCommandList(uint64 parentShardId,
 
 		/*
 		 * Get the qualified name of the corresponding index of given parent index
-		 * in the parent shard with given parentShardId
+		 * in the given parent shard
 		 */
 		char *parentIndexName = get_rel_name(parentIndexId);
 		char *parentShardIndexName = pstrdup(parentIndexName);
-		AppendShardIdToName(&parentShardIndexName, parentShardId);
+		AppendShardIdToName(&parentShardIndexName, parentShardInterval->shardId);
 		Oid schemaId = get_rel_namespace(parentIndexId);
 		char *schemaName = get_namespace_name(schemaId);
 		char *qualifiedParentShardIndexName = quote_qualified_identifier(schemaName,
 																		 parentShardIndexName);
 		List *commands = WorkerFixPartitionShardIndexNamesCommandListForParentShardIndex(
-			qualifiedParentShardIndexName, parentIndexId, partitionRelationId);
+			qualifiedParentShardIndexName, parentIndexId, partitionRelationId,
+			parentShardInterval);
 		commandList = list_concat(commandList, commands);
 	}
 
@@ -660,7 +670,9 @@ static List *
 WorkerFixPartitionShardIndexNamesCommandListForParentShardIndex(char *
 																qualifiedParentShardIndexName,
 																Oid parentIndexId, Oid
-																partitionRelationId)
+																partitionRelationId,
+																ShardInterval *
+																parentShardInterval)
 {
 	List *commandList = NIL;
 
@@ -680,7 +692,8 @@ WorkerFixPartitionShardIndexNamesCommandListForParentShardIndex(char *
 		{
 			List *commands =
 				WorkerFixPartitionShardIndexNamesCommandListForPartitionIndex(
-					partitionIndexId, qualifiedParentShardIndexName, partitionId);
+					partitionIndexId, qualifiedParentShardIndexName, partitionId,
+					parentShardInterval);
 			commandList = list_concat(commandList, commands);
 		}
 	}
@@ -697,7 +710,9 @@ static List *
 WorkerFixPartitionShardIndexNamesCommandListForPartitionIndex(Oid partitionIndexId,
 															  char *
 															  qualifiedParentShardIndexName,
-															  Oid partitionId)
+															  Oid partitionId,
+															  ShardInterval *
+															  parentShardInterval)
 {
 	List *commandList = NIL;
 
@@ -705,7 +720,8 @@ WorkerFixPartitionShardIndexNamesCommandListForPartitionIndex(Oid partitionIndex
 	char *partitionIndexName = get_rel_name(partitionIndexId);
 	char *partitionName = get_rel_name(partitionId);
 	char *partitionSchemaName = get_namespace_name(get_rel_namespace(partitionId));
-	List *partitionShardIntervalList = LoadShardIntervalList(partitionId);
+	List *partitionShardIntervalList =
+		PartitionShardListForParentShard(partitionId, parentShardInterval);
 
 	ShardInterval *partitionShardInterval = NULL;
 	foreach_declared_ptr(partitionShardInterval, partitionShardIntervalList)
@@ -739,6 +755,38 @@ WorkerFixPartitionShardIndexNamesCommandListForPartitionIndex(Oid partitionIndex
 	}
 
 	return commandList;
+}
+
+
+/*
+ * PartitionShardListForParentShard returns the list of shards of the given partition
+ * that might be attached to the given shard of its parent.
+ *
+ * A partition has to be colocated with its parent when we attach it, and we attach its
+ * shards to the parent shards in the same order. So normally, only the shard at the same
+ * index can be attached to the parent shard. However, Citus local tables do not have a
+ * colocation group, and update_distributed_table_colocation() might have changed the
+ * colocation of only one of the two tables. So, if the shard at the same index is not
+ * colocated with the parent shard, we don't make any assumptions and return all shards.
+ */
+static List *
+PartitionShardListForParentShard(Oid partitionId, ShardInterval *parentShardInterval)
+{
+	CitusTableCacheEntry *partitionCacheEntry = GetCitusTableCacheEntry(partitionId);
+	int shardIndex = parentShardInterval->shardIndex;
+
+	if (shardIndex < partitionCacheEntry->shardIntervalArrayLength)
+	{
+		ShardInterval *partitionShardInterval =
+			partitionCacheEntry->sortedShardIntervalArray[shardIndex];
+
+		if (ShardsColocated(parentShardInterval, partitionShardInterval))
+		{
+			return list_make1(CopyShardInterval(partitionShardInterval));
+		}
+	}
+
+	return LoadShardIntervalList(partitionId);
 }
 
 
