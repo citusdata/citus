@@ -192,6 +192,13 @@ SELECT count(*) FROM few_shards WHERE pg_sleep(0.2) IS NOT NULL;
 SELECT min(connection_count()) > 1 AS opened_more_connections FROM few_shards;
 COMMIT;
 
+-- The nodes are still busy, so the measured times now count for 10 seconds.
+SELECT pg_sleep(5.1);
+BEGIN;
+SELECT count(*) FROM few_shards WHERE pg_sleep(0.2) IS NOT NULL;
+SELECT min(connection_count()), max(connection_count()) FROM few_shards;
+COMMIT;
+
 CALL delay_new_connections(0);
 SELECT success FROM run_command_on_workers('ALTER SYSTEM RESET pre_auth_delay');
 SET client_min_messages TO WARNING;

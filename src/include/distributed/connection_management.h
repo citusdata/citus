@@ -285,6 +285,9 @@ typedef struct ConnectionHashEntry
 	/* when the latest connection was ready */
 	instr_time latestEstablishmentEnd;
 
+	/* how long the measured times count, in milliseconds */
+	int establishmentTimeMaxAge;
+
 	/* connections list is valid or not */
 	bool isValid;
 } ConnectionHashEntry;

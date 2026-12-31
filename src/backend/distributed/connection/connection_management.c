@@ -54,7 +54,7 @@
  * nodes does not know what is normal.
  */
 #define MIN_NORMAL_ESTABLISHMENT_TIME_MS 20
-#define MAX_NORMAL_ESTABLISHMENT_TIME_MS 40
+#define MAX_NORMAL_ESTABLISHMENT_TIME_MS 60
 
 /*
  * A single slow connection could be a coincidence. However, if it is the first one of the
@@ -64,10 +64,22 @@
 #define VERY_SLOW_ESTABLISHMENT_TIME_MS 400
 
 /*
- * If it took long to establish a connection because the nodes were busy, that says
- * nothing about the present after this time.
+ * How long the measured times count. After that, the nodes might not be busy anymore, so
+ * a slow connection does not say anything about the present. If they turn out to be still
+ * busy (it takes longer than MAX_NORMAL_ESTABLISHMENT_TIME_MS again), the times count
+ * twice as long as before, up to the maximum. Without that, the attempts of many sessions
+ * would keep the nodes busy.
  */
-#define ESTABLISHMENT_TIME_MAX_AGE_MS 5000
+#define MIN_ESTABLISHMENT_TIME_MAX_AGE_MS 5000
+#define MAX_ESTABLISHMENT_TIME_MAX_AGE_MS 20000
+
+/*
+ * When the measured times do not count anymore, we expect at most this factor times the
+ * normal time, and at most MAX_NORMAL_ESTABLISHMENT_TIME_MS. We do not expect the normal
+ * time, because connections that we establish at the same time slow each other down, even
+ * if the nodes are not busy.
+ */
+#define RETRY_ESTABLISHMENT_TIME_FACTOR 1.5
 
 
 int NodeConnectionTimeout = 30000;
@@ -370,6 +382,7 @@ StartNodeUserDatabaseConnection(uint32 flags, const char *hostname, int32 port,
 		entry->normalEstablishmentTime = MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0;
 		entry->latestEstablishmentTime = entry->normalEstablishmentTime;
 		entry->previousEstablishmentTime = entry->normalEstablishmentTime;
+		entry->establishmentTimeMaxAge = MIN_ESTABLISHMENT_TIME_MAX_AGE_MS;
 		INSTR_TIME_SET_ZERO(entry->latestEstablishmentEnd);
 		entry->connections = MemoryContextAlloc(ConnectionContext,
 												sizeof(dlist_head));
@@ -1760,6 +1773,12 @@ RecordConnectionEstablishmentTime(MultiConnection *connection)
 		Max(MIN_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0,
 			Min(entry->normalEstablishmentTime, establishmentTime));
 
+	if (establishmentTime <= MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0)
+	{
+		/* even if an earlier connection of the same round took longer */
+		entry->establishmentTimeMaxAge = MIN_ESTABLISHMENT_TIME_MAX_AGE_MS;
+	}
+
 	if (INSTR_TIME_GET_MICROSEC(connection->connectionEstablishmentStart) <
 		INSTR_TIME_GET_MICROSEC(entry->latestEstablishmentEnd))
 	{
@@ -1772,6 +1791,18 @@ RecordConnectionEstablishmentTime(MultiConnection *connection)
 	}
 	else
 	{
+		instr_time age = connection->connectionEstablishmentStart;
+		INSTR_TIME_SUBTRACT(age, entry->latestEstablishmentEnd);
+
+		if (Min(entry->latestEstablishmentTime, establishmentTime) >
+			MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0 &&
+			INSTR_TIME_GET_MILLISEC(age) > entry->establishmentTimeMaxAge)
+		{
+			/* the node was busy, and after a while it still is */
+			entry->establishmentTimeMaxAge = Min(2 * entry->establishmentTimeMaxAge,
+												 MAX_ESTABLISHMENT_TIME_MAX_AGE_MS);
+		}
+
 		entry->previousEstablishmentTime = entry->latestEstablishmentTime;
 		entry->latestEstablishmentTime = establishmentTime;
 
@@ -1803,7 +1834,7 @@ NormalConnectionEstablishmentTime(MultiConnection *connection)
  * EstimateConnectionEstablishmentTime returns how long it probably takes at the moment
  * to establish a connection to the same node, user and database as the given
  * connection, in microseconds. If that is longer than normal, the nodes are probably
- * busy.
+ * busy, or they were busy the last time that we established a connection.
  */
 double
 EstimateConnectionEstablishmentTime(MultiConnection *connection)
@@ -1819,11 +1850,13 @@ EstimateConnectionEstablishmentTime(MultiConnection *connection)
 		Min(entry->latestEstablishmentTime,
 			Max(entry->previousEstablishmentTime, entry->normalEstablishmentTime));
 
-	if (MillisecondsPassedSince(entry->latestEstablishmentEnd) >
-		ESTABLISHMENT_TIME_MAX_AGE_MS)
+	double age = MillisecondsPassedSince(entry->latestEstablishmentEnd);
+	if (age > entry->establishmentTimeMaxAge)
 	{
 		/* if the nodes were busy, they might not be busy anymore */
-		return Min(establishmentTime, entry->normalEstablishmentTime);
+		return Min(establishmentTime,
+				   Min(RETRY_ESTABLISHMENT_TIME_FACTOR * entry->normalEstablishmentTime,
+					   MAX_NORMAL_ESTABLISHMENT_TIME_MS * 1000.0));
 	}
 
 	return establishmentTime;
