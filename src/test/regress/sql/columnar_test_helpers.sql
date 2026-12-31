@@ -177,6 +177,11 @@ RETURNS boolean
 LANGUAGE C STRICT
 AS 'citus', $$test_columnar_metadata_xmin_aborted$$;
 
+CREATE FUNCTION test_complete_stripe_reservation(regclass)
+RETURNS boolean
+LANGUAGE C STRICT
+AS 'citus', $$test_columnar_complete_stripe_reservation$$;
+
 -- XID 2147485000 belongs to pg_xact segment 0800, which does not exist in a
 -- fresh regression cluster. Tuple hint bits must therefore be sufficient to
 -- determine the status without consulting pg_xact.
