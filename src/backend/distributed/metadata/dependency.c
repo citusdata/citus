@@ -20,6 +20,7 @@
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_attrdef.h"
 #include "catalog/pg_auth_members.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_class.h"
@@ -28,10 +29,13 @@
 #include "catalog/pg_extension_d.h"
 #include "catalog/pg_foreign_data_wrapper_d.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_policy.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_rewrite.h"
 #include "catalog/pg_rewrite_d.h"
 #include "catalog/pg_shdepend.h"
+#include "catalog/pg_statistic_ext.h"
+#include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
 #include "common/hashfn.h"
@@ -137,6 +141,10 @@ static List * GetRelationTriggerFunctionDependencyList(Oid relationId);
 static List * GetPublicationRelationsDependencyList(Oid relationId);
 static List * GetRelationStatsSchemaDependencyList(Oid relationId);
 static List * GetRelationIndicesDependencyList(Oid relationId);
+static List * GetCitusTableSubobjectDependencyList(Oid relationId);
+static ObjectAddress GetObjectThatCreatesType(Oid typeId);
+static List * GetTableSubobjectList(Oid relationId);
+static List * GetTablePolicyIdList(Oid relationId);
 static DependencyDefinition * CreateObjectAddressDependencyDef(Oid classId, Oid objectId);
 static List * GetTypeConstraintDependencyDefinition(Oid typeId);
 static List * CreateObjectAddressDependencyDefList(Oid classId, List *objectIdList);
@@ -609,7 +617,8 @@ MarkObjectVisited(ObjectAddressCollector *collector, ObjectAddress target)
 
 
 /*
- * CollectObjectAddress adds an ObjectAddress to the collector.
+ * CollectObjectAddress adds an ObjectAddress to the collector, unless it is already
+ * collected.
  */
 static void
 CollectObjectAddress(ObjectAddressCollector *collector, const ObjectAddress *collect)
@@ -621,11 +630,14 @@ CollectObjectAddress(ObjectAddressCollector *collector, const ObjectAddress *col
 														   collect,
 														   HASH_ENTER, &found);
 
-	if (!found)
+	if (found)
 	{
-		/* copy object address in */
-		*address = *collect;
+		/* objects in a circular dependency are reached more than once */
+		return;
 	}
+
+	/* copy object address in */
+	*address = *collect;
 
 	/* add to list*/
 	collector->dependencyList = lappend(collector->dependencyList, address);
@@ -1771,7 +1783,9 @@ ExpandCitusSupportedTypes(ObjectAddressCollector *collector, ObjectAddress targe
  * propagation to a newly-activated node. For roles, it additionally treats
  * grantors of membership tuples as dependencies so that a role used as a
  * grantor is created on the new node before the grantee role. This is what
- * fixes issue #8425.
+ * fixes issue #8425. For Citus tables, it additionally returns the distributed
+ * objects that their defaults, check constraints, policies, triggers and
+ * extended statistics depend on, see GetCitusTableSubobjectDependencyList.
  *
  * This expansion must NOT be used by the generic dependency-collection paths
  * (creation, cycle-detection, DDL propagation) because mutually-granted roles
@@ -1787,7 +1801,16 @@ ExpandCitusSupportedTypesForNodeActivation(ObjectAddressCollector *collector,
 		return ExpandRolesToGroups(target.objectId, true);
 	}
 
-	return ExpandCitusSupportedTypes(collector, target);
+	List *result = ExpandCitusSupportedTypes(collector, target);
+
+	if (target.classId == RelationRelationId)
+	{
+		List *subobjectDependencyList =
+			GetCitusTableSubobjectDependencyList(target.objectId);
+		result = list_concat(result, subobjectDependencyList);
+	}
+
+	return result;
 }
 
 
@@ -2061,6 +2084,217 @@ GetRelationIndicesDependencyList(Oid relationId)
 {
 	List *indexIds = ExecuteFunctionOnEachTableIndex(relationId, CollectIndexOids, 0);
 	return CreateObjectAddressDependencyDefList(RelationRelationId, indexIds);
+}
+
+
+/*
+ * GetCitusTableSubobjectDependencyList returns the distributed objects that the column
+ * defaults, check constraints, policies, triggers and extended statistics of the given
+ * relation depend on, if it is a Citus table. We create those together with the table, so
+ * the objects returned here should be created before it.
+ *
+ * ExpandCitusSupportedTypes does not return all of them. For example, it misses the types
+ * and roles that a policy depends on, and also the functions if the policy does not refer
+ * to any column.
+ */
+static List *
+GetCitusTableSubobjectDependencyList(Oid relationId)
+{
+	if (!IsCitusTableViaCatalog(relationId) || IsTableOwnedByExtension(relationId))
+	{
+		/* metadata sync does not create the subobjects of such relations */
+		return NIL;
+	}
+
+	List *dependencyList = NIL;
+	List *subobjectList = GetTableSubobjectList(relationId);
+
+	DependencyDefinition *subobject = NULL;
+	foreach_declared_ptr(subobject, subobjectList)
+	{
+		ObjectAddress subobjectAddress = DependencyDefinitionObjectAddress(subobject);
+		List *subobjectDependencyList =
+			list_concat(DependencyDefinitionFromPgDepend(subobjectAddress),
+						DependencyDefinitionFromPgShDepend(subobjectAddress));
+
+		DependencyDefinition *subobjectDependency = NULL;
+		foreach_declared_ptr(subobjectDependency, subobjectDependencyList)
+		{
+			if (subobjectDependency->mode == DependencyPgDepend &&
+				subobjectDependency->data.pg_depend.deptype == DEPENDENCY_AUTO_EXTENSION)
+			{
+				/* only means that dropping the extension drops the subobject too */
+				continue;
+			}
+
+			ObjectAddress address =
+				DependencyDefinitionObjectAddress(subobjectDependency);
+
+			if (address.classId == TypeRelationId)
+			{
+				address = GetObjectThatCreatesType(address.objectId);
+			}
+
+			if (address.classId == RelationRelationId && address.objectId == relationId)
+			{
+				/* a subobject also depends on the table that it belongs to */
+				continue;
+			}
+
+			/* objects owned by an extension are created with the extension */
+			ObjectAddress extensionAddress = { 0 };
+			if (IsObjectAddressOwnedByExtension(&address, &extensionAddress))
+			{
+				address = extensionAddress;
+			}
+
+			if (IsAnyObjectDistributed(list_make1(&address)))
+			{
+				DependencyDefinition *dependency =
+					CreateObjectAddressDependencyDef(address.classId, address.objectId);
+				dependencyList = lappend(dependencyList, dependency);
+			}
+		}
+
+		list_free_deep(subobjectDependencyList);
+	}
+
+	list_free_deep(subobjectList);
+
+	return dependencyList;
+}
+
+
+/*
+ * GetObjectThatCreatesType returns the address of the object that creates the given type
+ * implicitly, or the address of the type itself if there is no such object.
+ *
+ * PostgreSQL creates an array type together with each type, and a composite type together
+ * with each table and view.
+ */
+static ObjectAddress
+GetObjectThatCreatesType(Oid typeId)
+{
+	ObjectAddress address = { 0 };
+
+	if (type_is_array(typeId))
+	{
+		typeId = get_element_type(typeId);
+	}
+
+	Oid relationId = get_typ_typrelid(typeId);
+	if (OidIsValid(relationId) && get_rel_relkind(relationId) != RELKIND_COMPOSITE_TYPE)
+	{
+		ObjectAddressSet(address, RelationRelationId, relationId);
+	}
+	else
+	{
+		ObjectAddressSet(address, TypeRelationId, typeId);
+	}
+
+	return address;
+}
+
+
+/*
+ * GetTableSubobjectList returns a list of DependencyDefinition objects for the column
+ * defaults, check constraints, policies, triggers and extended statistics that we create
+ * together with the given table.
+ */
+static List *
+GetTableSubobjectList(Oid relationId)
+{
+	Relation relation = RelationIdGetRelation(relationId);
+	if (!RelationIsValid(relation))
+	{
+		ereport(ERROR, (errmsg("could not open relation with OID %u", relationId)));
+	}
+
+	List *defaultIdList = NIL;
+	List *checkConstraintIdList = NIL;
+
+	TupleConstr *tupleConstraints = RelationGetDescr(relation)->constr;
+	if (tupleConstraints != NULL)
+	{
+		for (int index = 0; index < tupleConstraints->num_defval; index++)
+		{
+			AttrNumber attributeNumber = tupleConstraints->defval[index].adnum;
+			defaultIdList = lappend_oid(defaultIdList,
+										GetAttrDefaultOid(relationId, attributeNumber));
+		}
+
+		for (int index = 0; index < tupleConstraints->num_check; index++)
+		{
+			char *constraintName = tupleConstraints->check[index].ccname;
+
+			/* we do not lock the table, so the constraint could be renamed concurrently */
+			bool missingOk = true;
+			checkConstraintIdList = lappend_oid(checkConstraintIdList,
+												get_relation_constraint_oid(relationId,
+																			constraintName,
+																			missingOk));
+		}
+	}
+
+	List *statisticsIdList = RelationGetStatExtList(relation);
+	RelationClose(relation);
+
+	List *policyIdList = GetTablePolicyIdList(relationId);
+	List *triggerIdList = GetExplicitTriggerIdList(relationId);
+
+	List *subobjectList =
+		CreateObjectAddressDependencyDefList(AttrDefaultRelationId, defaultIdList);
+	subobjectList =
+		list_concat(subobjectList,
+					CreateObjectAddressDependencyDefList(ConstraintRelationId,
+														 checkConstraintIdList));
+	subobjectList =
+		list_concat(subobjectList,
+					CreateObjectAddressDependencyDefList(PolicyRelationId, policyIdList));
+	subobjectList =
+		list_concat(subobjectList,
+					CreateObjectAddressDependencyDefList(TriggerRelationId,
+														 triggerIdList));
+	subobjectList =
+		list_concat(subobjectList,
+					CreateObjectAddressDependencyDefList(StatisticExtRelationId,
+														 statisticsIdList));
+
+	return subobjectList;
+}
+
+
+/*
+ * GetTablePolicyIdList returns the OIDs of the policies on the given table.
+ */
+static List *
+GetTablePolicyIdList(Oid relationId)
+{
+	List *policyIdList = NIL;
+
+	Relation pgPolicy = table_open(PolicyRelationId, AccessShareLock);
+
+	ScanKeyData scanKey[1];
+	ScanKeyInit(&scanKey[0], Anum_pg_policy_polrelid,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(relationId));
+
+	bool useIndex = true;
+	SysScanDesc scanDescriptor = systable_beginscan(pgPolicy,
+													PolicyPolrelidPolnameIndexId,
+													useIndex, NULL, lengthof(scanKey),
+													scanKey);
+
+	HeapTuple heapTuple = NULL;
+	while (HeapTupleIsValid(heapTuple = systable_getnext(scanDescriptor)))
+	{
+		Form_pg_policy policyForm = (Form_pg_policy) GETSTRUCT(heapTuple);
+		policyIdList = lappend_oid(policyIdList, policyForm->oid);
+	}
+
+	systable_endscan(scanDescriptor);
+	table_close(pgPolicy, AccessShareLock);
+
+	return policyIdList;
 }
 
 
