@@ -32,6 +32,8 @@ extern DeferredErrorMessage * DeferErrorIfAnyObjectHasUnsupportedDependency(cons
 extern List * GetAllCitusDependedDependenciesForObject(const ObjectAddress *target);
 extern List * OrderObjectAddressListInDependencyOrder(List *objectAddressList,
 													  bool flushCaches);
+extern List * GroupObjectAddressListByCreationLevel(List *objectAddressList,
+													bool flushCaches);
 extern bool SupportedDependencyByCitus(const ObjectAddress *address);
 extern List * GetPgDependTuplesForDependingObjects(Oid targetObjectClassId,
 												   Oid targetObjectId);

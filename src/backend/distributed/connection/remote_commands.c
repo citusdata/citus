@@ -44,6 +44,8 @@ char *GrepRemoteCommands = "";
 static bool ClearResultsInternal(MultiConnection *connection, bool raiseErrors,
 								 bool discardWarnings);
 static bool FinishConnectionIO(MultiConnection *connection, bool raiseInterrupts);
+static void WaitForConnections(List *connectionList, bool raiseInterrupts,
+							   bool waitForAll);
 static WaitEventSet * BuildWaitEventSet(MultiConnection **allConnections,
 										int totalConnectionCount,
 										int pendingConnectionsStartIndex);
@@ -966,6 +968,30 @@ FinishConnectionIO(MultiConnection *connection, bool raiseInterrupts)
 void
 WaitForAllConnections(List *connectionList, bool raiseInterrupts)
 {
+	bool waitForAll = true;
+	WaitForConnections(connectionList, raiseInterrupts, waitForAll);
+}
+
+
+/*
+ * WaitForAnyConnection blocks until at least one connection in the list is no longer
+ * busy, meaning that it has a result to process or it has failed.
+ */
+void
+WaitForAnyConnection(List *connectionList, bool raiseInterrupts)
+{
+	bool waitForAll = false;
+	WaitForConnections(connectionList, raiseInterrupts, waitForAll);
+}
+
+
+/*
+ * WaitForConnections is a helper function for WaitForAllConnections() and
+ * WaitForAnyConnection().
+ */
+static void
+WaitForConnections(List *connectionList, bool raiseInterrupts, bool waitForAll)
+{
 	int totalConnectionCount = list_length(connectionList);
 	int pendingConnectionsStartIndex = 0;
 	int connectionIndex = 0;
@@ -1004,7 +1030,8 @@ WaitForAllConnections(List *connectionList, bool raiseInterrupts)
 	{
 		bool rebuildWaitEventSet = true;
 
-		while (pendingConnectionsStartIndex < totalConnectionCount)
+		while (pendingConnectionsStartIndex < totalConnectionCount &&
+			   (waitForAll || pendingConnectionsStartIndex == 0))
 		{
 			bool cancellationReceived = false;
 			int eventIndex = 0;

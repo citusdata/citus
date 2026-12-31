@@ -67,6 +67,7 @@ extern bool PutRemoteCopyEnd(MultiConnection *connection, const char *errormsg);
 
 /* waiting for multiple command results */
 extern void WaitForAllConnections(List *connectionList, bool raiseInterrupts);
+extern void WaitForAnyConnection(List *connectionList, bool raiseInterrupts);
 
 extern int SendRemotePrepare(MultiConnection *connection, const char *stmtName,
 							 const char *query, int nParams, const Oid *paramTypes);
