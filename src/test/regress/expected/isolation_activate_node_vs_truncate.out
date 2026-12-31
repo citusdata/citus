@@ -1,0 +1,92 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2-begin s2-lock-table s1-activate-node s2-truncate s2-commit
+?column?
+---------------------------------------------------------------------
+       1
+(1 row)
+
+create_reference_table
+---------------------------------------------------------------------
+
+(1 row)
+
+?column?
+---------------------------------------------------------------------
+       1
+(1 row)
+
+step s2-begin:
+ BEGIN;
+
+step s2-lock-table:
+ LOCK TABLE ref_table IN ACCESS EXCLUSIVE MODE;
+
+step s1-activate-node:
+ SELECT 1 FROM citus_activate_node('localhost', 57638);
+ <waiting ...>
+step s2-truncate: 
+ TRUNCATE ref_table;
+
+step s2-commit:
+ COMMIT;
+
+step s1-activate-node: <... completed>
+?column?
+---------------------------------------------------------------------
+       1
+(1 row)
+
+citus_remove_node
+---------------------------------------------------------------------
+
+
+(2 rows)
+
+
+starting permutation: s1-set-nontransactional-mode s2-begin s2-lock-table s1-activate-node s2-truncate s2-commit
+?column?
+---------------------------------------------------------------------
+       1
+(1 row)
+
+create_reference_table
+---------------------------------------------------------------------
+
+(1 row)
+
+?column?
+---------------------------------------------------------------------
+       1
+(1 row)
+
+step s1-set-nontransactional-mode:
+ SET citus.metadata_sync_mode TO 'nontransactional';
+
+step s2-begin:
+ BEGIN;
+
+step s2-lock-table:
+ LOCK TABLE ref_table IN ACCESS EXCLUSIVE MODE;
+
+step s1-activate-node:
+ SELECT 1 FROM citus_activate_node('localhost', 57638);
+ <waiting ...>
+step s2-truncate: 
+ TRUNCATE ref_table;
+
+step s2-commit:
+ COMMIT;
+
+step s1-activate-node: <... completed>
+?column?
+---------------------------------------------------------------------
+       1
+(1 row)
+
+citus_remove_node
+---------------------------------------------------------------------
+
+
+(2 rows)
+
