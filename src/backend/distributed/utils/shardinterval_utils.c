@@ -20,7 +20,6 @@
 #include "utils/memutils.h"
 
 #include "distributed/distributed_planner.h"
-#include "distributed/listutils.h"
 #include "distributed/metadata_cache.h"
 #include "distributed/multi_join_order.h"
 #include "distributed/pg_dist_partition.h"
@@ -461,22 +460,22 @@ CalculateUniformHashRangeIndex(int hashedValue, int shardCount)
 bool
 SingleReplicatedTable(Oid relationId)
 {
-	List *shardList = LoadShardList(relationId);
-	List *shardPlacementList = NIL;
+	CitusTableCacheEntry *cacheEntry = GetCitusTableCacheEntry(relationId);
 
 	/* we could have append/range distributed tables without shards */
-	if (list_length(shardList) == 0)
+	if (cacheEntry->shardIntervalArrayLength == 0)
 	{
 		return false;
 	}
 
-	uint64 *shardIdPointer = NULL;
-	foreach_declared_ptr(shardIdPointer, shardList)
+	/*
+	 * This function might be called once for each shard of a table, so only look at
+	 * the number of placements instead of copying all the placements of the table.
+	 */
+	for (int shardIndex = 0; shardIndex < cacheEntry->shardIntervalArrayLength;
+		 shardIndex++)
 	{
-		uint64 shardId = *shardIdPointer;
-		shardPlacementList = ShardPlacementList(shardId);
-
-		if (list_length(shardPlacementList) != 1)
+		if (cacheEntry->arrayOfPlacementArrayLengths[shardIndex] != 1)
 		{
 			return false;
 		}
