@@ -32,6 +32,23 @@
 #define WORKER_BINARY_PARTIAL_AGGREGATE_NAME "worker_binary_partial_agg"
 #define COORD_BINARY_COMBINE_AGGREGATE_NAME "coord_binary_combine_agg"
 
+/*
+ * Location set only on the coordinator combine aggregate created by the Citus
+ * planner. SQL cannot produce this value. A parsed call has a real location,
+ * and makeNode leaves 0.
+ *
+ * Reading a plan back from a string resets location to -1, so the executor
+ * check then returns an ERROR. That path is not used today. The combine query
+ * is planned with cursorOptions 0, and coord_combine_agg / coord_binary_combine_agg
+ * are parallel unsafe. The planner checks that flag on Aggref->aggfnoid, which
+ * is the aggregate, not its transition function. Their _sfunc support functions
+ * are parallel safe, and that flag is not what the planner checks here.
+ *
+ * Anyone who marks these aggregates parallel safe, or enables parallel plans
+ * for the combine query, must replace this marker first.
+ */
+#define CITUS_PLANNER_COMBINE_AGG_LOCATION (-2)
+
 #define WORKER_COLUMN_FORMAT "worker_column_%d"
 
 /* Definitions related to count(distinct) approximations */

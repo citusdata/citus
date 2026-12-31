@@ -164,3 +164,14 @@ test: insert_typmod_routing
 # the N-1 test matrix. Move back to operations_schedule at Citus 15.
 # ----------
 test: shard_move_after_modifications
+
+# ----------
+# coord_combine_agg_internal covers the INTERNAL transition-state guard in
+# coord_combine_agg and coord_binary_combine_agg. A 14.x coordinator still
+# returns only "coord_combine_agg_sfunc does not support aggregates with
+# INTERNAL transition state" and does not plan coord_binary_combine_agg for
+# these aggregates. Run it only under check-multi-1-create-citus, which is
+# not part of the N-1 test matrix. Move back to multi_schedule once the N-1
+# coordinator library has this guard.
+# ----------
+test: coord_combine_agg_internal
