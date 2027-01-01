@@ -16,6 +16,10 @@
  * none of which reach a function-call hook. The marker is consumed by the
  * statement it applies to.
  *
+ * The commands that recreate the ACL of a function are not marked. They evaluate
+ * no expression and have to switch to the grantor of each entry, which PostgreSQL
+ * does not allow in the restricted context.
+ *
  * Copyright (c) Citus Data, Inc.
  *
  *-------------------------------------------------------------------------
@@ -41,6 +45,8 @@
 #include "catalog/pg_ts_config.h"
 #include "catalog/pg_ts_dict.h"
 #include "catalog/pg_type.h"
+#include "nodes/parsenodes.h"
+#include "tcop/tcopprot.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -58,6 +64,7 @@ static char * MetadataReplayObjectOwnerName(const ObjectAddress *address);
 static bool ReplayObjectIsExpressionFree(const ObjectAddress *address);
 static Oid ReplayObjectOwnerId(const ObjectAddress *address);
 static Oid ReplayCatalogOid(int cacheId, Oid objectId, AttrNumber attributeNumber);
+static bool CommandReplaysAcl(const char *command);
 static char * CommandWithoutTrailingSemicolon(const char *command);
 
 
@@ -72,6 +79,7 @@ static char * CommandWithoutTrailingSemicolon(const char *command);
  * citus.metadata_replay_protection decides whether that is fatal.
  *
  * The list is returned unchanged when there is no owner to reduce the rights to.
+ * Commands that recreate the ACL of a function are passed through as they are.
  */
 List *
 ProtectMetadataReplayCommandList(List *commandList, const ObjectAddress *object)
@@ -120,6 +128,17 @@ ProtectMetadataReplayCommandList(List *commandList, const ObjectAddress *object)
 	char *command = NULL;
 	foreach_declared_ptr(command, commandList)
 	{
+		/*
+		 * Function ACLs are replayed as SET ROLE <grantor>, GRANT, RESET ROLE.
+		 * The owner context rejects the role change, and none of them evaluates
+		 * an expression.
+		 */
+		if (object->classId == ProcedureRelationId && CommandReplaysAcl(command))
+		{
+			protectedCommandList = lappend(protectedCommandList, command);
+			continue;
+		}
+
 		/*
 		 * The statement itself consumes the marker. The trailing reset only
 		 * matters for commands that turn out not to be utility statements.
@@ -319,6 +338,31 @@ ReplayCatalogOid(int cacheId, Oid objectId, AttrNumber attributeNumber)
 	ReleaseSysCache(tuple);
 
 	return ownerId;
+}
+
+
+/*
+ * CommandReplaysAcl returns whether the command is a single GRANT or REVOKE, or
+ * switches the role such a command runs as.
+ */
+static bool
+CommandReplaysAcl(const char *command)
+{
+	List *parseTreeList = pg_parse_query(command);
+	if (list_length(parseTreeList) != 1)
+	{
+		return false;
+	}
+
+	Node *parseTree = linitial_node(RawStmt, parseTreeList)->stmt;
+	if (IsA(parseTree, VariableSetStmt))
+	{
+		char *settingName = ((VariableSetStmt *) parseTree)->name;
+
+		return settingName != NULL && strcmp(settingName, "role") == 0;
+	}
+
+	return IsA(parseTree, GrantStmt);
 }
 
 

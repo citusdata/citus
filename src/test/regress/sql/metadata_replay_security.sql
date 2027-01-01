@@ -228,6 +228,9 @@ SET citus.enable_ddl_propagation TO on;
 SET client_min_messages TO WARNING;
 CREATE ROLE replay_dependency_owner LOGIN;
 CREATE SCHEMA replay_dependency AUTHORIZATION replay_dependency_owner;
+CREATE ROLE replay_acl_grantor LOGIN;
+CREATE ROLE replay_acl_grantee;
+GRANT USAGE ON SCHEMA replay_dependency TO replay_acl_grantor;
 RESET client_min_messages;
 
 SET ROLE replay_dependency_owner;
@@ -284,11 +287,21 @@ PARTITION BY RANGE (value);
 CREATE TABLE replay_dependency.partition_child
 PARTITION OF replay_dependency.partition_parent FOR VALUES FROM ('{a}') TO ('{z}');
 SELECT citus_add_local_table_to_metadata('replay_dependency.partition_parent');
+
+-- A function ACL is replayed by switching to the grantor of each entry, which is
+-- not always the owner.
+CREATE FUNCTION replay_dependency.acl_function() RETURNS boolean
+LANGUAGE sql AS $$ SELECT true $$;
+GRANT EXECUTE ON FUNCTION replay_dependency.acl_function()
+TO replay_acl_grantor WITH GRANT OPTION;
+SET ROLE replay_acl_grantor;
+GRANT EXECUTE ON FUNCTION replay_dependency.acl_function() TO replay_acl_grantee;
 RESET ROLE;
 SELECT bool_and(success)
 FROM run_command_on_workers($$
 	SET citus.enable_ddl_propagation TO off;
 	DROP DOMAIN replay_dependency.repair_guarded;
+	DROP FUNCTION replay_dependency.acl_function();
 $$);
 SET citus.enable_ddl_propagation TO on;
 SET client_min_messages TO WARNING;
@@ -307,10 +320,19 @@ FROM run_command_on_workers($$
 	SELECT pg_get_userbyid(typowner) FROM pg_type
 	WHERE oid = 'replay_dependency.repair_guarded'::regtype
 $$);
+SELECT unnest(proacl) AS function_acl FROM pg_proc
+WHERE oid = 'replay_dependency.acl_function()'::regprocedure;
+SELECT proacl AS coordinator_acl FROM pg_proc
+WHERE oid = 'replay_dependency.acl_function()'::regprocedure \gset
+SELECT bool_and(success AND result = :'coordinator_acl')
+FROM run_command_on_workers($$
+	SELECT proacl FROM pg_proc
+	WHERE oid = 'replay_dependency.acl_function()'::regprocedure
+$$);
 
 -- the schema was created with propagation on, so it has to be dropped with
 -- propagation on as well, or the worker copies outlive the test
 SET citus.enable_ddl_propagation TO on;
 SET client_min_messages TO WARNING;
 DROP SCHEMA replay_dependency CASCADE;
-DROP ROLE replay_dependency_owner;
+DROP ROLE replay_dependency_owner, replay_acl_grantor, replay_acl_grantee;
