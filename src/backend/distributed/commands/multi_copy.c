@@ -75,6 +75,7 @@
 #include "tcop/cmdtag.h"
 #include "tsearch/ts_locale.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -1487,6 +1488,22 @@ AppendCopyRowData(Datum *valueArray, bool *isNullArray, TupleDesc rowDescriptor,
 			if (!isNull)
 			{
 				FmgrInfo *outputFunctionPointer = &columnOutputFunctions[columnIndex];
+
+				/* avoid a temporary bytea for built-in integer send functions */
+				if (outputFunctionPointer->fn_addr == int4send)
+				{
+					CopySendInt32(rowOutputState, sizeof(int32));
+					CopySendInt32(rowOutputState, DatumGetInt32(value));
+					continue;
+				}
+				if (outputFunctionPointer->fn_addr == int8send)
+				{
+					uint64 bytes = pg_hton64((uint64) DatumGetInt64(value));
+					CopySendInt32(rowOutputState, sizeof(bytes));
+					CopySendData(rowOutputState, &bytes, sizeof(bytes));
+					continue;
+				}
+
 				bytea *outputBytes = SendFunctionCall(outputFunctionPointer, value);
 
 				CopySendInt32(rowOutputState, VARSIZE(outputBytes) - VARHDRSZ);

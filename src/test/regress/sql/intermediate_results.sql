@@ -70,6 +70,17 @@ SELECT create_intermediate_result('squares', 'SELECT s, s*s FROM generate_series
 SELECT * FROM read_intermediate_result('squares', 'csv') AS res (x int, x2 int);
 END;
 
+-- Exercise signed integer boundaries, NULLs and a non-integer field in binary COPY.
+BEGIN;
+SELECT create_intermediate_result('integer_limits', $$
+    VALUES ('-2147483648'::int, '-9223372036854775808'::bigint, 'min'),
+           (2147483647, 9223372036854775807, 'max'),
+           (NULL, NULL, 'null')
+$$);
+SELECT * FROM read_intermediate_result('integer_limits', 'binary')
+    AS r(i int, b bigint, label text) ORDER BY i;
+COMMIT;
+
 -- try a composite type
 CREATE TYPE intermediate_results.square_type AS (x text, x2 int);
 
