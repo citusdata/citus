@@ -455,13 +455,11 @@ PruneShards(Oid relationId, Index rangeTableId, List *whereClauseList,
 		if (prunedList)
 		{
 			/*
-			 * We can use list_union_ptr, which is a lot faster than doing
-			 * comparing shards by value, because all the ShardIntervals are
-			 * guaranteed to be from
-			 * CitusTableCacheEntry->sortedShardIntervalArray (thus having the
-			 * same pointer values).
+			 * PruneOne returns a fresh list, so we can extend it in place.
+			 * All intervals come from the same sortedShardIntervalArray,
+			 * making pointer comparison sufficient.
 			 */
-			prunedList = list_union_ptr(prunedList, pruneOneList);
+			prunedList = list_concat_unique_ptr(prunedList, pruneOneList);
 		}
 		else
 		{
