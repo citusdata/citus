@@ -2992,15 +2992,16 @@ SqlTaskList(Job *job)
 /*
  * ArmShardHashKey identifies an OR arm's reachability question: the shard set
  * that arm can reach for (relationId, rangeTableId). It is the lookup key of
- * the armShardHash table. Arm equality uses the regular node equal(), so
- * structurally identical arms from different per-task query copies share an
- * entry. Must be the first field of ArmShardHashEntry.
+ * the armShardHash table. Copies of the same arm in different tasks share
+ * a source location. Check equal() as well because distinct arms can have
+ * the same location. Must be the first field of ArmShardHashEntry.
  */
 typedef struct ArmShardHashKey
 {
 	Oid relationId;
 	Index rangeTableId;
 	Node *arm;
+	int location;
 } ArmShardHashKey;
 
 
@@ -3194,8 +3195,8 @@ PruneUnreachableOrArms(Node *qual, Oid relationId, Index rangeTableId, uint64 sh
  * *armShardHash because reachability depends only on the arm expression and the
  * relation, not on which task we are currently building.
  *
- * The cache is a hash table keyed on (relationId, rangeTableId, arm) so each
- * lookup is O(1) in the number of distinct arms; this matters because a single
+ * The cache key includes the relation, range table ID, source location and
+ * arm expression. Fast lookups matter here because a single
  * top-level OR can have very many arms (e.g. ORM-generated composite-key batch
  * reads), and SqlTaskList probes every arm once per shard. The table is created
  * lazily on the first arm so queries without an eligible OR pay nothing.
@@ -3223,6 +3224,7 @@ ReachableShardListForArm(Node *arm, Oid relationId, Index rangeTableId,
 	lookupKey.relationId = relationId;
 	lookupKey.rangeTableId = rangeTableId;
 	lookupKey.arm = arm;
+	lookupKey.location = exprLocation(arm);
 
 	bool found = false;
 	ArmShardHashEntry *entry = hash_search(*armShardHash, &lookupKey, HASH_FIND,
@@ -3248,27 +3250,26 @@ ReachableShardListForArm(Node *arm, Oid relationId, Index rangeTableId,
 
 
 /*
- * ArmShardHashFn hashes an ArmShardHashKey. The arm expression is hashed via
- * its canonical serialized form so that structurally identical arms (which
- * ArmShardMatchFn treats as equal) land in the same bucket, even though they
- * are distinct pointers in each per-task copy of the job query.
- *
- * Cost model: nodeToString() runs on every hash probe (both HASH_FIND and
- * HASH_ENTER), i.e. O(arm size) per probe, with the probe count proportional to
- * (OR arms x tasks). This serialization is the price of matching arms by value
- * across copied query trees, and is dominated by the work the cache saves:
- * PruneShards() runs only once per distinct arm (on a miss), not once per probe,
- * and each task already pays a full copyObject() of the job query.
+ * Use the source position to find copies of the same arm in each task.
+ * ArmShardMatchFn still checks structural equality when positions collide.
+ * Fall back to serialization for expressions without a source position.
  */
 static uint32
 ArmShardHashFn(const void *key, Size keysize)
 {
 	const ArmShardHashKey *hashKey = (const ArmShardHashKey *) key;
+	uint32 hashValue = 0;
 
-	char *armString = nodeToString(hashKey->arm);
-	uint32 hashValue = hash_bytes((const unsigned char *) armString,
-								  strlen(armString));
-	pfree(armString);
+	if (hashKey->location >= 0)
+	{
+		hashValue = hash_uint32((uint32) hashKey->location);
+	}
+	else
+	{
+		char *armString = nodeToString(hashKey->arm);
+		hashValue = hash_bytes((const unsigned char *) armString, strlen(armString));
+		pfree(armString);
+	}
 
 	hashValue = hash_combine(hashValue, hash_uint32((uint32) hashKey->relationId));
 	hashValue = hash_combine(hashValue, hash_uint32((uint32) hashKey->rangeTableId));
@@ -3290,6 +3291,7 @@ ArmShardMatchFn(const void *key1, const void *key2, Size keysize)
 
 	if (hashKey1->relationId == hashKey2->relationId &&
 		hashKey1->rangeTableId == hashKey2->rangeTableId &&
+		hashKey1->location == hashKey2->location &&
 		equal(hashKey1->arm, hashKey2->arm))
 	{
 		return 0;
