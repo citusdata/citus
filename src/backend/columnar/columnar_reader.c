@@ -49,6 +49,7 @@ typedef struct ChunkGroupReadState
 	int64 currentRow;
 	int64 rowCount;
 	int columnCount;
+	bool allColumnsProjected;
 	List *projectedColumnList;  /* borrowed reference */
 	ChunkData *chunkGroupData;
 } ChunkGroupReadState;
@@ -846,6 +847,10 @@ BeginChunkGroupRead(StripeBuffers *stripeBuffers, int chunkIndex, TupleDesc tupl
 	chunkGroupReadState->columnCount = tupleDesc->natts;
 	chunkGroupReadState->projectedColumnList = projectedColumnList;
 
+	/* NeededColumnsList skips dropped columns and never includes duplicates. */
+	chunkGroupReadState->allColumnsProjected =
+		list_length(projectedColumnList) == tupleDesc->natts;
+
 	chunkGroupReadState->chunkGroupData = DeserializeChunkData(stripeBuffers, chunkIndex,
 															   chunkGroupRowCount,
 															   tupleDesc,
@@ -882,18 +887,13 @@ ReadChunkGroupNextRow(ChunkGroupReadState *chunkGroupReadState, Datum *columnVal
 		return false;
 	}
 
-	/*
-	 * NeededColumnsList includes each requested attribute only once and skips
-	 * dropped columns. When all columns are projected, we can set every NULL
-	 * flag directly. CreateEmptyChunkData zeroes the values for NULL rows.
-	 */
-	const int columnCount = chunkGroupReadState->columnCount;
-	if (list_length(chunkGroupReadState->projectedColumnList) == columnCount)
+	if (chunkGroupReadState->allColumnsProjected)
 	{
+		/* CreateEmptyChunkData zeroes the value slots for NULLs. */
 		const ChunkData *data = chunkGroupReadState->chunkGroupData;
 		const int rowIndex = chunkGroupReadState->currentRow;
 
-		for (int i = 0; i < columnCount; i++)
+		for (int i = 0; i < chunkGroupReadState->columnCount; i++)
 		{
 			columnNulls[i] = !data->existsArray[i][rowIndex];
 			columnValues[i] = data->valueArray[i][rowIndex];
@@ -906,7 +906,7 @@ ReadChunkGroupNextRow(ChunkGroupReadState *chunkGroupReadState, Datum *columnVal
 	/*
 	 * Initialize to all-NULL. Only non-NULL projected attributes will be set.
 	 */
-	memset(columnNulls, true, sizeof(bool) * columnCount);
+	memset(columnNulls, true, sizeof(bool) * chunkGroupReadState->columnCount);
 
 	int attno;
 	foreach_declared_int(attno, chunkGroupReadState->projectedColumnList)
