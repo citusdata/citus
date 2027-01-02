@@ -36,6 +36,12 @@ SELECT * FROM contestant_compressed ORDER BY handle;
 -- Verify that we handle whole-row references correctly
 SELECT to_json(v) FROM contestant v ORDER BY rating LIMIT 1;
 
+-- Check that a full projection resets NULL flags between consecutive rows.
+CREATE TABLE nullable_columns (id int, a int, b text) USING columnar;
+INSERT INTO nullable_columns VALUES (1, 10, 'x'), (2, NULL, 'y'), (3, 30, NULL), (4, NULL, NULL);
+SELECT * FROM nullable_columns ORDER BY id;
+DROP TABLE nullable_columns;
+
 -- Test variables used in expressions
 CREATE TABLE union_first (a int, b int) USING columnar;
 CREATE TABLE union_second (a int, b int) USING columnar;

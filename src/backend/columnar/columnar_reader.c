@@ -49,6 +49,7 @@ typedef struct ChunkGroupReadState
 	int64 currentRow;
 	int64 rowCount;
 	int columnCount;
+	bool allColumnsProjected;
 	List *projectedColumnList;  /* borrowed reference */
 	ChunkData *chunkGroupData;
 } ChunkGroupReadState;
@@ -779,12 +780,8 @@ SnapshotMightSeeUnflushedStripes(Snapshot snapshot)
 
 
 /*
- * ReadStripeNextRow: If more rows can be read from the current stripe, fill
- * in non-NULL columnValues and return true. Otherwise, return false.
- *
- * On entry, all entries in columnNulls should be true; this function only
- * sets non-NULL entries.
- *
+ * ReadStripeNextRow returns the next row in the stripe, marking unprojected
+ * columns as NULL. It returns false when the stripe is exhausted.
  */
 static bool
 ReadStripeNextRow(StripeReadState *stripeReadState, Datum *columnValues,
@@ -850,6 +847,10 @@ BeginChunkGroupRead(StripeBuffers *stripeBuffers, int chunkIndex, TupleDesc tupl
 	chunkGroupReadState->columnCount = tupleDesc->natts;
 	chunkGroupReadState->projectedColumnList = projectedColumnList;
 
+	/* NeededColumnsList skips dropped columns and never includes duplicates. */
+	chunkGroupReadState->allColumnsProjected =
+		list_length(projectedColumnList) == tupleDesc->natts;
+
 	chunkGroupReadState->chunkGroupData = DeserializeChunkData(stripeBuffers, chunkIndex,
 															   chunkGroupRowCount,
 															   tupleDesc,
@@ -872,12 +873,9 @@ EndChunkGroupRead(ChunkGroupReadState *chunkGroupReadState)
 
 
 /*
- * ReadChunkGroupNextRow: if more rows can be read from the current chunk
- * group, fill in non-NULL columnValues and return true. Otherwise, return
- * false.
- *
- * On entry, all entries in columnNulls should be true; this function only
- * sets non-NULL entries.
+ * ReadChunkGroupNextRow fills in the projected columns of the next row and
+ * marks unprojected columns as NULL. It returns false at the end of the chunk
+ * group. Values are only meaningful where columnNulls is false.
  */
 static bool
 ReadChunkGroupNextRow(ChunkGroupReadState *chunkGroupReadState, Datum *columnValues,
@@ -887,6 +885,22 @@ ReadChunkGroupNextRow(ChunkGroupReadState *chunkGroupReadState, Datum *columnVal
 	{
 		Assert(chunkGroupReadState->currentRow == chunkGroupReadState->rowCount);
 		return false;
+	}
+
+	if (chunkGroupReadState->allColumnsProjected)
+	{
+		/* CreateEmptyChunkData zeroes the value slots for NULLs. */
+		const ChunkData *data = chunkGroupReadState->chunkGroupData;
+		const int rowIndex = chunkGroupReadState->currentRow;
+
+		for (int i = 0; i < chunkGroupReadState->columnCount; i++)
+		{
+			columnNulls[i] = !data->existsArray[i][rowIndex];
+			columnValues[i] = data->valueArray[i][rowIndex];
+		}
+
+		chunkGroupReadState->currentRow++;
+		return true;
 	}
 
 	/*
