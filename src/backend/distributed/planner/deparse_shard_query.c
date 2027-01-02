@@ -68,6 +68,16 @@ RebuildQueryStrings(Job *workerJob)
 	if (originalQuery->commandType == CMD_INSERT)
 	{
 		AddInsertAliasIfNeeded(originalQuery);
+
+		/*
+		 * Each task supplies its own rows below. Clear the VALUES list on a
+		 * private copy so we only copy the full batch once across all tasks.
+		 */
+		if (list_length(taskList) > 1 && IsMultiRowInsert(originalQuery))
+		{
+			originalQuery = copyObject(originalQuery);
+			ExtractDistributedInsertValuesRTE(originalQuery)->values_lists = NIL;
+		}
 	}
 
 	foreach_declared_ptr(task, taskList)
