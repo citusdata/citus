@@ -779,12 +779,8 @@ SnapshotMightSeeUnflushedStripes(Snapshot snapshot)
 
 
 /*
- * ReadStripeNextRow: If more rows can be read from the current stripe, fill
- * in non-NULL columnValues and return true. Otherwise, return false.
- *
- * On entry, all entries in columnNulls should be true; this function only
- * sets non-NULL entries.
- *
+ * ReadStripeNextRow returns the next row in the stripe, marking unprojected
+ * columns as NULL. It returns false when the stripe is exhausted.
  */
 static bool
 ReadStripeNextRow(StripeReadState *stripeReadState, Datum *columnValues,
@@ -872,12 +868,9 @@ EndChunkGroupRead(ChunkGroupReadState *chunkGroupReadState)
 
 
 /*
- * ReadChunkGroupNextRow: if more rows can be read from the current chunk
- * group, fill in non-NULL columnValues and return true. Otherwise, return
- * false.
- *
- * On entry, all entries in columnNulls should be true; this function only
- * sets non-NULL entries.
+ * ReadChunkGroupNextRow fills in the projected columns of the next row and
+ * marks unprojected columns as NULL. It returns false at the end of the chunk
+ * group. Values are only meaningful where columnNulls is false.
  */
 static bool
 ReadChunkGroupNextRow(ChunkGroupReadState *chunkGroupReadState, Datum *columnValues,
@@ -890,9 +883,30 @@ ReadChunkGroupNextRow(ChunkGroupReadState *chunkGroupReadState, Datum *columnVal
 	}
 
 	/*
+	 * NeededColumnsList includes each requested attribute only once and skips
+	 * dropped columns. When all columns are projected, we can set every NULL
+	 * flag directly. CreateEmptyChunkData zeroes the values for NULL rows.
+	 */
+	const int columnCount = chunkGroupReadState->columnCount;
+	if (list_length(chunkGroupReadState->projectedColumnList) == columnCount)
+	{
+		const ChunkData *data = chunkGroupReadState->chunkGroupData;
+		const int rowIndex = chunkGroupReadState->currentRow;
+
+		for (int i = 0; i < columnCount; i++)
+		{
+			columnNulls[i] = !data->existsArray[i][rowIndex];
+			columnValues[i] = data->valueArray[i][rowIndex];
+		}
+
+		chunkGroupReadState->currentRow++;
+		return true;
+	}
+
+	/*
 	 * Initialize to all-NULL. Only non-NULL projected attributes will be set.
 	 */
-	memset(columnNulls, true, sizeof(bool) * chunkGroupReadState->columnCount);
+	memset(columnNulls, true, sizeof(bool) * columnCount);
 
 	int attno;
 	foreach_declared_int(attno, chunkGroupReadState->projectedColumnList)
