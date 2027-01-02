@@ -127,6 +127,28 @@ SELECT create_intermediate_result('squares', 'SELECT s, s*s FROM generate_series
 SELECT * FROM read_intermediate_result('squares', 'csv') AS res (x int, x2 int);
 ERROR:  invalid input syntax for type integer: "PGCOPY"
 END;
+-- Exercise signed integer boundaries, NULLs and a non-integer field in binary COPY.
+BEGIN;
+SELECT create_intermediate_result('integer_limits', $$
+    VALUES ('-2147483648'::int, '-9223372036854775808'::bigint, 'min'),
+           (2147483647, 9223372036854775807, 'max'),
+           (NULL, NULL, 'null')
+$$);
+ create_intermediate_result
+---------------------------------------------------------------------
+                          3
+(1 row)
+
+SELECT * FROM read_intermediate_result('integer_limits', 'binary')
+    AS r(i int, b bigint, label text) ORDER BY i;
+      i      |          b           | label
+---------------------------------------------------------------------
+ -2147483648 | -9223372036854775808 | min
+  2147483647 |  9223372036854775807 | max
+             |                      | null
+(3 rows)
+
+COMMIT;
 -- try a composite type
 CREATE TYPE intermediate_results.square_type AS (x text, x2 int);
 CREATE TABLE stored_squares (user_id text, square intermediate_results.square_type, metadata jsonb);
