@@ -146,6 +146,12 @@ SELECT parity(
   string_agg(format('(k = %s AND v = 7)', g), ' OR ')
 ) FROM generate_series(1, 100) g;
 
+-- row-valued IN expands to OR arms that share a source location
+SELECT parity(
+  'SELECT * FROM dt WHERE (k, v) IN (' ||
+  string_agg(format('(%s, %s)', g, g % 50 + 1), ', ') || ')'
+) FROM generate_series(1, 100) g;
+
 -- two arms collide on the same shard (both must be kept on that shard)
 SELECT parity($$SELECT * FROM dt WHERE (k=1 AND v=7) OR (k=5 AND v=7)$$);
 

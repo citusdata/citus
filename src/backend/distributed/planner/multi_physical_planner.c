@@ -195,7 +195,7 @@ static void PruneOrClausesForTaskFragments(Query *taskQuery,
 static Node * PruneUnreachableOrArms(Node *qual, Oid relationId, Index rangeTableId,
 									 uint64 shardId, HTAB **armShardHash);
 static List * ReachableShardListForArm(Node *arm, Oid relationId, Index rangeTableId,
-									   HTAB **armShardHash);
+									   int armIndex, HTAB **armShardHash);
 static bool ShardListContainsShardId(List *shardIntervalList, uint64 shardId);
 static uint32 ArmShardHashFn(const void *key, Size keysize);
 static int ArmShardMatchFn(const void *key1, const void *key2, Size keysize);
@@ -2992,9 +2992,9 @@ SqlTaskList(Job *job)
 /*
  * ArmShardHashKey identifies an OR arm's reachability question: the shard set
  * that arm can reach for (relationId, rangeTableId). It is the lookup key of
- * the armShardHash table. Copies of the same arm in different tasks share
- * a source location. Check equal() as well because distinct arms can have
- * the same location. Must be the first field of ArmShardHashEntry.
+ * the armShardHash table. The location and index help find copies of the
+ * same arm across tasks. Check equal() as well because these fields need
+ * not uniquely identify an arm. Must be the first field of ArmShardHashEntry.
  */
 typedef struct ArmShardHashKey
 {
@@ -3002,6 +3002,7 @@ typedef struct ArmShardHashKey
 	Index rangeTableId;
 	Node *arm;
 	int location;
+	int armIndex;
 } ArmShardHashKey;
 
 
@@ -3134,7 +3135,7 @@ PruneUnreachableOrArms(Node *qual, Oid relationId, Index rangeTableId, uint64 sh
 			{
 				Node *arm = (Node *) lfirst(armCell);
 				List *armShardList = ReachableShardListForArm(arm, relationId,
-															  rangeTableId,
+															  rangeTableId, armIndex,
 															  armShardHash);
 				bool reachable = ShardListContainsShardId(armShardList, shardId);
 
@@ -3195,15 +3196,14 @@ PruneUnreachableOrArms(Node *qual, Oid relationId, Index rangeTableId, uint64 sh
  * *armShardHash because reachability depends only on the arm expression and the
  * relation, not on which task we are currently building.
  *
- * The cache key includes the relation, range table ID, source location and
- * arm expression. Fast lookups matter here because a single
- * top-level OR can have very many arms (e.g. ORM-generated composite-key batch
- * reads), and SqlTaskList probes every arm once per shard. The table is created
- * lazily on the first arm so queries without an eligible OR pay nothing.
+ * SqlTaskList probes every arm once per shard. A top-level OR can have
+ * many arms, for example in ORM-generated composite-key batch reads.
+ * The table is created lazily on the first arm so queries without an
+ * eligible OR pay nothing.
  */
 static List *
 ReachableShardListForArm(Node *arm, Oid relationId, Index rangeTableId,
-						 HTAB **armShardHash)
+						 int armIndex, HTAB **armShardHash)
 {
 	if (*armShardHash == NULL)
 	{
@@ -3225,6 +3225,7 @@ ReachableShardListForArm(Node *arm, Oid relationId, Index rangeTableId,
 	lookupKey.rangeTableId = rangeTableId;
 	lookupKey.arm = arm;
 	lookupKey.location = exprLocation(arm);
+	lookupKey.armIndex = lookupKey.location >= 0 ? armIndex : 0;
 
 	bool found = false;
 	ArmShardHashEntry *entry = hash_search(*armShardHash, &lookupKey, HASH_FIND,
@@ -3250,9 +3251,10 @@ ReachableShardListForArm(Node *arm, Oid relationId, Index rangeTableId,
 
 
 /*
- * Use the source position to find copies of the same arm in each task.
- * ArmShardMatchFn still checks structural equality when positions collide.
- * Fall back to serialization for expressions without a source position.
+ * PostgreSQL can expand a row-valued IN into OR arms that all have the
+ * same source location. Include the arm index so these arms do not all
+ * land in one hash bucket. Fall back to serialization when the source
+ * location is unknown.
  */
 static uint32
 ArmShardHashFn(const void *key, Size keysize)
@@ -3263,6 +3265,7 @@ ArmShardHashFn(const void *key, Size keysize)
 	if (hashKey->location >= 0)
 	{
 		hashValue = hash_uint32((uint32) hashKey->location);
+		hashValue = hash_combine(hashValue, hash_uint32((uint32) hashKey->armIndex));
 	}
 	else
 	{
@@ -3292,6 +3295,7 @@ ArmShardMatchFn(const void *key1, const void *key2, Size keysize)
 	if (hashKey1->relationId == hashKey2->relationId &&
 		hashKey1->rangeTableId == hashKey2->rangeTableId &&
 		hashKey1->location == hashKey2->location &&
+		hashKey1->armIndex == hashKey2->armIndex &&
 		equal(hashKey1->arm, hashKey2->arm))
 	{
 		return 0;
