@@ -720,29 +720,27 @@ PrunableExpressions(PruningTreeNode *tree, ClauseWalkerContext *context)
 	PrunableExpressionsWalker(tree, context);
 
 	/*
-	 * Process all pending instances. While processing, new ones might be
-	 * added to the list, so don't use foreach().
-	 *
-	 * Check the places in PruningInstanceWalker that push onto
-	 * context->pendingInstances why construction of the PruningInstance might
-	 * be pending.
+	 * Walk the queue by index to avoid shifting the remaining entries on
+	 * every iteration. Recheck the length because PrunableExpressionsWalker
+	 * can append more instances while processing nested expressions.
 	 *
 	 * We copy the partial PruningInstance, and continue adding information by
 	 * calling PrunableExpressionsWalker() on the copy, continuing at the
 	 * node stored in PendingPruningInstance->continueAt.
 	 */
-	while (context->pendingInstances != NIL)
+	for (int i = 0; i < list_length(context->pendingInstances); i++)
 	{
 		PendingPruningInstance *instance =
-			(PendingPruningInstance *) linitial(context->pendingInstances);
+			(PendingPruningInstance *) list_nth(context->pendingInstances, i);
 		PruningInstance *newPrune = CopyPartialPruningInstance(instance->instance);
-
-		context->pendingInstances = list_delete_first(context->pendingInstances);
 
 		context->currentPruningInstance = newPrune;
 		PrunableExpressionsWalker(instance->continueAt, context);
 		context->currentPruningInstance = NULL;
 	}
+
+	list_free(context->pendingInstances);
+	context->pendingInstances = NIL;
 }
 
 
