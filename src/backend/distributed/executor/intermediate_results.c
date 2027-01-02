@@ -75,6 +75,7 @@ typedef struct RemoteFileDestReceiver
 	/* whether to write to a local file */
 	bool writeLocalFile;
 	FileCompat fileCompat;
+	StringInfoData pendingData;
 
 	/* state on how to copy out data types */
 	CopyOutState copyOutState;
@@ -99,6 +100,8 @@ static void RemoteFileDestReceiverStartup(DestReceiver *dest, int operation,
 										  TupleDesc inputTupleDescriptor);
 static void PrepareIntermediateResultBroadcast(RemoteFileDestReceiver *resultDest);
 static StringInfo ConstructCopyResultStatement(const char *resultId);
+static void FlushIntermediateResultData(RemoteFileDestReceiver *resultDest,
+										StringInfo data);
 static bool RemoteFileDestReceiverReceive(TupleTableSlot *slot, DestReceiver *dest);
 static void BroadcastCopyData(StringInfo dataBuffer, List *connectionList);
 static void SendCopyDataOverConnection(StringInfo dataBuffer,
@@ -273,6 +276,7 @@ RemoteFileDestReceiverStartup(DestReceiver *dest, int operation,
 	copyOutState->fe_msgbuf = makeStringInfo();
 	copyOutState->rowcontext = GetPerTupleMemoryContext(resultDest->executorState);
 	resultDest->copyOutState = copyOutState;
+	initStringInfo(&resultDest->pendingData);
 
 	resultDest->columnOutputFunctions = ColumnOutputFunctions(inputTupleDescriptor,
 															  copyOutState->binary);
@@ -384,6 +388,22 @@ ConstructCopyResultStatement(const char *resultId)
 
 
 /*
+ * FlushIntermediateResultData sends the same COPY bytes to all destinations
+ * before reusing the buffer.
+ */
+static void
+FlushIntermediateResultData(RemoteFileDestReceiver *resultDest, StringInfo data)
+{
+	BroadcastCopyData(data, resultDest->connectionList);
+	if (resultDest->writeLocalFile)
+	{
+		WriteToLocalFile(data, &resultDest->fileCompat);
+	}
+	resetStringInfo(data);
+}
+
+
+/*
  * RemoteFileDestReceiverReceive implements the receiveSlot function of
  * RemoteFileDestReceiver. It takes a TupleTableSlot and sends the contents to
  * all worker nodes.
@@ -404,7 +424,6 @@ RemoteFileDestReceiverReceive(TupleTableSlot *slot, DestReceiver *dest)
 
 	TupleDesc tupleDescriptor = resultDest->tupleDescriptor;
 
-	List *connectionList = resultDest->connectionList;
 	CopyOutState copyOutState = resultDest->copyOutState;
 	FmgrInfo *columnOutputFunctions = resultDest->columnOutputFunctions;
 
@@ -425,19 +444,28 @@ RemoteFileDestReceiverReceive(TupleTableSlot *slot, DestReceiver *dest)
 	AppendCopyRowData(columnValues, columnNulls, tupleDescriptor,
 					  copyOutState, columnOutputFunctions, NULL);
 
-	/* send row to nodes */
-	BroadcastCopyData(copyData, connectionList);
+	resultDest->tuplesSent++;
+	resultDest->bytesSent += copyData->len;
 
-	/* write to local file (if applicable) */
-	if (resultDest->writeLocalFile)
+	/*
+	 * Keep pending rows below one block, leaving room for the trailing
+	 * NUL. Flush earlier rows before sending a large row directly.
+	 */
+	StringInfo pending = &resultDest->pendingData;
+	if (pending->len > 0 && copyData->len >= BLCKSZ - pending->len)
 	{
-		WriteToLocalFile(copyOutState->fe_msgbuf, &resultDest->fileCompat);
+		FlushIntermediateResultData(resultDest, pending);
+	}
+	if (copyData->len >= BLCKSZ)
+	{
+		FlushIntermediateResultData(resultDest, copyData);
+	}
+	else
+	{
+		appendBinaryStringInfo(pending, copyData->data, copyData->len);
 	}
 
 	MemoryContextSwitchTo(oldContext);
-
-	resultDest->tuplesSent++;
-	resultDest->bytesSent += copyData->len;
 
 	ResetPerTupleExprContext(executorState);
 
@@ -454,7 +482,7 @@ WriteToLocalFile(StringInfo copyData, FileCompat *fileCompat)
 	int bytesWritten = FileWriteCompat(fileCompat, copyData->data,
 									   copyData->len,
 									   PG_WAIT_IO);
-	if (bytesWritten < 0)
+	if (bytesWritten != copyData->len)
 	{
 		ereport(ERROR, (errcode_for_file_access(),
 						errmsg("could not append to file: %m")));
@@ -485,6 +513,11 @@ RemoteFileDestReceiverShutdown(DestReceiver *destReceiver)
 
 	List *connectionList = resultDest->connectionList;
 	CopyOutState copyOutState = resultDest->copyOutState;
+
+	if (resultDest->pendingData.len > 0)
+	{
+		FlushIntermediateResultData(resultDest, &resultDest->pendingData);
+	}
 
 	if (copyOutState->binary)
 	{
@@ -548,6 +581,7 @@ RemoteFileDestReceiverDestroy(DestReceiver *destReceiver)
 
 	if (resultDest->copyOutState)
 	{
+		pfree(resultDest->pendingData.data);
 		pfree(resultDest->copyOutState);
 	}
 

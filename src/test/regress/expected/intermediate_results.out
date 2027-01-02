@@ -6,6 +6,28 @@ CREATE OR REPLACE FUNCTION pg_catalog.store_intermediate_result_on_node(nodename
     RETURNS void
     LANGUAGE C STRICT VOLATILE
     AS 'citus', $$store_intermediate_result_on_node$$;
+-- Keep small rows in order around a large row and flush the trailing batch.
+BEGIN;
+SELECT create_intermediate_result('mixed_sizes', $$
+    SELECT i, repeat('x', CASE WHEN i = 2000 THEN 65536 ELSE 20 END)
+    FROM generate_series(1, 4000) AS g(i)
+$$);
+ create_intermediate_result
+---------------------------------------------------------------------
+                       4000
+(1 row)
+
+SELECT count(*), bool_and(i = ord) AS in_order, sum(length(payload)) AS bytes
+FROM (
+    SELECT i, payload, row_number() OVER () AS ord
+    FROM read_intermediate_result('mixed_sizes', 'binary') AS r(i int, payload text)
+) AS rows_read;
+ count | in_order | bytes
+---------------------------------------------------------------------
+  4000 | t        | 145516
+(1 row)
+
+COMMIT;
 -- in the same transaction we can read a result
 BEGIN;
 SELECT create_intermediate_result('squares', 'SELECT s, s*s FROM generate_series(1,5) s');
